@@ -91,6 +91,12 @@ from wafer._solvers import (
     reddit_cookie_name_summary,
     reddit_has_cookie_evidence,
 )
+from wafer._tmd import (
+    MAX_PARSE_CHARS,
+    PUNISH_PATH,
+    find_tmd_punish_target,
+    is_tmd_host,
+)
 from wafer._urls import valid_browser_url
 
 logger = logging.getLogger("wafer")
@@ -264,7 +270,7 @@ _MAX_CALLER_COOKIES = 1024
 # set (see _seed_expiry_unchanged).
 _CHROME_COOKIE_MAX_AGE = 400 * 86400
 
-_TMD_PUNISH_SUFFIX = "/_____tmd_____/punish"
+_TMD_PUNISH_SUFFIX = PUNISH_PATH
 
 # Radware Bot Manager's cookie family (__uzma/__uzmb/__uzmc/__uzmd/__uzme/
 # __uzmf). Its interstitial issues these on the origin host, and they are the
@@ -312,9 +318,47 @@ def _tmd_is_punish_url(candidate: str | None) -> bool:
     return ("/" + path.lstrip("/")).rstrip("/").endswith(_TMD_PUNISH_SUFFIX)
 
 
-_TMD_PUNISH_IN_BODY_RE = re.compile(
-    r"""["'(]?((?:https?:)?//[^\s"'<>()]*)?(/_____tmd_____/punish\?[^\s"'<>()\\]*)""",
-)
+# The issued path and its query, bounded. It starts with a literal, so a
+# search is one linear scan. The pattern it replaced put an unbounded
+# optional host in front, which rescanned from every slash in a run of them:
+# 2.7 s for a punish redirect followed by 20,000 slashes, on the event loop
+# for an async session.
+_TMD_PUNISH_IN_BODY_RE = re.compile(r"/_____tmd_____/punish\?[^\s\"'<>()\\]{0,8192}")
+_TMD_URL_STOP_RE = re.compile(r"[\s\"'<>()]")
+# How far back from the issued path its scheme and host may start.
+_TMD_HOST_LOOKBACK = 2048
+# More query fields than an issued punish URL carries; parse_qs stops there.
+_TMD_MAX_QUERY_FIELDS = 64
+
+
+def _tmd_url_lead(body: str, start: int) -> str:
+    """The ``//host..`` or ``http(s)://host..`` running into *start*.
+
+    Read back within the same token (no space, quote, angle bracket or
+    parenthesis), at most ``_TMD_HOST_LOOKBACK`` characters. Empty when the
+    URL is relative.
+    """
+    token_start = max(0, start - _TMD_HOST_LOOKBACK)
+    for stop in _TMD_URL_STOP_RE.finditer(body, token_start, start):
+        token_start = stop.end()
+    token = body[token_start:start]
+    slashes = token.find("//")
+    if slashes < 0:
+        return ""
+    lead = token[:slashes].lower()
+    if lead.endswith("https:"):
+        slashes -= 6
+    elif lead.endswith("http:"):
+        slashes -= 5
+    return token[slashes:]
+
+
+def _tmd_resolve(url: str, base_url: str) -> str | None:
+    """*url* against *base_url*; urljoin keeps an absolute http(s) URL."""
+    try:
+        return urljoin(base_url, url)
+    except (TypeError, ValueError):
+        return None
 
 
 def _tmd_punish_url_from_body(body: str, base_url: str) -> str | None:
@@ -325,20 +369,43 @@ def _tmd_punish_url_from_body(body: str, base_url: str) -> str | None:
     plain page navigation only carries a bare redirect and MTop issues the
     action later, inside the browser -- so this returns None there and the
     caller keeps its conservative default.
+
+    The URL the document itself loads comes first: a page can quote other
+    punish URLs before it. Its value is already decoded (an attribute value
+    or a JS string), so it is not unescaped again. The fallback is the first
+    issued path with a query in the body's head, with the host written
+    before it, which is what an MTop JSON body carries. An absolute fallback
+    must be on a TMD host, as detection's own targets are; a relative one
+    resolves against *base_url*. The work is bounded whatever the body.
     """
 
     if not body:
         return None
-    match = _TMD_PUNISH_IN_BODY_RE.search(body)
+    target = find_tmd_punish_target(body)
+    if target is not None and "?" in target:
+        resolved = _tmd_resolve(target, base_url)
+        if resolved is not None and _tmd_is_punish_url(resolved):
+            return resolved
+    match = _TMD_PUNISH_IN_BODY_RE.search(body, 0, MAX_PARSE_CHARS)
     if match is None:
         return None
-    host, path = match.group(1), match.group(2)
-    candidate = f"{host}{path}" if host else path
+    lead = _tmd_url_lead(body, match.start())
     try:
-        resolved = urljoin(base_url, unescape(candidate))
-    except (TypeError, ValueError):
+        candidate = unescape(lead + match.group())
+    except ValueError:
         return None
-    return resolved if _tmd_is_punish_url(resolved) else None
+    # An escaped quote (``&quot;``) ends the URL once it is unescaped.
+    candidate = _TMD_URL_STOP_RE.split(candidate, maxsplit=1)[0]
+    if lead:
+        # Checked as written: urljoin reads ``////host`` as a path on the
+        # page's own host, a browser as host ``host``.
+        absolute = "https:" + candidate if candidate.startswith("//") else candidate
+        if not is_tmd_host(absolute.split("?", 1)[0]):
+            return None
+    resolved = _tmd_resolve(candidate, base_url)
+    if resolved is None or not _tmd_is_punish_url(resolved):
+        return None
+    return resolved
 
 
 def _tmd_is_recaptcha_challenge(challenge_url: str) -> bool:
@@ -356,6 +423,7 @@ def _tmd_is_recaptcha_challenge(challenge_url: str) -> bool:
         action = parse_qs(
             urlparse(challenge_url).query,
             keep_blank_values=True,
+            max_num_fields=_TMD_MAX_QUERY_FIELDS,
         ).get("action")
     except (TypeError, ValueError):
         return False

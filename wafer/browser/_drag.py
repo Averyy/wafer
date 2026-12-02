@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlparse
 
+from wafer._tmd import PUNISH_PATH
 from wafer.browser._pump import idle
 
 logger = logging.getLogger("wafer")
@@ -34,7 +35,7 @@ _BAXIA_MTOP_API_RE = re.compile(r"^mtop(?:\.[A-Za-z0-9_-]+){2,}$")
 # browser navigates to ``x.evil.com``.
 _BAXIA_HOSTNAME_RE = re.compile(r"^[a-z0-9.-]+$")
 _BAXIA_MTOP_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
-_BAXIA_PUNISH_SUFFIX = "/_____tmd_____/punish"
+_BAXIA_PUNISH_SUFFIX = PUNISH_PATH
 _NO_EVALUATE_ARGUMENT = object()
 
 
@@ -1682,11 +1683,15 @@ def _page_reached_baxia_target(
     if not isinstance(html, str) or not html:
         return False
 
-    # This is the exact body marker used by the status-200 TMD detector. Avoid
-    # calling the logging detector from a 200ms poll: a rejected document can
-    # remain here for the whole clearance window and would emit dozens of
-    # duplicate "Challenge detected" lines.
-    return "/_____tmd_____/punish" not in html
+    # Deliberately the bare marker, not wafer._tmd.is_tmd_punish_page: the
+    # URL gates above already hold this to an Alibaba or AliExpress exact
+    # target, which is where the HTTP detector also keeps the bare marker, and
+    # a rendered punishment (119 KB, in place) must never be read as cleared
+    # because its markup missed a structural rule. Avoid calling the logging
+    # detector from a 200ms poll: a rejected document can remain here for the
+    # whole clearance window and would emit dozens of duplicate "Challenge
+    # detected" lines.
+    return _BAXIA_PUNISH_SUFFIX not in html
 
 
 def _baxia_clearance_signatures(

@@ -2,7 +2,7 @@
 
 ## Status
 
-**Detection**: Done. HTTP-level: `/_____tmd_____/punish` in response body (`_challenge.py`). Browser-level: `#nc_1_n1z` handle or `#nc_1_wrapper` in DOM (`_drag.py::detect_drag_vendor`).
+**Detection**: Done. HTTP-level (`wafer/_tmd.py::is_tmd_challenge`, from `_challenge.py` at status 200): on a TMD host (`TMD_HOSTS`: `alibaba.com`, `aliexpress.com`, `aliexpress.us`, `taobao.com`, `tmall.com`, `1688.com`, any subdomain) `/_____tmd_____/punish` anywhere in the body decides. Anywhere else, including `url=None`, the punish URL must be the document's own load target (`find_tmd_punish_target`): a meta refresh; the `src` of an `iframe` (without `srcdoc`), a `frame` in a frameset, an `embed` or a `script` of a type the browser runs, or an `object`'s `data`; an executable inline script that navigates to it (or to a variable holding it); or the document's own `Captcha Interception` title. A relative target resolves against the first `<base href>`, and an absolute one must be on a TMD host. So a page that merely quotes a punish URL - an issue tracker page, 190 KB, 2026-12-01 - is not a gate, at any size. `TMD_HOSTS` is deliberately wider than what the browser solver clears (`alibaba.com`, `aliexpress.com`): detection must not under-claim. Why the hosts keep the bare marker is under "Punishment document: what was measured" below. `_drag.py::_page_reached_baxia_target` also keeps the bare marker: it only runs after the URL gates hold the page to an Alibaba-family exact target. Browser-level: `#nc_1_n1z` handle or `#nc_1_wrapper` in DOM (`_drag.py::detect_drag_vendor`).
 
 **Browser solve**: Implemented and live-verified. Re-verified 2026-07-27 on
 **system Chrome 150.0.7871.182** (macOS, headed), i.e. newer than
@@ -83,8 +83,8 @@ wafer/browser/
 
 ### TMD Challenge Flow
 
-1. wreq HTTP client hits Alibaba/AliExpress → 200 with JS redirect to `/_____tmd_____/punish?x5secdata=...`
-2. Punish page has no `<head>` -bare `<script>` tag with redirect + config
+1. wreq HTTP client hits Alibaba/AliExpress → 200 with JS redirect to `/_____tmd_____/punish?x5secdata=...` (as first described; see "Punishment document: what was measured" below)
+2. Punish page has no `<head>` -bare `<script>` tag with redirect + config (no capture of this shape is checked in)
 3. Redirect loads NoCaptcha SDK which renders slider widget
 4. User drags slider → behavioral payload sent server-side
 5. On success, the browser either mints a new/changed target-scoped `x5sec` or
@@ -92,6 +92,67 @@ wafer/browser/
 6. The outer solver replays HTTP only for `x5sec`; a challenge-free document
    without transferable clearance is returned as browser passthrough for that
    GET
+
+#### Punishment document: what was measured
+
+The redirect description above predates any capture, and no raw punishment
+body is checked in. What was measured, 2026-07-29 (the TMD report resolved in
+`b673126`):
+
+- `alibaba.com/trade/search`: HTTP 200, 89,630 bytes, byte-identical across 6
+  attempts, no `<title>`. It names `punish`, `captcha`, `x5sec`,
+  `_____tmd_____`, `slide` and `verify`; its markup was not kept.
+- `aliexpress.com` search: HTTP 200, 2,387 bytes.
+- The rendered DOM left at the application URL after a failed slide: ~119 KB,
+  titled `Captcha Interception`.
+- MTop answers in JSON (`application/json`, 531 bytes on 2026-12-01), which
+  detection never sees: the content type exempts it. Callers read the issued
+  URL from it.
+
+With no raw body on file, a TMD host is not held to a markup rule: there the
+bare marker decides, so a real punishment is never returned as content.
+Everywhere else the rule is structural (`wafer/_tmd.py`), built from the
+shapes above and synthetic fixtures (`tests/test_tmd_detection.py`). Known
+residuals, all off TMD hosts (on them the marker decides):
+
+- **Other Alibaba-group hosts.** Lazada, Miravia, Daraz, aliexpress.ru and
+  Goofish are not in `TMD_HOSTS`. A punishment there has to pass the
+  structural rule, and an absolute punish URL on those hosts is not a target
+  (only TMD hosts are). Whether they serve this punishment at all is
+  unverified, and this is the residual most likely to matter. When a real one
+  is seen, the fix is one line: add the host to `TMD_HOSTS`. Do not add hosts
+  without a sighting.
+- A punish URL held in one inline script and navigated to by an external
+  (`src=`) script is not recognized; nor is navigation through
+  `setAttribute`, `location["href"]`, a ternary or `document.write('<meta ...>')`.
+- Variables are matched by name across a document's inline scripts, not by
+  scope, and still count when the navigating script reassigns them first.
+  Only the first 16 are remembered.
+- A `.src` set counts when the script creates any iframe or frame, not only
+  when it is that frame's.
+- The script masker tells a regex literal from division by the token before
+  it, and does not follow a template literal nested in `${...}`. A misread
+  can hide a navigation or make one out of a string's contents, e.g.
+  `var k = i++ / 2, s = "/ location.href = '/_____tmd_____/punish?x=1'"; // the "quote`,
+  ``var x = `${"`"}`; var y = "location.href = '...'"; // the "quote`` or
+  `if (ok) /"/.test(s); var y = "location.href = ..."`.
+- html.parser ends a script at its first `</script`. A browser does not while
+  a string in the script holds `<!--<script>` (the script's double-escaped
+  state), so markup after it, such as `</script><iframe src=...>`, is read as
+  a load the browser never makes.
+- `<noscript>` content (a meta refresh, a `<script src>`) and dead code are
+  read, though a browser with scripting on never acts on them.
+- Comment edge cases where html.parser and browsers part ways (`<!--> -->`)
+  can hide or expose markup.
+- A scheme without slashes (`https:host/...`) is not a target.
+- HTML inside an SVG `<foreignObject>` is not read. Outside it, SVG and
+  MathML content loads nothing, except the tags that end it in a browser
+  (`<meta>`, `<embed>` and the rest of the HTML standard's breakout list).
+- Only the first 512,000 characters are read (`MAX_PARSE_CHARS`), and
+  `wafer._base` reads the issued URL from the same head, so a longer body is
+  judged on its head. A script the cap cuts is read up to the cut, as its end
+  tag lies beyond. One still open at the document's real end is not: the HTML
+  standard marks it already started, and a browser never runs it.
 
 #### MTop reCAPTCHA punishments (`action=captcharecaptcha`)
 

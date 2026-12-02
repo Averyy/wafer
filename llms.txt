@@ -1155,7 +1155,12 @@ one of these strings:
                  (redflagdeals.com; solved inline, no browser needed)
 "cookie_gate"  - site-owned "Continue" page whose script writes a fixed cookie
                  and reloads (fccid.io; solved inline, no browser needed)
-"tmd"          - Alibaba TMD (inline warm-up; browser for Baxia/reCAPTCHA)
+"tmd"          - Alibaba TMD (inline warm-up; browser for Baxia/reCAPTCHA).
+                 HTTP 200 only. On alibaba.com, aliexpress.com, aliexpress.us,
+                 taobao.com, tmall.com and 1688.com any page naming
+                 /_____tmd_____/punish is TMD; elsewhere only a page that loads
+                 that URL itself (redirect, frame, or its punishment title), so
+                 a page merely quoting one is returned as content.
 "amazon"       - Amazon CAPTCHA (solved inline, no browser needed)
 "reddit"       - Reddit cold-session JSON/HTML gate (inline first; optional browser recovery)
                  (Reddit JSON reads normally never see it: they go through

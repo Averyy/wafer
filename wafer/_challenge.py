@@ -24,6 +24,7 @@ from wafer._solvers import (
     is_reddit_verification,
     reddit_solve_origin,
 )
+from wafer._tmd import is_tmd_challenge
 
 logger = logging.getLogger("wafer")
 
@@ -706,8 +707,11 @@ def detect_challenge(
         logger.info("Challenge detected: cookie_gate")
         return ChallengeType.COOKIE_GATE
 
-    # TMD (Alibaba) — punish page, status 200
-    if status_code == 200 and "/_____tmd_____/punish" in body:
+    # TMD (Alibaba) - punish page, status 200. Structural off Alibaba's own
+    # hosts, like the PoW and cookie-gate arms, so a page quoting a punish URL
+    # (an issue tracker page, 190 KB, 2026-12-01) is not sent to a browser
+    # solve with nothing to solve (see is_tmd_challenge).
+    if status_code == 200 and is_tmd_challenge(body, url):
         logger.info("Challenge detected: tmd")
         return ChallengeType.TMD
 

@@ -499,9 +499,11 @@ _AMAZON_BODY = """
 </body></html>
 """
 
-# TMD body
+# TMD body: the punish redirect as a document issues it. Bare text naming the
+# path is a page quoting it, which detection leaves alone (wafer/_tmd.py).
 _TMD_BODY = (
-    "<html><body>/_____tmd_____/punish redirect</body></html>"
+    '<html><meta http-equiv="refresh" content="0;url=/_____tmd_____/punish">'
+    "</html>"
 )
 
 class TestACWSolverIntegration:
@@ -1080,8 +1082,8 @@ class _TMDHandler(BaseHTTPRequestHandler):
             self._respond(200, "<html>Real TMD content</html>")
         else:
             body = (
-                "<html>/_____tmd_____/punish redirect"
-                "</html>"
+                '<html><meta http-equiv="refresh"'
+                ' content="0;url=/_____tmd_____/punish"></html>'
             )
             self._respond(200, body)
 
