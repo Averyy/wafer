@@ -2,9 +2,9 @@
 
 A punishment is a document that loads an issued ``/_____tmd_____/punish`` URL
 itself. A page that quotes one is a page. On TMD hosts the bare marker still
-decides, since no raw body of a search punishment is checked in
-(docs/ref-baxia.md); a captured dialog document and iframe element are in
-tests/fixtures.
+decides, since the real alibaba.com search punishment names the path only in
+a config literal (docs/ref-baxia.md); that capture, and a captured AliExpress
+dialog document and iframe element, are in tests/fixtures.
 """
 
 import contextlib
@@ -904,10 +904,10 @@ class TestRenderedDocuments:
             assert _detect(page, url) is None
 
     def test_raw_search_punishment_without_markup_is_tmd_on_its_host(self):
-        """The raw alibaba.com search punishment was 89,630 bytes with no
-        title, and no capture of its markup exists, so on TMD hosts the
-        marker alone decides. A markup rule built from synthetic fixtures
-        must not be what lets a real punishment through as content."""
+        """The raw alibaba.com search punishment is 89,630 characters with no
+        title and no loading markup (see TestCapturedAlibabaSearchPunishment
+        for the real one), so on TMD hosts the marker alone decides. A markup
+        rule must not be what lets a real punishment through as content."""
         unstructured = "<html><body>" + _filler(89_000) + _P + "</body></html>"
         assert find_tmd_punish_target(unstructured) is None
         for url in _TMD_URLS:
@@ -1009,6 +1009,85 @@ class TestCapturedAliExpressDialog:
         assert url.startswith("https://recom-acs.aliexpress.com:443//h5/")
         assert "&amp;" not in url
         assert _tmd_is_recaptcha_challenge(url)
+
+
+class TestCapturedAlibabaSearchPunishment:
+    """The alibaba.com search punishment as served on 2026-12-02.
+
+    The first request of a cold wafer session to a search URL answered HTTP
+    200 with 89,630 characters (the figure the July note gave). The fixture
+    has CRLF line endings normalized to LF and these values redacted:
+    x5secdata (copied into SECDATA), NCTOKENSTR (zeroed at both sites; it
+    equals the bxuuid response header), qrcode, pp.enc, pp.t and a nonce. It
+    is an ordinary page: no title, no meta refresh, no iframe, and the path
+    only inside a ``window._config_`` literal that no inline script reads or
+    navigates to (the external scripts were not captured). That is the shape
+    the TMD-host exception exists for.
+    """
+
+    _FIXTURE = "alibaba_tmd_search_punishment_2026-12-02.html"
+    _SEARCH_URL = "https://www.alibaba.com/trade/search?SearchText=usb%20c%20cable"
+
+    def _body(self) -> str:
+        return (_FIXTURES / self._FIXTURE).read_text(encoding="utf-8")
+
+    def test_shape(self):
+        body = self._body()
+        assert len(body) > 85_000
+        assert body.count(_P) == 1
+        assert body.index(_P) > 75_000
+        lowered = body.lower()
+        assert "<title" not in lowered
+        assert "http-equiv" not in lowered
+        assert "<iframe" not in lowered
+        literal = '"url":"/trade/search' + _P + "?x5secdata=REDACTED"
+        assert literal in body
+        assert '"action": "captcha"' in body
+        navigation = (
+            r"\blocation(?:\.href)?\s*=(?!=)"
+            r"|\blocation\.(?:replace|assign)\s*\("
+            r"|\bwindow\.open\s*\("
+        )
+        assert re.search(navigation, body) is None
+
+    def test_fixture_is_redacted(self):
+        """A re-capture that forgets to redact fails here, not in review."""
+        body = self._body()
+        assert body.count("REDACTED") == 6
+        assert body.count("0" * 32) == 2
+        assert "x5secdata=REDACTED" in body
+        assert not re.search(r"x5secdata=(?!REDACTED)[^&\"'\s<>]", body)
+        assert not re.search(r"\b[0-9a-f]{32}\b", body.replace("0" * 32, ""))
+
+    def test_tmd_hosts_keep_the_bare_marker(self):
+        body = self._body()
+        for url in (self._SEARCH_URL, *_TMD_URLS):
+            assert is_tmd_challenge(body, url)
+            assert _detect(body, url) == ChallengeType.TMD
+
+    def test_structural_rule_alone_does_not_recognize_it(self):
+        """Characterization, not a goal: off a TMD host nothing in this
+        document loads or navigates to the punish URL, so it is read as a
+        page that names one. This is why the host exception is load-bearing;
+        if this starts failing, the rule has learned the shape and the
+        exception can be revisited (docs/ref-baxia.md)."""
+        body = self._body()
+        assert find_tmd_punish_target(body) is None
+        assert not is_tmd_punish_page(body)
+        for url in _OTHER_URLS:
+            assert _detect(body, url) is None
+
+    def test_only_a_200_counts(self):
+        body = self._body()
+        assert _detect(body, self._SEARCH_URL, status=403) is None
+
+    def test_issued_url_selects_the_slider(self):
+        """Budgeting reads the config literal's URL, which carries no
+        ``action``: the slider flavour, not reCAPTCHA."""
+        url = _tmd_punish_url_from_body(self._body(), self._SEARCH_URL)
+        assert url is not None
+        assert url.split("?")[0].endswith(_P)
+        assert not _tmd_is_recaptcha_challenge(url)
 
 
 class TestEachRule:

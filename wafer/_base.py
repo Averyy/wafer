@@ -366,9 +366,11 @@ def _tmd_punish_url_from_body(body: str, base_url: str) -> str | None:
 
     MTop answers an API call with the punishment URL already bearing its
     ``action`` (``captcharecaptcha`` for the Google reCAPTCHA flavour). A
-    plain page navigation only carries a bare redirect and MTop issues the
-    action later, inside the browser -- so this returns None there and the
-    caller keeps its conservative default.
+    page punishment can name the issued URL with no ``action`` at all (the
+    slider flavour: the alibaba.com search punishment holds a relative URL in
+    a config literal), and MTop issues the action later, inside the browser --
+    so no ``action`` is found there and the caller keeps its conservative
+    default.
 
     The URL the document itself loads comes first: a page can quote other
     punish URLs before it. Its value is already decoded (an attribute value

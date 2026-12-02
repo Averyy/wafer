@@ -83,9 +83,9 @@ wafer/browser/
 
 ### TMD Challenge Flow
 
-1. wreq HTTP client hits Alibaba/AliExpress → 200 with JS redirect to `/_____tmd_____/punish?x5secdata=...` (as first described; see "Punishment document: what was measured" below)
-2. Punish page has no `<head>` -bare `<script>` tag with redirect + config (no capture of this shape is checked in)
-3. Redirect loads NoCaptcha SDK which renders slider widget
+1. wreq HTTP client hits Alibaba/AliExpress → 200 with the punishment document, which names `/_____tmd_____/punish?x5secdata=...` (see "Punishment document: what was measured" below)
+2. The alibaba.com search punishment captured 2026-12-02 is an ordinary HTML document (`<head>`, external and inline scripts) whose `window._config_` holds that URL as a `"url"` literal; it has no meta refresh and no inline navigation (an earlier description here, from before any capture, said "JS redirect")
+3. Its scripts load the NoCaptcha SDK, which renders the slider widget
 4. User drags slider → behavioral payload sent server-side
 5. On success, the browser either mints a new/changed target-scoped `x5sec` or
    reaches a challenge-free exact application document
@@ -95,14 +95,17 @@ wafer/browser/
 
 #### Punishment document: what was measured
 
-The redirect description above predates any capture. One real document and
-one real iframe element of the item-page dialog are checked in (2026-12-02,
-below); no raw body of a search punishment is. What was measured, 2026-07-29
-(the TMD report resolved in `b673126`):
+The redirect description in older notes predates any capture. Three real
+captures are checked in (2026-12-02, below): the alibaba.com search
+punishment, and a document and an iframe element of the AliExpress item-page
+dialog. No raw body of the AliExpress search punishment is. What was
+measured, 2026-07-29 (the TMD report resolved in `b673126`):
 
-- `alibaba.com/trade/search`: HTTP 200, 89,630 bytes, byte-identical across 6
-  attempts, no `<title>`. It names `punish`, `captcha`, `x5sec`,
-  `_____tmd_____`, `slide` and `verify`; its markup was not kept.
+- `alibaba.com/trade/search`: HTTP 200, 89,630 characters (the note said
+  bytes; the same length on 6 attempts, though per-request values in the page
+  make byte-identical unlikely), no `<title>`. It names `punish`, `captcha`, `x5sec`,
+  `_____tmd_____`, `slide` and `verify`; its markup was not kept then (a
+  fresh capture of the same size is below).
 - `aliexpress.com` search: HTTP 200, 2,387 bytes.
 - The rendered DOM left at the application URL after a failed slide: ~119 KB,
   titled `Captcha Interception`.
@@ -120,7 +123,7 @@ risk endpoints refused (`ERR_CONNECTION_REFUSED`), so what triggered the
 punishment is not established: this records the dialog's markup, not when it
 appears.
 
-Two fixtures are checked in, in `tests/fixtures/`. The dialog document
+Two dialog fixtures are checked in, in `tests/fixtures/`. The dialog document
 (`aliexpress_tmd_dialog_document_2026-12-02.html`) is the real body with CRLF
 line endings normalized to LF and these values redacted: x5secdata, uuid,
 qrcode, rand and trid/asid (`SECDATA`, `NCTOKENSTR` and the tracker's `c1` are
@@ -153,11 +156,52 @@ and the real DOM was not saved.
   real offset). The real 381 KB DOM itself was not run through it. Neither
   covers a search punishment, so the host exception stays.
 
-With no raw search-punishment body on file, a TMD host is not held to a markup
-rule: there the bare marker decides, so a real punishment is never returned as
-content.
+Captured 2026-12-02, the alibaba.com search punishment
+(`tests/fixtures/alibaba_tmd_search_punishment_2026-12-02.html`). The first
+request of a cold wafer session to `alibaba.com/trade/search?SearchText=...`
+(no browser solver, `max_retries=0`, `max_rotations=0`) was HTTP 200, 89,630
+characters (90,731 bytes), the figure the 2026-07-29 note gave. Wafer's inline
+TMD handling, which has its own cap, then warmed the session and, in that run,
+the retry returned a short page (11,298 characters, no challenge), so the body
+was recorded before the retry:
+
+- No `<title>`, no meta refresh, no iframe, no frame, embed or object. A normal
+  `<head>` (3 meta tags) and 12 scripts: 8 external (7 from `g.alicdn.com`,
+  `awsc.js` among them, and 1 from `s.alicdn.com`) and 4 inline (a 79 KB
+  obfuscated script, the `_config_` block, a language shim and the trace
+  setup).
+- The path appears once, at character 81,279 of 89,630 as served, in the config
+  literal `"url":"/trade/search/_____tmd_____/punish?x5secdata=.."`: relative,
+  no host, beside `"action": "captcha"`, `"FORMACTIOIN": "/trade/search/_____tmd_____/verify/"`
+  and `"BXSTEP": "100"`. No inline script reads `_config_.url` or navigates:
+  they read only `location.search`, `location.href`, `_config_.action` and
+  `_config_.NCTOKENSTR`, and the obfuscated script's decoded string table has
+  no `url`, `assign`, `open` or `write` (a name built at run time cannot be
+  ruled out). The external scripts were not captured; they presumably act on
+  the config.
+- Response headers include `bxpunish: 1` (as on the dialog document),
+  `cache-control: max-age=0, no-cache, no-store`, `edge-type: akamai` and
+  `server: Tengine`. Detection does not use `bxpunish`. Both real captures
+  carry it, and a header test would recognize this body off every TMD host
+  (closing the Alibaba-group residual below); it is not implemented.
+- The structural rule does not recognize it: there is no loading markup and
+  no navigating script. The bare marker on a TMD host does. This is the shape
+  the host exception exists for, and the fixture's test pins both halves.
+- The fixture is the body with CRLF line endings normalized to LF and these
+  values redacted: x5secdata (also copied into `SECDATA`), `NCTOKENSTR`
+  (zeroed at both sites; it equals the `bxuuid` response header), qrcode, the
+  `pp.enc` blob, `pp.t` and the nonce. `NCAPPKEY`, the config's vendor app key
+  that every visitor receives, is kept.
+
+Two more cold GETs of AliExpress search pages (905,021 and 873,133 characters,
+200, no marker) did not trigger the AliExpress search punishment (2,387 bytes
+in July). It remains uncaptured.
+
+A TMD host is not held to a markup rule: there the bare marker decides, so a
+real punishment is never returned as content. The captured alibaba.com
+punishment is why: its only mention of the path is a config literal.
 Everywhere else the rule is structural (`wafer/_tmd.py`), built from the
-shapes above and synthetic fixtures (`tests/test_tmd_detection.py`). Known
+dialog captures and synthetic fixtures (`tests/test_tmd_detection.py`). Known
 residuals, all off TMD hosts (on them the marker decides):
 
 - **Other Alibaba-group hosts.** Lazada, Miravia, Daraz, aliexpress.ru and
