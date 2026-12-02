@@ -439,7 +439,12 @@ bootstrap fails:
   sets the `__uzm*` clearance on the origin, so wafer replays the original URL
   on the same jar.
 - **Amazon CAPTCHA** -Parses the captcha form and submits it programmatically.
-- **TMD (Alibaba TMD)** -First warms the session by fetching the homepage.
+- **TMD (Alibaba TMD)** -Detected on an HTTP 200 page that names the
+  `/_____tmd_____/punish` path. On Alibaba, AliExpress, Taobao, Tmall and 1688
+  hosts that is enough. On any other host the page has to load that URL itself
+  (a redirect, a frame, a script that navigates to it), so a page that only
+  quotes one, such as an issue tracker page or a README, is returned as
+  content. First warms the session by fetching the homepage.
   If the issued punishment flow persists, the configured browser handles its
   Baxia slider or reCAPTCHA. A new target-scoped `x5sec` is imported for the
   authoritative native-HTTP replay. If Chrome instead reaches a validated,

@@ -4,6 +4,32 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.7.20 - 2026-12-02
+
+### Fixed
+
+- A page that only quotes an Alibaba TMD punish URL is no longer taken for a
+  TMD gate. Any HTTP 200 HTML page naming `/_____tmd_____/punish` (an issue
+  tracker page, a README, a blog post) was classified as TMD, sent through the
+  homepage warm-up and a browser solve with nothing to solve, and ended in
+  `ChallengeDetected` after spending the caller's whole timeout. Fetching a
+  190 KB issue page that quotes one took 59 s and two browser launches, and
+  now returns the page in about a second.
+- On `alibaba.com`, `aliexpress.com`, `aliexpress.us`, `taobao.com`,
+  `tmall.com` and `1688.com` (any subdomain) the path alone still decides, as
+  before. On any other host, including a call with no URL, the punish URL has
+  to be what the document itself loads: a meta refresh, a frame, script,
+  embed or object source, a script that navigates to it, or the page's own
+  "Captcha Interception" title. Only the first 512,000 characters of a body
+  are examined. Other Alibaba-group hosts (Lazada, Miravia, Daraz,
+  `aliexpress.ru`) are judged by that rule too until one is seen serving a
+  punishment; `docs/ref-baxia.md` lists the residuals.
+- The pattern that reads an issued punish URL out of a response body took
+  quadratic time: 2.7 s for a redirect followed by 20,000 slashes, run on the
+  event loop of an async session, where a request timeout cannot interrupt
+  it. It is a bounded search now, a URL on a host outside that list is no
+  longer returned, and the query fields it parses are capped.
+
 ## 0.7.19 - 2026-11-25
 
 ### Fixed
