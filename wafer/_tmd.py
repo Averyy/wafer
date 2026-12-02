@@ -693,7 +693,7 @@ def is_tmd_punish_page(body: str) -> bool:
 def is_tmd_challenge(body: str, url: str | None) -> bool:
     """Whether a status-200 *body* fetched from *url* is a TMD punishment.
 
-    On a TMD host the marker alone decides: no raw punishment body is
+    On a TMD host the marker alone decides: no raw search-punishment body is
     checked in, and the measured one (alibaba.com search, 89,630 bytes, no
     title) could not be held to a markup rule. Anywhere else, including
     ``url=None``, the document must load the punish URL itself.

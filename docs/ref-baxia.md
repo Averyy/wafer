@@ -95,9 +95,10 @@ wafer/browser/
 
 #### Punishment document: what was measured
 
-The redirect description above predates any capture, and no raw punishment
-body is checked in. What was measured, 2026-07-29 (the TMD report resolved in
-`b673126`):
+The redirect description above predates any capture. One real document and
+one real iframe element of the item-page dialog are checked in (2026-12-02,
+below); no raw body of a search punishment is. What was measured, 2026-07-29
+(the TMD report resolved in `b673126`):
 
 - `alibaba.com/trade/search`: HTTP 200, 89,630 bytes, byte-identical across 6
   attempts, no `<title>`. It names `punish`, `captcha`, `x5sec`,
@@ -109,8 +110,52 @@ body is checked in. What was measured, 2026-07-29 (the TMD report resolved in
   detection never sees: the content type exempts it. Callers read the issued
   URL from it.
 
-With no raw body on file, a TMD host is not held to a markup rule: there the
-bare marker decides, so a real punishment is never returned as content.
+Captured 2026-12-02. A cold wafer GET of an AliExpress item page (78,173 bytes,
+200) and of a search page (886,353 bytes, 200) carried no marker and no
+challenge. The same item page loaded once in Playwright MCP's Chrome (not
+wafer's hardened browser) rendered normally (381,390 characters, product
+title) and then showed the reCAPTCHA dialog, so the dialog exists only in the
+rendered DOM. That session's console showed AliExpress's device-fingerprint and
+risk endpoints refused (`ERR_CONNECTION_REFUSED`), so what triggered the
+punishment is not established: this records the dialog's markup, not when it
+appears.
+
+Two fixtures are checked in, in `tests/fixtures/`. The dialog document
+(`aliexpress_tmd_dialog_document_2026-12-02.html`) is the real body with CRLF
+line endings normalized to LF and these values redacted: x5secdata, uuid,
+qrcode, rand and trid/asid (`SECDATA`, `NCTOKENSTR` and the tracker's `c1` are
+copies of those). The iframe element (`aliexpress_tmd_dialog_iframe_tag_2026-12-02.html`)
+is the dialog's iframe as the rendered DOM serialized it, x5secdata redacted,
+in a `J_MIDDLEWARE_FRAME_WIDGET` div: the rest of that wrapper was not kept,
+and the real DOM was not saved.
+
+- The rendered DOM names the path exactly once, at character 380,131 of
+  381,390: an absolute `<iframe src="https://recom-acs.aliexpress.com:443//h5/<api>/1.0/_____tmd_____/punish?x5secdata=..&x5step=2&action=captcharecaptcha&pureCaptcha=">`
+  in a `J_MIDDLEWARE_FRAME_WIDGET` div, after a 关闭 (close) element,
+  positioned absolutely at 370 by 480. The page's own title is the product's.
+- The iframe's document, the dialog document, was HTTP 200 as observed in the
+  session and is 6,114 bytes decoded (served `content-encoding: gzip`, CRLF
+  line endings). Its response carries the header `bxpunish: 1`. It has no
+  `<title>`, no meta refresh and no navigating script. It holds an inner
+  iframe (`recaptcha=1&iframe=1&x5step=3`, protocol-relative, port 443, with
+  uuid, qrcode and redirectURL parameters), the QR code and a "Click to
+  feedback" link, and its `window._config_` holds `action: "captcharecaptcha"`
+  and the inner URL as a string. The issued URL is the outer iframe's
+  (`x5step=2`). A header-based signal (`bxpunish`) exists; detection does not
+  use it.
+- The inner `x5step=3` document is the splash itself (the AliExpress logo,
+  "We need to check if you are a robot", the checkbox) and hosts the
+  reCAPTCHA frame. It does not contain `/_____tmd_____/punish`; it names
+  `_____tmd_____` only in a `/report` path and a regex.
+- The structural rule alone, off every TMD host and with no URL, recognizes the
+  dialog document (by its inner iframe) and a stand-in page built around the
+  captured iframe element (about 380 KB of filler, the marker at about the
+  real offset). The real 381 KB DOM itself was not run through it. Neither
+  covers a search punishment, so the host exception stays.
+
+With no raw search-punishment body on file, a TMD host is not held to a markup
+rule: there the bare marker decides, so a real punishment is never returned as
+content.
 Everywhere else the rule is structural (`wafer/_tmd.py`), built from the
 shapes above and synthetic fixtures (`tests/test_tmd_detection.py`). Known
 residuals, all off TMD hosts (on them the marker decides):

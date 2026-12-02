@@ -2,11 +2,15 @@
 
 A punishment is a document that loads an issued ``/_____tmd_____/punish`` URL
 itself. A page that quotes one is a page. On TMD hosts the bare marker still
-decides, since no raw punishment body is checked in (docs/ref-baxia.md).
+decides, since no raw body of a search punishment is checked in
+(docs/ref-baxia.md); a captured dialog document and iframe element are in
+tests/fixtures.
 """
 
 import contextlib
 import json
+import pathlib
+import re
 import signal
 import threading
 import time
@@ -911,6 +915,100 @@ class TestRenderedDocuments:
             assert _detect(unstructured, url, status=403) is None
         for url in _OTHER_URLS:
             assert _detect(unstructured, url) is None
+
+
+_FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+
+
+class TestCapturedAliExpressDialog:
+    """The punishment dialog as AliExpress served it on 2026-12-02.
+
+    Loading an item page in a browser answered with the page and, over it, a
+    reCAPTCHA dialog: an iframe over the page (the splash itself, "We need to
+    check if you are a robot", is a further frame inside the dialog's
+    document). Two fixtures, redacted of tokens (x5secdata, uuid, qrcode,
+    rand, trid/asid): the dialog's document, as served, and the dialog's
+    iframe element as the rendered DOM serialized it, in a wrapper div of the
+    same class and nothing else of the real wrapper. The raw item page wafer's
+    HTTP client got a moment earlier had no marker (78 KB, 200); the dialog
+    exists only in the rendered DOM. The real DOM (381,390 characters, the
+    marker at 380,131) was not saved, so the "item page" here is a stand-in:
+    filler up to the same offset, then the captured element.
+    """
+
+    _DOCUMENT = "aliexpress_tmd_dialog_document_2026-12-02.html"
+    _IFRAME_TAG = "aliexpress_tmd_dialog_iframe_tag_2026-12-02.html"
+    _ITEM_URL = "https://www.aliexpress.com/item/1005006505041416.html"
+
+    @staticmethod
+    def _read(name: str) -> str:
+        return (_FIXTURES / name).read_text(encoding="utf-8")
+
+    def _item_page(self, before: str = "") -> str:
+        """A page whose only marker sits near its end, as the real one did."""
+        return (
+            "<html><head><title>UGREEN 100W USB C to USB C Cable</title></head><body>"
+            + before
+            + '<div class="pdp-item"><p>item</p></div>\n' * 9_500
+            + self._read(self._IFRAME_TAG)
+            + "</body></html>"
+        )
+
+    def test_dialog_document_shape(self):
+        """No title, no meta refresh, no navigating script: its only link to
+        the punish path is the inner iframe's src and its config literal."""
+        body = self._read(self._DOCUMENT)
+        assert _P in body
+        assert "<title" not in body.lower()
+        assert "http-equiv" not in body.lower()
+        navigation = (
+            r"\blocation(?:\.href)?\s*=(?!=)"
+            r"|\blocation\.(?:replace|assign)\s*\("
+            r"|\bwindow\.open\s*\("
+        )
+        assert re.search(navigation, body) is None
+
+    def test_dialog_document_is_tmd_by_markup_alone(self):
+        """Off a TMD host, with no URL, the iframe src (protocol-relative,
+        port 443, on a TMD host) is what makes it a punishment."""
+        body = self._read(self._DOCUMENT)
+        assert is_tmd_punish_page(body)
+        target = find_tmd_punish_target(body)
+        assert target is not None
+        assert target.startswith("//recom-acs.aliexpress.com:443/h5/")
+        assert target.split("?")[0].endswith(_P)
+        for url in (*_TMD_URLS, *_OTHER_URLS):
+            assert _detect(body, url) == ChallengeType.TMD
+
+    def test_iframe_in_a_large_item_page_is_tmd_by_markup_alone(self):
+        page = self._item_page()
+        assert len(page) > 380_000
+        assert page.count(_P) == 1
+        assert page.index(_P) > 375_000
+        assert is_tmd_punish_page(page)
+        for url in (self._ITEM_URL, *_TMD_URLS, *_OTHER_URLS):
+            assert _detect(page, url) == ChallengeType.TMD
+
+    def test_page_without_the_dialog_is_the_page(self):
+        page = self._item_page().replace(self._read(self._IFRAME_TAG), "")
+        assert _P not in page
+        for url in (self._ITEM_URL, *_OTHER_URLS):
+            assert _detect(page, url) is None
+
+    def test_issued_url_is_read_from_the_iframe_and_selects_recaptcha(self):
+        """Budgeting and dispatch read the issued URL the document loads:
+        the dialog's own iframe carries ``action=captcharecaptcha``, with the
+        ``&amp;`` it was serialized with decoded."""
+        quoted = (
+            "<p>see https://acs.aliexpress.com/h5/x/1.0" + _P + "?x5secdata=old"
+            "&x5step=1</p>\n"
+        )
+        url = _tmd_punish_url_from_body(self._item_page(before=quoted), self._ITEM_URL)
+        assert url is not None
+        assert "x5secdata=old" not in url
+        assert url.startswith("https://recom-acs.aliexpress.com:443//h5/")
+        assert "&amp;" not in url
+        assert _tmd_is_recaptcha_challenge(url)
 
 
 class TestEachRule:
