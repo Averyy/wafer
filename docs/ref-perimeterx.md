@@ -148,6 +148,34 @@ PX can reject a hold mid-way -the bar fills to 17-37% then shrinks back to 0%. N
 
 **Local mock**: `tests/px_captcha_local.html` -random delays, decoy frames, honeypot. Solver passes reliably.
 
+## Captcha served as a 200 behind a redirect (www.samsclub.com, 2026-12-06)
+
+A product page (`/ip/<slug>/<id>`) answers a plain client with a 307 to
+`/are-you-human?url=<base64>&uuid=<uuid>&vid=&g=b`, which returns the captcha
+document as HTTP 200 (16 KB, `<div id="px-captcha">`, `_pxAppId='PXsLC3j22K'`,
+`/px/<appId>/captcha/captcha.js?a=c&m=0&g=b`). Two things were wrong:
+
+- Detection read PerimeterX's body markers only on 403/429, so the 200 was
+  returned as content (`challenge_type=None`). `is_px_captcha_page` now
+  recognises the document at any status, and only structurally: the mount
+  element AND the app id must both be live markup, so a page that merely
+  quotes them or loads the sensor script is not a challenge
+  (`tests/test_px_captcha_page.py`, real page in `tests/fixtures`).
+- The retry loop was parked on the redirect target, so a rotation or browser
+  solve loaded `/are-you-human`, which shows the captcha to everyone. A stock
+  Google Chrome loading the product URL was served the page directly (200, no
+  captcha, `__NEXT_DATA__`, same machine and window). The loop now rewinds to
+  the original request, as it already does for Radware, when the captcha was
+  reached through a redirect.
+
+Measured after the fix: with a browser solver configured, the product page came
+back 200 (311,870 B, real `__NEXT_DATA__`, `product.upc` "016000401068") in
+3.9 s. Before it, the solve aimed at `/are-you-human` found the press-and-hold,
+held the full 20 s and timed out. Not established: whether the 3.9 s read came
+from the rewound HTTP retry or from the browser solve, since the run's log
+showed only the detection line before the page arrived; and whether
+`/are-you-human` itself is ever solvable.
+
 ## Testing
 
 ### How to Trigger PX

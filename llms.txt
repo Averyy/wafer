@@ -1144,7 +1144,13 @@ one of these strings:
                  raises ChallengeDetected with the response, or returns the marked
                  403 in inspection mode (max_rotations=0). No fingerprint rotation.
 "datadome"     - DataDome
-"perimeterx"   - PerimeterX / HUMAN Security
+"perimeterx"   - PerimeterX / HUMAN Security. Recognised from its 403/429 pages and
+                 cookies, and from its captcha document at ANY status: the page with a
+                 live `<div id="px-captcha">` and `_pxAppId`, which some sites
+                 (www.samsclub.com) serve as HTTP 200 after a redirect to
+                 /are-you-human. When that page is reached by redirect, the retry or
+                 browser solve is aimed at the URL you requested, not the redirect
+                 target, and the raised error or returned response names your URL.
 "imperva"      - Imperva / Incapsula
 "kasada"       - Kasada
 "shape"        - F5 Shape

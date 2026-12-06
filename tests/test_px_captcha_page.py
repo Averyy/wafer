@@ -1,0 +1,122 @@
+"""PerimeterX's captcha served as an ordinary 200 (www.samsclub.com).
+
+A product page answered with a 307 to ``/are-you-human?url=...&uuid=...``, and
+that URL returns PerimeterX's captcha document as HTTP 200. wafer followed the
+redirect and classified nothing: PerimeterX's body markers were only read on
+403/429, so a caller got a 16 KB interstitial as a successful read, and a
+retry or browser solve would have been aimed at the captcha URL, which shows
+the captcha to everyone, instead of the product page, which a stock Chrome is
+served directly (measured 2026-12-06).
+"""
+
+import pathlib
+
+import pytest
+
+from tests.conftest import MockResponse, make_async_session, make_sync_session
+from wafer._challenge import ChallengeType, detect_challenge, is_px_captcha_page
+from wafer._errors import ChallengeDetected
+
+_FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+_CAPTCHA = (_FIXTURES / "samsclub_px_are_you_human_2026-12-06.html").read_text(
+    encoding="utf-8"
+)
+_PRODUCT = "https://www.samsclub.com/ip/honey-nut-cheerios-cereal-2boxes-27-5oz/13605456608"
+_CAPTCHA_URL = (
+    "https://www.samsclub.com/are-you-human?url=L2lw&uuid=23173ba5-f1c5-11f1-"
+    "85ce-7c218eac006b&vid=&g=b"
+)
+_REAL_PAGE = "<html><body>" + "Honey Nut Cheerios " * 200 + "</body></html>"
+
+
+class TestIsPxCaptchaPage:
+    def test_the_real_captured_page(self):
+        assert is_px_captcha_page(_CAPTCHA)
+
+    def test_detected_at_status_200(self):
+        assert (
+            detect_challenge(200, {}, _CAPTCHA, _CAPTCHA_URL)
+            is ChallengeType.PERIMETERX
+        )
+
+    def test_detected_without_a_url(self):
+        assert detect_challenge(200, {}, _CAPTCHA) is ChallengeType.PERIMETERX
+
+    def test_quoted_markup_is_not_a_challenge(self):
+        """A page that shows the markup as text (docs, a bug report)."""
+
+        body = (
+            "<p>Add &lt;div id=&quot;px-captcha&quot;&gt; and set "
+            "window._pxAppId = 'PXabc123' on your page.</p>"
+        )
+        assert not is_px_captcha_page(body)
+        assert detect_challenge(200, {}, body) is None
+
+    def test_the_element_alone_is_not_enough(self):
+        assert not is_px_captcha_page('<div id="px-captcha"></div>')
+
+    def test_the_app_id_alone_is_not_enough(self):
+        """Sites load PerimeterX's sensor on ordinary pages."""
+
+        body = "<script>window._pxAppId = 'PXsLC3j22K';</script><p>hello</p>"
+        assert not is_px_captcha_page(body)
+        assert detect_challenge(200, {}, body) is None
+
+    def test_a_normal_page_is_untouched(self):
+        assert detect_challenge(200, {}, _REAL_PAGE) is None
+
+
+def _redirect_then_captcha():
+    return [
+        MockResponse(307, {"location": _CAPTCHA_URL}, ""),
+        MockResponse(200, {}, _CAPTCHA),
+    ]
+
+
+class TestRetryTargetsTheOriginalUrl:
+    def test_sync_rotation_goes_back_to_the_product_page(self):
+        session, mock = make_sync_session(
+            _redirect_then_captcha(), max_rotations=1, max_retries=0
+        )
+        with pytest.raises(ChallengeDetected) as excinfo:
+            session.get(_PRODUCT)
+        assert excinfo.value.challenge_type == "perimeterx"
+        requested = [entry[1] for entry in mock.request_log]
+        assert requested[:3] == [_PRODUCT, _CAPTCHA_URL, _PRODUCT]
+
+    def test_sync_response_names_the_callers_url_not_the_captcha(self):
+        """Without rotations the challenge is returned, flagged, not raised."""
+
+        session, _ = make_sync_session(
+            _redirect_then_captcha(), max_rotations=0, max_retries=0
+        )
+        resp = session.get(_PRODUCT)
+        assert resp.challenge_type == "perimeterx"
+        assert resp.url == _PRODUCT
+
+    def test_a_redirect_that_is_not_a_captcha_is_not_rewound(self):
+        """Only the captcha document triggers the rewind."""
+
+        session, mock = make_sync_session(
+            [
+                MockResponse(302, {"location": "https://www.samsclub.com/p2"}, ""),
+                MockResponse(200, {}, _REAL_PAGE),
+            ]
+        )
+        resp = session.get(_PRODUCT)
+        assert resp.url == "https://www.samsclub.com/p2"
+        assert [entry[1] for entry in mock.request_log] == [
+            _PRODUCT,
+            "https://www.samsclub.com/p2",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_async_rotation_goes_back_to_the_product_page(self):
+        session, mock = make_async_session(
+            _redirect_then_captcha(), max_rotations=1, max_retries=0
+        )
+        with pytest.raises(ChallengeDetected) as excinfo:
+            await session.get(_PRODUCT)
+        assert excinfo.value.challenge_type == "perimeterx"
+        requested = [entry[1] for entry in mock.request_log]
+        assert requested[:3] == [_PRODUCT, _CAPTCHA_URL, _PRODUCT]

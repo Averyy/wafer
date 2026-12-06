@@ -620,6 +620,29 @@ _AKAMAI_DENIAL_TITLE = re.compile(
 # PerimeterX's block and captcha pages, by body.
 _PX_BODY_MARKERS = ("perimeterx", "human.security", "press & hold", "px-captcha")
 
+# PerimeterX's captcha document: the element the captcha script mounts into
+# plus the app id it is configured with. Both are on the page PerimeterX serves
+# to a refused client and neither is on an ordinary page, so together they
+# identify the document whatever the status. www.samsclub.com answers a product
+# page with a 307 to /are-you-human, which returns this page as a plain 200
+# (2026-12-06), so the 403/429 body markers never saw it.
+_PX_CAPTCHA_ELEMENT = re.compile(r"""<div\b[^>]*\bid\s*=\s*["']px-captcha["']""", re.I)
+_PX_APP_ID = re.compile(r"""_pxAppId\s*=\s*["']PX[0-9A-Za-z]+["']""")
+
+
+def is_px_captcha_page(body: str) -> bool:
+    """Whether *body* is PerimeterX's captcha interstitial, at any status.
+
+    Structural on purpose: a page that merely mentions PerimeterX, quotes the
+    ``px-captcha`` id inside escaped markup, or loads its sensor script is not
+    a challenge. The captcha mount point and the app id must both be live
+    markup.
+    """
+
+    if "px-captcha" not in body or "_pxAppId" not in body:
+        return False
+    return bool(_PX_CAPTCHA_ELEMENT.search(body) and _PX_APP_ID.search(body))
+
 
 def is_akamai_denial(status_code: int, headers: dict[str, str], body: str) -> bool:
     """Mouser's explicit Akamai edge refusal, as distinct from its behavioral page.
@@ -861,6 +884,11 @@ def detect_challenge(
     if _matches_radware_markers(body_lower):
         logger.info("Challenge detected (body): radware")
         return ChallengeType.RADWARE
+
+    # PerimeterX's captcha document, on any status (see is_px_captcha_page).
+    if is_px_captcha_page(body):
+        logger.info("Challenge detected (body): perimeterx")
+        return ChallengeType.PERIMETERX
 
     # Body-based detection for 403/429
     if status_code in (403, 429):

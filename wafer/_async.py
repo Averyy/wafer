@@ -50,6 +50,7 @@ from wafer._challenge import (
     is_akamai_api_refusal,
     is_cloudflare_origin_refusal,
     is_kasada_api_refusal,
+    is_px_captcha_page,
     page_runs_turnstile,
 )
 from wafer._cookies import (
@@ -3035,6 +3036,29 @@ class AsyncSession(BaseSession):
                 # origin's health record rather than the WAF's, and every path
                 # out of here - inline replay, rotation, or the raised error -
                 # has to name the caller's request, not the captcha page.
+                # PerimeterX's captcha can be a redirect target too:
+                # www.samsclub.com answers a product page with a 307 to
+                # /are-you-human, whose 200 body is the captcha. The verdict
+                # was reached for the original request, and the page that
+                # asked is what a browser must load -- a stock Chrome loading
+                # the product URL is served it directly, while the redirect
+                # target shows the captcha to everyone. Rewind the same way.
+                if (
+                    challenge is ChallengeType.PERIMETERX
+                    and current_url != url
+                    and history
+                    and isinstance(body, str)
+                    and is_px_captcha_page(body)
+                ):
+                    current_url = url
+                    domain = extract_domain(url) or url
+                    redirects_followed = 0
+                    history = []
+                    m = original_m
+                    method = original_method
+                    kwargs.update(original_body_kwargs)
+                    extra_headers = original_extra_headers
+
                 if challenge is ChallengeType.RADWARE and current_url != url:
                     current_url = url
                     domain = extract_domain(url) or url

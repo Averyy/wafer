@@ -1,0 +1,522 @@
+<html lang="en">
+
+<head>
+  <title>Let us know you're not a robot - Sam's Club</title>
+  <meta name="viewport" content="width=device-width">
+  <link rel="icon" type="image/png" href="https://www.samsclub.com/favicon.ico">
+  <style>
+    /* Refactored and grouped CSS classes for clarity and maintainability */
+    @font-face {
+      font-family: canada-type-gibson;
+      src: url(https://use.typekit.net/af/ef2129/00000000000000003b9b387c/27/l?fvd=n4&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("woff2"), url(https://use.typekit.net/af/ef2129/00000000000000003b9b387c/27/d?fvd=n4&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("woff"), url(https://use.typekit.net/af/ef2129/00000000000000003b9b387c/27/a?fvd=n4&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("opentype");
+      font-display: auto;
+      font-style: normal;
+      font-weight: 400;
+    }
+
+    @font-face {
+      font-family: canada-type-gibson;
+      src: url(https://use.typekit.net/af/aee0aa/00000000000000003b9b3f03/27/l?fvd=n5&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("woff2"), url(https://use.typekit.net/af/aee0aa/00000000000000003b9b3f03/27/d?fvd=n5&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("woff"), url(https://use.typekit.net/af/aee0aa/00000000000000003b9b3f03/27/a?fvd=n5&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("opentype");
+      font-display: auto;
+      font-style: normal;
+      font-weight: 500;
+    }
+
+    @font-face {
+      font-family: canada-type-gibson;
+      src: url(https://use.typekit.net/af/403911/00000000000000003b9b3880/27/l?fvd=n6&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("woff2"), url(https://use.typekit.net/af/403911/00000000000000003b9b3880/27/d?fvd=n6&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("woff"), url(https://use.typekit.net/af/403911/00000000000000003b9b3880/27/a?fvd=n6&primer=7cdcb44be4a7db8877ffa5c0007b8dd865b3bbc383831fe2ea177f62257a9191&v=3) format("opentype");
+      font-display: auto;
+      font-style: normal;
+      font-weight: 600;
+    }
+
+    body,
+    html {
+      font-family: 'canada-type-gibson', Arial, Helvetica, sans-serif;
+      margin: 0;
+    }
+
+    @keyframes spin-clockwise {
+      0% {
+        transform: rotate(0)
+      }
+
+      to {
+        transform: rotate(1turn)
+      }
+    }
+
+    @keyframes zoom-inverse {
+      0% {
+        opacity: 0;
+        transform: scale(3)
+      }
+
+      33% {
+        opacity: 1
+      }
+
+      to {
+        transform: scale(1)
+      }
+    }
+
+    @keyframes blinker {
+      0% {
+        opacity: 1
+      }
+
+      to {
+        opacity: 0
+      }
+    }
+
+    @keyframes slide-from-bottom {
+      0% {
+        transform: translateY(100%)
+      }
+
+      to {
+        transform: translateY(0)
+      }
+    }
+
+    @keyframes slide-from-top {
+      0% {
+        transform: translateY(0)
+      }
+
+      to {
+        transform: translateY(100%)
+      }
+    }
+
+    @keyframes fade-in-opacity {
+      0% {
+        opacity: 0
+      }
+
+      to {
+        opacity: 1
+      }
+    }
+
+    /* 
+        Header css
+        */
+
+    .sc-header-simple-blue {
+      position: relative;
+      margin-top: -.125rem;
+      height: 4.5rem;
+    }
+
+    header {
+      display: block;
+    }
+
+    .sc-header-simple-blue-nav {
+      background-color: #0067a0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 4.5rem;
+      padding: 0 2rem;
+    }
+
+    .sc-main-header-logo {
+      display: flex;
+    }
+
+    .sc-main-header-logo .sc-main-header-logo-link {
+      background-repeat: no-repeat;
+      background-size: cover;
+      background-position: 50%;
+    }
+
+    .sc-main-header-logo-link {
+      width: 13.375rem;
+      height: 2.125rem;
+      background-image: url("https://i5.walmartimages.com/dfw/63fd9f59-8639/5d9d7fc0-adce-4835-a8a9-3c98989a580a/v1/sams-logo-white.svg");
+      background-repeat: no-repeat;
+      background-size: cover;
+      background-position: 50%;
+    }
+
+    /* Human Challenge Page */
+    .sc-human-challenge-page {
+      max-width: 21.875rem;
+      margin: 1.875rem auto;
+      min-height: calc(100vh - 13.9rem);
+    }
+
+    .sc-human-challenge-page .sc-human-challenge-content {
+      padding: 0 .5rem;
+    }
+
+    .sc-human-challenge-content-alert {
+      margin-bottom: 1rem;
+    }
+
+    /* Alert Styles */
+    .bst-alert {
+      display: flex;
+      border-radius: .125rem;
+      color: #323a3e;
+      flex-direction: column;
+      gap: .5rem;
+      padding: 1rem;
+    }
+
+    .bst-alert-content-row {
+      display: flex;
+    }
+
+    .bst-alert-close,
+    .bst-alert-leading-icon {
+      padding-top: .25rem;
+    }
+
+    .bst-alert-critical {
+      background-color: #ffeaea;
+    }
+
+    .bst-alert-critical-icon {
+      color: #c30000;
+    }
+
+    .bst-alert-center {
+      flex-grow: 1;
+      width: 100%;
+      word-break: break-word;
+    }
+
+    .bst-alert-leading-icon {
+      padding-right: .5rem;
+    }
+
+    .bst-alert-title-block {
+      display: flex;
+      justify-content: space-between;
+      width: 100%;
+    }
+
+    .bst-alert-body {
+      font-weight: 400;
+      font-size: 1rem;
+      line-height: 1.5rem;
+    }
+
+    /* Footer Styles */
+    .sc-simple-footer {
+      background-color: #f1f4f6;
+      padding: 1.5rem 0;
+      font-size: .875rem;
+      line-height: .875rem;
+    }
+
+    .sc-simple-footer-content {
+      text-align: center;
+      margin: 0 auto;
+    }
+
+    .sc-simple-footer ul {
+      list-style-type: none;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: 1rem;
+      margin: 0 .5rem;
+      padding: 0;
+    }
+
+    .sc-simple-footer ul a {
+      color: #323a3e;
+    }
+
+    .sc-simple-footer-access-delete-ccpa-container {
+      display: flex;
+      align-items: center;
+      gap: .25rem;
+    }
+
+    .sc-simple-footer-copyright {
+      color: #516069;
+      margin-top: 1rem;
+    }
+
+    /* Link and Button Styles */
+    .bst-link,
+    .bst-link-small.bst-link-primary {
+      align-items: center;
+      display: inline-flex;
+      gap: 0 .5rem;
+      justify-content: center;
+      cursor: pointer;
+      text-decoration-line: none;
+      font-size: .875rem;
+      font-weight: 500;
+      line-height: 1.25rem;
+      transition: color .1s cubic-bezier(.4, 0, .2, 1), background-color .1s cubic-bezier(.4, 0, .2, 1), border-color .1s cubic-bezier(.4, 0, .2, 1), text-decoration-color .1s cubic-bezier(.4, 0, .2, 1), fill .1s cubic-bezier(.4, 0, .2, 1), stroke .1s cubic-bezier(.4, 0, .2, 1), opacity .1s cubic-bezier(.4, 0, .2, 1), box-shadow .1s cubic-bezier(.4, 0, .2, 1), transform .1s cubic-bezier(.4, 0, .2, 1), filter .1s cubic-bezier(.4, 0, .2, 1), backdrop-filter .1s cubic-bezier(.4, 0, .2, 1);
+    }
+
+    .btn-fake-link,
+    a {
+      color: #222;
+      text-decoration: none;
+    }
+
+    /* Utility Classes */
+    .u-sentenceCase {
+      display: inline-block;
+      text-decoration: inherit;
+      text-transform: lowercase;
+    }
+
+    .u-sentenceCase:first-letter {
+      text-transform: uppercase;
+    }
+
+    .u-sentenceCase--no-transform {
+      text-transform: none;
+    }
+
+    .message {
+      -moz-osx-font-smoothing: grayscale;
+      -webkit-font-smoothing: antialiased;
+      display: none;
+      padding: 8px 10px;
+      border: 1px solid;
+      color: #414042;
+      font-size: 14px;
+      font-size: .875rem;
+      text-align: left;
+    }
+
+    .message.active {
+      display: inline-block;
+    }
+
+    .spark {
+      color: #ffc400;
+    }
+
+    .divider {
+      margin: 24px 0 8px;
+      text-align: center;
+    }
+
+    @media (min-width:30em) {
+      .divider {
+        margin-top: 40px;
+      }
+    }
+
+    /* Responsive for lite-footer */
+    .lite-footer {
+      width: 100%;
+      max-width: 100% !important;
+    }
+
+    .lite-footer>hr {
+      margin: 0;
+      width: 100%;
+      border-color: #e6e7e8;
+      border-style: solid;
+    }
+
+    @media (min-width:48em) {
+      .lite-footer {
+        position: absolute;
+        bottom: 0;
+        margin-top: 200px;
+      }
+
+      .lite-footer .main-container {
+        flex-direction: row;
+        justify-content: space-between;
+        align-content: flex-start;
+      }
+
+      .lite-footer .main-container .left-section {
+        text-align: left;
+      }
+
+      .lite-footer .main-container .left-section>a {
+        display: inline;
+        margin-right: 16px;
+      }
+
+      .lite-footer .main-container .right-section {
+        text-align: left;
+      }
+
+      .lite-footer .main-container .right-section>p {
+        margin-top: 16px;
+      }
+    }
+
+    .lite-footer .main-container {
+      padding: 16px;
+      margin-bottom: 24px;
+      font-size: 14px;
+      font-size: .875rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-content: center;
+      width: 100%;
+      max-width: 100% !important;
+    }
+
+    .lite-footer .main-container .left-section {
+      text-align: center;
+    }
+
+    .lite-footer .main-container .left-section>a {
+      display: block;
+      margin-bottom: 16px;
+    }
+
+    .lite-footer .main-container .right-section {
+      text-align: center;
+      font-size: 12px;
+      font-size: .75rem;
+    }
+
+    .lite-footer .main-container .right-section>p {
+      margin: 0;
+    }
+
+    @media (min-width:64em) {
+      .lite-footer .main-container {
+        flex-direction: row;
+        justify-content: space-between;
+        align-content: flex-start;
+      }
+
+      .lite-footer .main-container .right-section>p {
+        margin: 0;
+      }
+    }
+  </style>
+<script >bazadebezolkohpepadr="1650986426"</script><script type="text/javascript" src="https://www.samsclub.com/akam/13/62680e6e"  defer></script></head>
+
+<body>
+  <div>
+    <header class="sc-header-simple-blue">
+      <nav class="sc-header-simple-blue-nav">
+        <div class="sc-main-header-logo"><a class="bst-link bst-link-small bst-link-primary sc-main-header-logo-link"
+            href="?xid=hdr_logo" aria-label="Sam's Club homepage logo" title="Sam's Club homepage logo"></a>
+        </div>
+      </nav>
+    </header>
+
+    <div class="sc-human-challenge-page">
+      <div class="sc-human-challenge-content">
+        <div class="bst-alert bst-alert-critical sc-human-challenge-content-alert" tabindex="-1">
+          <div class="bst-alert-content-row">
+            <div class="bst-alert-leading-icon bst-alert-critical-icon"><svg xmlns="http://www.w3.org/2000/svg"
+                width="48" height="48" fill="none" viewBox="0 0 48 48" class="" style="width:16px;height:16px"
+                aria-hidden="true" role="presentation">
+                <path fill="#C30000" fill-rule="evenodd"
+                  d="M24 47c12.703 0 23-10.297 23-23S36.703 1 24 1 1 11.297 1 24s10.297 23 23 23Z" clip-rule="evenodd">
+                </path>
+                <path fill="#fff"
+                  d="M25.917 14.417a1.917 1.917 0 1 0-3.834 0v11.5a1.917 1.917 0 0 0 3.834 0v-11.5ZM24 35.5a1.917 1.917 0 1 0 0-3.833 1.917 1.917 0 0 0 0 3.833Z">
+                </path>
+              </svg></div>
+            <div class="bst-alert-center">
+              <div class="bst-alert-title-block"></div>
+              <div class="bst-alert-body">Let us know you’re human (no robots allowed)</div>
+            </div>
+            <div class="bst-alert-right"></div>
+          </div>
+        </div>
+        <div>
+        </div>
+          <div id="px-captcha"
+						style="margin:16px;margin-bottom: 32px; margin-top: 32px; align-content:center; align-items: center;">
+					</div>
+      </div>
+    </div>
+    <script>
+      window._pxAppId = 'PXsLC3j22K';
+      window._pxJsClientSrc = '/px/' + window._pxAppId + '/init.js';
+      window._pxFirstPartyEnabled = true;
+      window._pxHostUrl = '/px/' + window._pxAppId + '/xhr';
+      window._pxreCaptchaTheme = 'light';
+      window._PXsLC3j22K = {
+        challenge: {
+          view: {
+            textFont: "canada-type-gibson, Helvetica Neue, Helvetica, Arial, sans-serif"
+          }
+        }
+      };
+      var hc = new URLSearchParams(window.location.search).get('g') || 'b';
+      var alt = hc
+      var captchajs = "/px/" + window._pxAppId + "/captcha/captcha.js?a=c&m=0&g=" + hc
+    </script>
+    <script id="blockScript"></script>
+    <script>
+      document.getElementById('blockScript').src = captchajs;
+    </script>
+
+    <!-- Footer we can keep here -->
+    <footer class="sc-simple-footer">
+      <div class="sc-simple-footer-content">
+        <ul>
+          <li><a class="bst-link bst-link-small bst-link-primary sc-simple-footer-help-center"
+              href="//help.samsclub.com" target="_self" aria-label="Help Center">Help center</a></li>
+          <li><a class="bst-link bst-link-small bst-link-primary sc-simple-footer-terms"
+              href="https://www.samsclub.com/content/terms-and-conditions" target="_self" aria-label="Terms">Terms</a>
+          </li>
+          <li><a class="bst-link bst-link-small bst-link-primary sc-simple-footer-privacy"
+              href="https://corporate.samsclub.com/sams-club-privacy-notice" target="_self"
+              aria-label="Privacy">Privacy</a></li>
+          <li><a class="bst-link bst-link-small bst-link-primary sc-simple-footer-california-privacy-rights"
+              href="//corporate.samsclub.com/sams-club-privacy-policy/california-privacy-rights" target="_self"
+              aria-label="California Privacy Rights">California privacy rights</a></li>
+          <li>
+            <div class="sc-simple-footer-access-delete-ccpa-container"><a
+                class="bst-link bst-link-small bst-link-primary sc-simple-footer-access-delete-ccpa"
+                href="irr/launch?requestType=OPTOUT" target="_self" aria-label="Your privacy choices icon"><svg
+                  xmlns="http://www.w3.org/2000/svg" width="30" height="20" fill="none" viewBox="0 0 30 20" class=""
+                  style="width:26px;height:26px" aria-hidden="true" role="presentation">
+                  <g clip-path="url(#pic-privacy-options-v2_svg__a)">
+                    <path fill="#fff" fill-rule="evenodd"
+                      d="M7 15.8h6.8l3.1-11.6H7c-3.2 0-5.8 2.6-5.8 5.8 0 3.2 2.6 5.8 5.8 5.8Z" clip-rule="evenodd">
+                    </path>
+                    <path fill="#0059CD" fill-rule="evenodd"
+                      d="M22.2 3H7c-3.9 0-7 3.1-7 7s3.1 7 7 7h15.2c3.9 0 7-3.1 7-7s-3.2-7-7-7Zm-21 7c0-3.2 2.6-5.8 5.8-5.8h9.9l-3.1 11.6H7c-3.2 0-5.8-2.6-5.8-5.8Z"
+                      clip-rule="evenodd"></path>
+                    <path fill="#fff"
+                      d="M24.2 7c.2.2.2.6 0 .8L22.1 10l2.2 2.2c.2.2.2.6 0 .8-.2.2-.6.2-.8 0l-2.2-2.2-2.2 2.2c-.2.2-.6.2-.8 0-.2-.2-.2-.6 0-.8l2.1-2.2-2.2-2.2c-.2-.2-.2-.6 0-.8.2-.2.6-.2.8 0l2.2 2.2L23.4 7c.2-.2.6-.2.8 0Z">
+                    </path>
+                    <path fill="#0059CD"
+                      d="M12.3 7.1c.2.2.3.6.1.8l-4.2 4.9c-.1.1-.2.2-.3.2-.2.1-.5.1-.7-.1L5 10.7c-.2-.2-.2-.6 0-.8.2-.2.6-.2.8 0l1.8 1.7 3.8-4.5c.2-.2.6-.2.9 0Z">
+                    </path>
+                  </g>
+                  <defs>
+                    <clipPath id="pic-privacy-options-v2_svg__a">
+                      <path fill="#fff" d="M0 0h29.2v20H0z"></path>
+                    </clipPath>
+                  </defs>
+                </svg></a><a class="bst-link bst-link-small bst-link-primary sc-simple-footer-access-delete-ccpa"
+                href="irr/launch?requestType=OPTOUT" target="_self" aria-label="Your privacy choices">Your privacy
+                choices</a></div>
+          </li>
+          <li><a class="bst-link bst-link-small bst-link-primary sc-simple-footer-optout-ccpa"
+              href="irr/launch?requestType=ACCESS" target="_self" aria-label="Request personal information">Request
+              personal information</a></li>
+        </ul>
+        
+        <div class="sc-simple-footer-copyright">© <span id="year"></span> Sam's West, Inc. All rights reserved.</div>
+      </div>
+      <script>document.getElementById("year").innerHTML = (new Date().getFullYear());</script>
+    </footer>
+  </div>
+<noscript><img src="https://www.samsclub.com/akam/13/pixel_62680e6e?a=dD0zMWZiMjk4MjVmNjA4YjdiNmViOTQ1OWUyN2QxOGQxM2U1NDYxYTUwJmpzPW9mZg==" style="visibility: hidden; position: absolute; left: -999px; top: -999px;" /></noscript></body>
+
+</html>
