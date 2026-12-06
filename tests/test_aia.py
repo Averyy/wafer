@@ -3024,3 +3024,204 @@ class TestChainCompletionKeepsTheJar:
             assert session._expire_aia_anchors_if_due() is True
         assert session._client is not client
         assert session.get_cookie("cur", "https://www.shop.test/") == "GBP"
+
+
+# ---------------------------------------------------------------------------
+# Naming a certificate that was issued for another host
+# ---------------------------------------------------------------------------
+
+
+def _san_cert(*, dns=(), ips=(), cn="cn.test"):
+    """A self-signed leaf whose SAN lists exactly *dns* and *ips*."""
+
+    key = _key()
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(_name(cn))
+        .issuer_name(_name(cn))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(_NOW - datetime.timedelta(days=1))
+        .not_valid_after(_NOW + datetime.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+    )
+    entries = [x509.DNSName(n) for n in dns]
+    entries += [x509.IPAddress(ipaddress.ip_address(i)) for i in ips]
+    if entries:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName(entries), critical=False
+        )
+    return builder.sign(key, hashes.SHA256())
+
+
+class TestCertificateCoversHost:
+    def test_exact_name(self):
+        cert = _san_cert(dns=["area-codes.ca", "www.area-codes.ca"])
+        assert _aia.certificate_covers_host(cert, "area-codes.ca")
+        assert _aia.certificate_covers_host(cert, "www.area-codes.ca")
+        assert not _aia.certificate_covers_host(cert, "neilson.ca")
+
+    def test_case_and_trailing_dot_do_not_matter(self):
+        cert = _san_cert(dns=["Example.COM"])
+        assert _aia.certificate_covers_host(cert, "example.com.")
+        assert _aia.certificate_covers_host(cert, "EXAMPLE.com")
+
+    def test_idn_hosts_compare_as_punycode(self):
+        cert = _san_cert(dns=["xn--bcher-kva.example"])
+        assert _aia.certificate_covers_host(cert, "bücher.example")
+
+    def test_wildcard_matches_exactly_one_label(self):
+        cert = _san_cert(dns=["*.example.com"])
+        assert _aia.certificate_covers_host(cert, "a.example.com")
+        assert not _aia.certificate_covers_host(cert, "example.com")
+        assert not _aia.certificate_covers_host(cert, "a.b.example.com")
+
+    def test_wildcard_never_covers_a_bare_top_level_name(self):
+        cert = _san_cert(dns=["*.com"])
+        assert not _aia.certificate_covers_host(cert, "example.com")
+
+    def test_partial_wildcards_are_not_wildcards(self):
+        cert = _san_cert(dns=["a*.example.com"])
+        assert not _aia.certificate_covers_host(cert, "ab.example.com")
+
+    def test_common_name_is_not_a_hostname_source(self):
+        cert = _san_cert(cn="neilson.ca")
+        assert _aia.certificate_names(cert) == []
+        assert not _aia.certificate_covers_host(cert, "neilson.ca")
+
+    def test_ip_hosts_use_ip_entries_only(self):
+        cert = _san_cert(dns=["192.0.2.7"], ips=["198.51.100.4"])
+        assert _aia.certificate_covers_host(cert, "198.51.100.4")
+        assert not _aia.certificate_covers_host(cert, "192.0.2.7")
+
+    def test_empty_host_is_not_covered(self):
+        assert not _aia.certificate_covers_host(_san_cert(dns=["a.test"]), "")
+
+
+class TestHostMismatchDiagnosis:
+    def test_a_certificate_for_another_name_is_recorded(self, pki):
+        leaf = _san_cert(dns=["area-codes.ca", "www.area-codes.ca"])
+        diagnosis = {}
+        with patch.object(_aia, "_probe_chain", return_value=[leaf]):
+            out = resolve_missing_intermediates(
+                "https://neilson.ca/", pki["root_pems"], diagnosis=diagnosis
+            )
+        assert out == []
+        assert diagnosis == {"host_mismatch": ["area-codes.ca", "www.area-codes.ca"]}
+
+    def test_a_certificate_for_the_host_records_nothing(self, pki):
+        leaf = _san_cert(dns=["neilson.ca"])
+        diagnosis = {}
+        with patch.object(_aia, "_probe_chain", return_value=[leaf]):
+            resolve_missing_intermediates(
+                "https://neilson.ca/", pki["root_pems"], diagnosis=diagnosis
+            )
+        assert diagnosis == {}
+
+    def test_it_never_changes_the_verdict(self, pki):
+        """The diagnosis explains a failure; the chase result is the same."""
+
+        leaf = _san_cert(dns=["other.test"])
+        with patch.object(_aia, "_probe_chain", return_value=[leaf]):
+            with_diag = resolve_missing_intermediates(
+                "https://neilson.ca/", pki["root_pems"], diagnosis={}
+            )
+            without = resolve_missing_intermediates(
+                "https://neilson.ca/", pki["root_pems"]
+            )
+        assert with_diag == without == []
+
+
+def _mismatch_probe(names):
+    def fake(url, trust_store_pems, **kwargs):
+        kwargs["diagnosis"]["host_mismatch"] = list(names)
+        return []
+
+    return fake
+
+
+class TestHostMismatchReason:
+    def test_sync_reason_names_the_mismatch_and_keeps_the_transport_text(self):
+        session, _ = make_sync_session([_VERIFY_ERROR], max_retries=0)
+        with patch.object(
+            _aia,
+            "resolve_missing_intermediates",
+            side_effect=_mismatch_probe(["area-codes.ca", "www.area-codes.ca"]),
+        ):
+            with pytest.raises(ConnectionFailed) as exc:
+                session.get("https://neilson.ca/")
+        reason = exc.value.reason
+        assert "does not cover neilson.ca" in reason
+        assert "area-codes.ca, www.area-codes.ca" in reason
+        assert "CERTIFICATE_VERIFY_FAILED" in reason
+
+    def test_a_certificate_with_no_names_says_so(self):
+        session, _ = make_sync_session([_VERIFY_ERROR], max_retries=0)
+        with patch.object(
+            _aia,
+            "resolve_missing_intermediates",
+            side_effect=_mismatch_probe([]),
+        ):
+            with pytest.raises(ConnectionFailed) as exc:
+                session.get("https://neilson.ca/")
+        assert "lists no subject alternative names" in exc.value.reason
+
+    def test_a_long_name_list_is_cut_short(self):
+        session, _ = make_sync_session([_VERIFY_ERROR], max_retries=0)
+        names = [f"h{i}.test" for i in range(9)]
+        with patch.object(
+            _aia,
+            "resolve_missing_intermediates",
+            side_effect=_mismatch_probe(names),
+        ):
+            with pytest.raises(ConnectionFailed) as exc:
+                session.get("https://neilson.ca/")
+        assert "h4.test, ..." in exc.value.reason
+        assert "h5.test" not in exc.value.reason
+
+    def test_no_diagnosis_leaves_the_reason_untouched(self):
+        session, _ = make_sync_session([_VERIFY_ERROR], max_retries=0)
+        with patch.object(
+            _aia, "resolve_missing_intermediates", return_value=[]
+        ):
+            with pytest.raises(ConnectionFailed) as exc:
+                session.get("https://neilson.ca/")
+        assert "does not cover" not in exc.value.reason
+
+    def test_other_transport_errors_never_get_the_note(self):
+        session, _ = make_sync_session(
+            [Exception("connection refused")], max_retries=0
+        )
+        key = ("neilson.ca", 443)
+        state = _base._AiaChase()
+        state.note = "the server's certificate does not cover neilson.ca"
+        session._aia_attempted[key] = state
+        with pytest.raises(ConnectionFailed) as exc:
+            session.get("https://neilson.ca/")
+        assert "does not cover" not in exc.value.reason
+
+    def test_the_note_is_kept_for_later_failures_of_the_same_origin(self):
+        session, _ = make_sync_session([_VERIFY_ERROR], max_retries=0)
+        with patch.object(
+            _aia,
+            "resolve_missing_intermediates",
+            side_effect=_mismatch_probe(["area-codes.ca"]),
+        ) as resolve:
+            for _ in range(2):
+                with pytest.raises(ConnectionFailed) as exc:
+                    session.get("https://neilson.ca/")
+                assert "does not cover neilson.ca" in exc.value.reason
+        assert resolve.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_async_reason_names_the_mismatch(self):
+        session, _ = make_async_session([_VERIFY_ERROR], max_retries=0)
+        with patch.object(
+            _aia,
+            "resolve_missing_intermediates",
+            side_effect=_mismatch_probe(["area-codes.ca"]),
+        ):
+            with pytest.raises(ConnectionFailed) as exc:
+                await session.get("https://neilson.ca/")
+        assert "does not cover neilson.ca" in exc.value.reason
+        assert "area-codes.ca" in exc.value.reason

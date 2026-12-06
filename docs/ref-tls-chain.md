@@ -45,6 +45,25 @@ hostname mismatch, an untrusted root and a missing intermediate are
 indistinguishable from the error alone -which is why classification is done
 by examining the chain, not by parsing the message.
 
+## Saying why: a certificate for another host
+
+The opaque error cannot tell a hostname mismatch from anything else, and a
+caller who sees only `CERTIFICATE_VERIFY_FAILED` has to open a TLS client to
+find out. neilson.ca (2026-12-06) resolves to a shared host whose default
+virtual host serves a valid Let's Encrypt chain for `area-codes.ca`; the chain
+is complete and in date, and no name on it is neilson.ca.
+
+The probe already reads the leaf, so `resolve_missing_intermediates` takes an
+optional `diagnosis` dict and, when the leaf's SAN does not cover the host
+(`certificate_covers_host`: exact names, a wildcard as the whole leftmost label
+matching one label, IP hosts against IP entries only, the common name never),
+records the names it does list. The session keeps that on the origin's
+`_AiaChase` and `ConnectionFailed.reason` puts it in front of the transport's
+text. This explains a failure and nothing else: it is read after the verdict,
+never feeds the chase or the retry, and cannot make a connection succeed.
+The retry loop is unchanged (it still retries a certificate failure, for the
+multi-address stale-node case).
+
 ## The flow
 
 Triggered from the transport error handler in `_sync.py` / `_async.py`, only

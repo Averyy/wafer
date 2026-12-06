@@ -792,6 +792,78 @@ def _presented_path(chain: list[x509.Certificate]) -> list[x509.Certificate]:
     return path
 
 
+def _san_values(cert: x509.Certificate) -> tuple[list[str], list[str]]:
+    """The DNS names and the IP addresses of a certificate's SAN extension."""
+
+    try:
+        san = cert.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
+    except x509.ExtensionNotFound:
+        return [], []
+    dns = list(san.get_values_for_type(x509.DNSName))
+    ips = [str(ip) for ip in san.get_values_for_type(x509.IPAddress)]
+    return dns, ips
+
+
+def certificate_names(cert: x509.Certificate) -> list[str]:
+    """The DNS names and IP addresses a certificate's SAN extension lists.
+
+    Only the subject alternative name is read. The subject's common name is
+    not a hostname source: BoringSSL (and so wreq) and every current browser
+    ignore it, so a certificate with no SAN covers no host at all.
+    """
+
+    dns, ips = _san_values(cert)
+    return dns + ips
+
+
+def _normalize_host(host: str) -> str:
+    host = host.strip().rstrip(".").lower()
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+
+
+def certificate_covers_host(cert: x509.Certificate, host: str) -> bool:
+    """Whether the certificate's SAN names *host*, by RFC 6125 matching.
+
+    A wildcard counts only as the whole leftmost label and matches exactly one
+    label (``*.example.com`` covers ``a.example.com`` but neither
+    ``example.com`` nor ``a.b.example.com``), and never a public-suffix-sized
+    name such as ``*.com``. An IP host is compared with the IP SAN entries.
+    This only explains a failure; it never decides to trust anything.
+    """
+
+    host = _normalize_host(host)
+    if not host:
+        return False
+    dns, ips = _san_values(cert)
+    try:
+        wanted_ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        wanted_ip = None
+    if wanted_ip is not None:
+        for name in ips:
+            try:
+                if ipaddress.ip_address(name) == wanted_ip:
+                    return True
+            except ValueError:
+                continue
+        return False
+    for name in dns:
+        pattern = _normalize_host(name)
+        if pattern == host:
+            return True
+        if pattern.startswith("*."):
+            suffix = pattern[2:]
+            head, dot, tail = host.partition(".")
+            if head and dot and tail == suffix and suffix.count(".") >= 1:
+                return True
+    return False
+
+
 def _directly_issued(cert: x509.Certificate, issuer: x509.Certificate) -> bool:
     """Prove ``issuer`` signed ``cert``, by signature rather than by name.
 
@@ -840,8 +912,14 @@ def resolve_missing_intermediates(
     timeout: float | None = None,
     proxy_url: str | None = None,
     resolve: dict[str, list[str]] | None = None,
+    diagnosis: dict | None = None,
 ) -> list[bytes]:
     """Return PEM certificates that complete this host's chain, if any.
+
+    ``diagnosis``, when given, is filled in with what the probe learned that
+    the caller can use to explain a failure: ``host_mismatch`` is set to the
+    names the leaf does cover when it is not valid for the host. It never
+    changes the result.
 
     Every returned certificate has been proven to be signed by a root in
     ``trust_store_pems``. An empty list means the chain could not be
@@ -877,6 +955,12 @@ def resolve_missing_intermediates(
         # Never saw the certificate, so nothing was concluded about it. The
         # caller must not record this as a settled verdict.
         raise ChaseInconclusive(f"could not read {host}'s certificate chain")
+    if diagnosis is not None and not certificate_covers_host(chain[0], host):
+        # Checked before the chain is judged: a certificate issued for another
+        # name fails the same opaque CERTIFICATE_VERIFY_FAILED whether or not
+        # an intermediate is missing, and this is the one thing the caller
+        # cannot see from the transport error.
+        diagnosis["host_mismatch"] = certificate_names(chain[0])
     # Chase from the top of the path the server actually sent. A server that
     # sent part of its chain is missing only what comes above it, and
     # starting from the leaf would re-fetch what is already on the wire.

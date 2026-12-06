@@ -2555,7 +2555,13 @@ class AsyncSession(BaseSession):
                         ) from e
                     raise ConnectionFailed(
                         current_url,
-                        _connection_failure_reason(current_url, e),
+                        _connection_failure_reason(
+                            current_url,
+                            e,
+                            self._cert_failure_note(current_url)
+                            if is_certificate_verify_failure(e)
+                            else None,
+                        ),
                     ) from e
                 state.use_retry()
                 delay = calculate_backoff(state.normal_retries - 1)
