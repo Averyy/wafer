@@ -542,7 +542,7 @@ def make_sync_session(responses, **session_kwargs):
 
 def make_async_session(responses, **session_kwargs):
     """Create an AsyncSession with a mocked client."""
-    from wafer._async import AsyncSession
+    from wafer._async import AsyncSession, _LoopLock
 
     session = AsyncSession.__new__(AsyncSession)
 
@@ -628,10 +628,13 @@ def make_async_session(responses, **session_kwargs):
     session._rotate_every = session_kwargs.get("rotate_every", None)
     session._request_count = 0
     session._rotate_lock = asyncio.Lock()
-    session._reddit_bootstrap_lock = asyncio.Lock()
+    session._reddit_bootstrap_lock = _LoopLock()
     session._reddit_bootstrap_generation = 0
     session._reddit_bootstrap_client_generation = None
     session._client_generation = 0
+    session._solve_turns = {}
+    session._solved_at = {}
+    session._requests_in_flight = 0
     profile = session_kwargs.get("profile", None)
     session._profile = profile
     session._om_identity = None
