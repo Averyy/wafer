@@ -458,8 +458,8 @@ Default (`max_rotations > 0`):
 
 - 403 + challenge -> `ChallengeDetected` after rotations
 - Terminal block -> `RequestBlocked` at once, no retry or rotation
-- 429 without challenge -> `RateLimited` after rotations. A `Retry-After` longer
-  than the remaining `timeout` ends in `WaferTimeout` instead
+- 429 without challenge -> `RateLimited` after rotations, or at once when its
+  `Retry-After` is longer than what is left of `timeout`
 - 429 with a Cloudflare challenge -> `ChallengeDetected` without rotating: at
   once with no `browser_solver`; otherwise when its one solve fails or the retry
   after it is challenged again (a plain GET may still be answered by a browser

@@ -2712,7 +2712,15 @@ class SyncSession(BaseSession):
             # 429 without detected challenge → rate limit retry
             if status == 429 and challenge is None:
                 retry_after = parse_retry_after(headers.get("retry-after", ""))
-                if not state.can_rotate:
+                # A wait the deadline cannot cover ends now, as the rate limit
+                # it is. Sleeping out the budget ended in WaferTimeout, which
+                # told the caller nothing about when to come back.
+                cannot_wait = (
+                    retry_after is not None
+                    and deadline is not None
+                    and retry_after >= deadline - time.monotonic()
+                )
+                if not state.can_rotate or cannot_wait:
                     if self.max_rotations == 0:
                         return self._make_response(
                             status_code=status,
