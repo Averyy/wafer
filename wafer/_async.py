@@ -3256,13 +3256,26 @@ class AsyncSession(BaseSession):
                         self._record_success(domain)
                         continue
 
+                # A Cloudflare challenge served as 429 is also a rate limit
+                # (metro.ca). Once the browser has had its one solve, rotating
+                # only adds requests to the count, and costs the session its
+                # identity and cookies.
+                cloudflare_429_tried = (
+                    status == 429
+                    and challenge is ChallengeType.CLOUDFLARE
+                    and _browser_attempt_key(challenge, current_url)
+                    in browser_attempted
+                )
+
                 # Akamai API refusal is final after the single browser attempt
                 # (or immediately without a browser). Rotating here discards
                 # the clearance identity and repeats the refused API call.
                 if (
-                    self._browser_solver is None and challenge in JS_ONLY_CHALLENGES
-                ) or akamai_api_refusal or challenge in (
-                    ChallengeType.AKAMAI_DENIED, ChallengeType.BRAVE,
+                    (self._browser_solver is None and challenge in JS_ONLY_CHALLENGES)
+                    or cloudflare_429_tried
+                    or akamai_api_refusal
+                    or challenge
+                    in (ChallengeType.AKAMAI_DENIED, ChallengeType.BRAVE)
                 ):
                     rendered = await self._render_after_cleared(
                         browser_attempt_log, challenge, current_url, method, kwargs,

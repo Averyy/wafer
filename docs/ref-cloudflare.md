@@ -60,6 +60,25 @@ header is the only trigger; a bare 403 is not, since other WAFs' refusals use it
 the change the image's prime earned `cf_clearance` in 12.5 s (macOS 4.4 s), and the first
 JSON call needed no solve.
 
+### A challenge served as 429
+
+www.metro.ca limits by request count and answers over the limit with `429` +
+`cf-mitigated: challenge` and no `Retry-After`. The 11th request of a run that tightened from
+12 s to 7 s spacing was challenged (2026-12-06), and the 9th read of a run at a steady 7 s
+(2026-12-07). In the second, one browser solve took 3.4 s and handed back the page, and five
+reads at 18 s followed.
+
+The challenge gets that one solve. If it fails, or the retry after it is challenged again,
+wafer stops: no rotation (`cloudflare_429_tried` in the request loop). The two rotated
+retries it used to make, a second apart, added to the count, left the session on the Firefox
+identity for every host, dropped its in-memory cookies and set up a session retirement on
+the host's next request. The stop sits in the final give-up block so that
+`_render_after_cleared` still runs for a solve that cleared while the HTTP retry did not.
+403 challenges and other vendors' 429s rotate as before.
+
+Not measured: whether metro.ca counts per IP. A limit kept per fingerprint or cookie could
+have been reset by a rotation.
+
 ## A block the site's own page clears
 
 A block is usually final, and wafer spends no retry or rotation on it. But the rule behind
