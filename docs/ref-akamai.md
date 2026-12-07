@@ -231,3 +231,22 @@ locks rotation (`locks_rotation`): the same request now reaches Firefox at
 rotation 2 and returns the results in 5.7 s. Only a browser solve's pin, whose
 cookies are bound to the identity, still keeps it.
 
+
+## Linux containers refused where stock Chrome is too (2026-12-07)
+
+homedepot.com (and, in the same container, an eBay search) refuses the browser in a Linux
+Docker container, while the Mac on the same network is served. Measured in one window, one
+load each, with the Mac checked before and after:
+
+| Browser | Environment | Result |
+|---|---|---|
+| Google Chrome 158, no automation | the Mac | served |
+| wafer's solver | linux/amd64 container (emulated), Xvfb | 403 "Error Page" |
+| Google Chrome 158, no automation | the same container | 403 "Error Page" |
+| Google Chrome 158, no automation, with and without SwiftShader | native linux/arm64 container, Xvfb | 403 "Error Page" |
+
+So it is not wafer's browser, CPU emulation or missing WebGL: ordinary Chrome in a Linux
+container is refused. Nothing in wafer's launch can do better than that without claiming
+another operating system, which it does not do. Not measured: a Linux desktop or server with
+a real GPU and display. Before treating a Linux refusal here as a wafer bug, load the page in
+stock Google Chrome in the same environment.
