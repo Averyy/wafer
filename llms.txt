@@ -566,8 +566,14 @@ retry at the flow level.
 
 ## Concurrency, Cache and Lifecycle
 
-- **AsyncSession** is safe to share across concurrent tasks. **SyncSession** is
-  not thread-safe: one per thread. Module-level functions are thread-safe.
+- **AsyncSession** is safe to share across concurrent tasks. Those given the same
+  challenge by one host take turns at the browser, and reuse the cookies a solve
+  left instead of solving again (not for Brave or signed Kasada API calls, and
+  not across sessions). Waiting counts against each request's `timeout`: one that
+  waited and has under about 8 s left (Kasada excepted) starts no solve and, without rotating,
+  raises `ChallengeDetected` (`browser_outcome="failed"`) or returns the
+  challenge under `max_rotations=0`. **SyncSession** is not thread-safe: one per
+  thread. Module-level functions are thread-safe.
 - **`cache_dir`** persists only solver cookies (browser and inline), not ordinary
   `Set-Cookie`. A solve inside `get()` writes them once the retry shows they were
   not rejected; passthroughs, `browser_prime()` and `browser_solve_challenge()`
@@ -691,6 +697,12 @@ browser; **browser** = needs a `BrowserSolver`.
 "recaptcha"        browser  v2 checkbox and image grid (v3: mint a token)
 "arkose"           not solved; handle it yourself
 ```
+
+The generic JS wait also handles a 403/429 gate page whose own same-origin
+`fetch`/XHR Cloudflare challenges (a fetch cannot solve one): the browser opens
+that address in a second tab to earn clearance, then reloads the page. That sends
+real requests (GET, then Cloudflare's POST) to an address the page chose, with
+the browser's cookies, yours included.
 
 A site that keeps serving an inline gate (radware, pow, cookie_gate) raises
 `ChallengeDetected` rather than returning the gate page. Radware's sensor and

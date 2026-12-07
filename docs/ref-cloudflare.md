@@ -79,6 +79,67 @@ the host's next request. The stop sits in the final give-up block so that
 Not measured: whether metro.ca counts per IP. A limit kept per fingerprint or cookie could
 have been reset by a rotation.
 
+### A gate page whose own request is challenged (2026-12-07)
+
+fccid.io answers a record page with its own 403 "Access temporarily blocked", whose script
+POSTs `/.well-known/fcc-auto-continue-v1` and reloads with the token it gets. That POST is
+answered `403` + `cf-mitigated: challenge`, which a `fetch` cannot solve, so a browser with
+no clearance stays on the gate: stock Google Chrome with a fresh profile did too. Opening
+the endpoint itself gets the challenge as a document; it cleared in 2.3 s, and the gate then
+passed.
+
+The generic wait (`_wait_for_generic`: `generic_js`, `vercel`, unclassified, `browser_prime`
+and `render`) does this, with limits (`_challenged_gate_request`):
+
+- The page itself was refused (403 or 429). A served page with one challenged background
+  request is left alone: acting on it moved a healthy `browser_prime` off its page.
+- Only a `fetch`/XHR to the page's own origin, one address, once per solve.
+- At least 6 s of budget left, 3 s of it kept back. A gate that does not clear used all of
+  an 8 s `render()`, which then returned no document at all instead of the gate.
+
+The address is opened in a second tab, so a challenge that does not clear leaves the gate,
+its URL and its status as they were (opened in the same tab, `render()` returned the gate's
+HTML under the endpoint's URL). After clearing, the gate is loaded again and the solve
+succeeds only if a 2xx document follows within 15 s.
+
+Opening the address is not free of side effects. On the wire it was a GET (answered 307),
+the GET that was challenged, and after clearing a POST by Cloudflare's page (answered 404).
+The limits above are what bounds it.
+
+The tab carries the page's own `max_size` limit. An oversize answer there is cut off and
+nothing is raised: nothing in the tab is returned, so it says nothing about the size of the
+caller's page, and by then the clearance may be earned. Locally Chrome stopped a 5 MB answer
+after about 128 KB and the gate still passed.
+
+Live (headed, no cache): `get()` 200 in 9.8 s and the next read over HTTP in 0.1 s;
+`render()` 200 in 9.6 s. `get()` through `fcc.report`'s redirect: 200 in 12.7 s.
+
+### Requests challenged together share one solve (2026-12-07)
+
+Four concurrent `AsyncSession` reads of www.digikey.com with no clearance ran four browser
+solves one after another on the solver's single worker, 10 to 13 s each, every one inside its
+own request timeout: 13 to 49 s per request. With a smaller margin the last was cut off
+mid-solve, logging "Browser solve timed out ... worker_continues=True" and then
+`TargetClosedError` while the other three succeeded. Now a request waits for a solve already
+running for the same challenge type and host, and if one left reusable cookies after its own
+request went out it sends again with them; if it is still challenged it solves for itself
+(`_browser_solve_in_turn` in `wafer/_async.py`, both solve sites of the request loop). Live
+(2026-12-07): four concurrent reads, one solve, all four succeeded in 24 s (12 to 13 s in an
+earlier draft's run, on a quieter machine).
+
+- A failed solve is not shared, nor is one that left nothing to reuse: a Brave token cookie
+  is spent by one search, a signed Kasada call earns nothing, and a page with no challenge
+  cleared nothing.
+- The wait stops where a solve's budget would (the replay reserve is kept). A request that
+  queued and then has under 8 s left (`_MIN_QUEUED_SOLVE_SECONDS`) starts no solve either,
+  since it would be cut off mid-solve (Kasada excepted: its solves take 4-6 s). Both
+  count as a failed solve and rotate no further,
+  which would change the session under whoever is solving: `ChallengeDetected`, or the
+  challenge response under `max_rotations=0`. A request that did not queue solves with
+  whatever it has.
+- The page-Turnstile recovery of a block does not take a turn.
+- `SyncSession` is not thread-safe, so it has no concurrent requests to coordinate.
+
 ## A block the site's own page clears
 
 A block is usually final, and wafer spends no retry or rotation on it. But the rule behind

@@ -209,7 +209,7 @@ cookie and replays. See `docs/ref-cookie-gate.md`.
 
 | URL | Challenge Type | Status | Notes |
 |---|---|---|---|
-| `fccid.io/2AC7Z-ESPWROOM32` | Cloudflare managed + cookie gate (`fcc_continue`) | browser-solve + inline | 2026-09-26: 403 CF managed challenge (site-branded "Security check" template) -> headless browser solve -> 200 2.4KB Continue gate (not passed through) -> replay -> inline gate solve -> 200 72KB filing in 4.1s. A second session on the same `cache_dir` with no browser got the filing directly, 0 solves |
+| `fccid.io/2AC7Z-ESPWROOM32` | Cloudflare managed + cookie gate (`fcc_continue`) | browser-solve + inline | 2026-09-26: 403 CF managed challenge (site-branded "Security check" template) -> headless browser solve -> 200 2.4KB Continue gate (not passed through) -> replay -> inline gate solve -> 200 72KB filing in 4.1s. A second session on the same `cache_dir` with no browser got the filing directly, 0 solves. 2026-12-07: the 403 is now the site's own "Access temporarily blocked" page (`generic_js`) whose POST Cloudflare challenges (`docs/ref-cloudflare.md`); `get()` 200 in 9.8s, next read over HTTP, `render()` 200 |
 | `fcc.report/FCC-ID/2AC7Z-ESPWROOM32` | Cloudflare managed + cookie gate (`fcc_report_continue`) + 301 to fccid.io | browser-solve + inline | 2026-09-26: `follow_redirects=False` -> 301 to fccid.io surfaced (the browser's cross-host landing is no longer passed through). Default redirects -> one browser solve per host plus both gates inline -> 200 fccid.io filing in 7.3s |
 
 ### Unknown / Other
