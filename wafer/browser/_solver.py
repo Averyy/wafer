@@ -493,6 +493,47 @@ def _network_url_identity(parsed) -> tuple[str, str, int | None, str, str]:
     return (*_origin_path_identity(parsed), parsed.query)
 
 
+# A solve's handler stops this long before the deadline its caller's watchdog
+# fires on (a tenth of the budget when that is less). Given the whole budget it
+# ended on the same instant, so the watchdog interrupted it and a challenge that
+# never cleared logged exactly what a stuck Playwright call logs.
+_HANDLER_MARGIN_SECONDS = 2.0
+
+
+def _handler_budget_ms(deadline: float) -> int:
+    remaining = deadline - time.monotonic()
+    margin = min(_HANDLER_MARGIN_SECONDS, max(0.0, remaining) * 0.1)
+    return max(1, int((remaining - margin) * 1000))
+
+
+def _log_unsolved(page, challenge_type, documents, started, budget_ms) -> bool:
+    """Say what an unsolved handler left on screen. Returns True when it used up
+    its time, which is no verdict from the site."""
+    elapsed = time.monotonic() - started
+    ran_out = elapsed >= budget_ms / 1000 - 1.0
+    status = documents[-1][1] if documents else None
+    try:
+        parsed = urlparse(str(page.url))
+        where = f"{parsed.netloc}{parsed.path}"[:120]
+    except Exception:
+        where = "?"
+    try:
+        title = str(_quiet_read(page, "document.title"))[:80]
+    except Exception:
+        title = "?"
+    logger.warning(
+        "Browser solve %s after %.1fs (challenge_type=%s): last document "
+        "HTTP %s, now at %s, title %r",
+        "ran out of time" if ran_out else "gave up",
+        elapsed,
+        challenge_type or "unknown",
+        status,
+        where,
+        title,
+    )
+    return ran_out
+
+
 def _main_document_status(records: list[tuple], landed) -> int | None:
     """Status of the latest main-frame document served for ``landed``.
 
@@ -5467,10 +5508,7 @@ class BrowserSolver:
                         solve_imperva_embedder,
                     )
 
-                    dispatch_ms = max(
-                        1,
-                        int((overall_deadline - time.monotonic()) * 1000),
-                    )
+                    dispatch_ms = _handler_budget_ms(overall_deadline)
                     if report is not None:
                         report["navigated"] = True
                     solved = solve_imperva_embedder(self, page, embedder, dispatch_ms)
@@ -5687,11 +5725,8 @@ class BrowserSolver:
                         self._last_used = time.monotonic()
                     return result
 
-                # WAF-specific wait strategy — clamp to remaining budget
-                dispatch_ms = max(
-                    1,
-                    int((overall_deadline - time.monotonic()) * 1000),
-                )
+                # WAF-specific wait strategy, inside the remaining budget
+                dispatch_ms = _handler_budget_ms(overall_deadline)
                 dispatch_type = challenge_type
                 if challenge_type == "generic_js" and _landed_on_cloudflare_challenge(
                     main_documents, navigation_response
@@ -5701,6 +5736,7 @@ class BrowserSolver:
                         "solving it as cloudflare"
                     )
                     dispatch_type = "cloudflare"
+                handler_started = time.monotonic()
                 dispatch_result = self._dispatch_challenge(
                     page,
                     dispatch_type,
@@ -5708,6 +5744,17 @@ class BrowserSolver:
                     challenge_url=url,
                     documents=main_documents,
                 )
+                if dispatch_result is False and _log_unsolved(
+                    page,
+                    dispatch_type,
+                    main_documents,
+                    handler_started,
+                    dispatch_ms,
+                ):
+                    if report is not None:
+                        # As when the watchdog ended it: the site gave no
+                        # verdict, so browser_outcome stays "failed".
+                        report["timed_out"] = True
                 if dispatch_type != challenge_type and dispatch_result is None:
                     # Cloudflare's "no challenge here after all": the page
                     # moved on by itself, which the generic wait reports as
