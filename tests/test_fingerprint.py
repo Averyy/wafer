@@ -512,14 +512,17 @@ class TestSessionFingerprint:
         reason="live network test; set WAFER_LIVE=1 to run",
     )
     def test_session_sends_sec_ch_ua(self):
-        from wafer import SyncSession
+        from wafer import SyncSession, chrome_full_version
+        from wafer._base import DEFAULT_EMULATION
 
         s = SyncSession()
         resp = s.get("https://httpbin.org/headers")
         data = resp.json()
         headers = data["headers"]
         assert "Sec-Ch-Ua" in headers
-        assert '"154"' in headers["Sec-Ch-Ua"]
+        # The presented release, which can be newer than the TLS profile.
+        major = chrome_full_version(DEFAULT_EMULATION).split(".")[0]
+        assert f'"{major}"' in headers["Sec-Ch-Ua"]
 
     def test_session_rebuild_changes_emulation(self):
         from wafer import SyncSession
