@@ -575,8 +575,8 @@ retry at the flow level.
   updates to one domain. Files are `0o600`, a created directory `0o700`. The
   Reddit app install and token live there too (`reddit-app.state`).
 - **Sessions have no `close()`/`aclose()`.** A `BrowserSolver` you pass in is
-  yours: session exit does not close it, so call `solver.close()` or rely on
-  `idle_timeout`. Sharing one across sessions is safe. The one exception is a
+  yours: session exit does not close it, and Chrome stays running until you call
+  `solver.close()`. Sharing one across sessions is safe. The one exception is a
   solver created by `render()`, which the session closes on `with` exit, so use
   a context manager if you render without passing one.
 
@@ -702,7 +702,7 @@ that lands on another origin replays your original URL instead; each host in a
 redirect chain gets one solve per challenge type.
 
 **Brave** (`"brave"`): use `get()` (`render()` only reports the gate) with
-`BrowserSolver(solve_timeout=120)` and about `timeout=150`. Wafer never rotates.
+`timeout=150` on the session or request. Wafer never rotates.
 Reuse the session: Brave consumes its cookie, and spare tokens live only in
 session memory, so a restart can need a new solve.
 
@@ -768,8 +768,10 @@ from wafer.browser import BrowserSolver
 
 solver = BrowserSolver(
     headless=False,       # headed solves the most
-    idle_timeout=300.0,   # close the browser after this long idle
-    solve_timeout=30.0,   # per solve; the request's timeout= also caps it
+    idle_timeout=300.0,   # a browser unused this long is restarted on its NEXT
+                          # use; nothing closes it in the meantime
+    solve_timeout=30.0,   # direct solve()/render() calls only. A session's
+                          # solves get what is left of its timeout= instead
     proxy=None,           # HTTP(S)/SOCKS5; must match the session's proxy=
     egress_guard_proxy=None,  # local unauthenticated SOCKS5 destination filter;
                           # raises if combined with any proxy=

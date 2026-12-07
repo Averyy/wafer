@@ -688,9 +688,9 @@ from wafer.browser import BrowserSolver
 
 solver = BrowserSolver(
     headless=False,       # default; headed solves the most
-    idle_timeout=300.0,   # close browser after 5min idle
-    solve_timeout=30.0,   # max time per solve attempt; the call's timeout=
-                          # (session default or per-request) caps it lower
+    idle_timeout=300.0,   # restart a browser unused this long, on its next use
+    solve_timeout=30.0,   # for direct solve()/render() calls; a session's
+                          # solves get what is left of its timeout= instead
     # proxy="http://user:pass@proxy.example:8080",  # optional manual use
     egress_guard_proxy=None,  # optional loopback SOCKS5 destination guard
     executable_path=None, # optional Chrome/Chromium executable override
@@ -699,7 +699,7 @@ solver = BrowserSolver(
                           # avoiding challenges
 )
 # Non-blocking readiness signal for health checks. It becomes true after Chrome
-# launches and clears immediately on disconnect, idle close, or explicit close.
+# launches and clears on disconnect or close().
 assert solver.runtime_ready is False
 
 # Use with a session -automatic solving inside the retry loop
@@ -726,10 +726,10 @@ hints to the launched browser. A solver that has run `preflight()` publishes
 its identity, and a Chrome session created with it sends that UA and those
 client hints from its first request (it can still rotate; see the ladder
 above). Reddit recovery and challenge-absent Cloudflare
-or Brave passthrough do not pin the session. The browser instance persists until
-its idle timeout and solver operations are serialized. A solver passed to a
-session remains caller-owned: call `solver.close()` when it is no longer
-needed, or rely on `idle_timeout`; exiting the session does not close it.
+or Brave passthrough do not pin the session. The browser instance persists
+between solves, which are serialized. A solver passed to a session remains
+caller-owned: exiting the session does not close it, so call `solver.close()`
+when it is no longer needed.
 
 For automatic solves, the session keeps 10% of the remaining request timeout
 (up to five seconds) outside the browser so it can inject the earned cookies
@@ -765,7 +765,8 @@ recovery, Brave Search proof of work, and generic JS challenges.
 Brave's large first-party HTTP 429 interstitial is `challenge_type="brave"`.
 Pass a `BrowserSolver` and allow enough time, for example
 `SyncSession(browser_solver=solver, timeout=150, rate_limit=6,
-max_retries=0, max_rotations=0)` with `BrowserSolver(solve_timeout=120)`.
+max_retries=0, max_rotations=0)` (a session's solves are bounded by its
+`timeout`, not by `solve_timeout`).
 Both sync and async sessions use the same bounded handler. It runs Brave's own
 Argon2 and blind-token code, clicks Verify once for large sets, lets small sets
 auto-start, and stops on rejection, error, a non-PoW captcha, or timeout.
