@@ -170,14 +170,44 @@ process.on('unhandledRejection', (reason) => {
   throw reason;
 });
 
-const load = Module._load;
-Module._load = function () {
-  const exports = load.apply(this, arguments);
+function patchAll(exports) {
   try {
     patch(exports);
     patchSession(exports);
   } catch (e) {
     // Never break the driver over this.
   }
+}
+
+// Older Patchright (1.59) ships one file per module: patch what is required.
+const load = Module._load;
+Module._load = function () {
+  const exports = load.apply(this, arguments);
+  patchAll(exports);
   return exports;
+};
+
+// Newer Patchright (1.64) ships one bundle, lib/coreBundle.js, which exports
+// none of these classes. Hand them over as the bundle is compiled, from the
+// statement that follows CRSession in the crConnection module. If that moves,
+// tests/test_hardened_launch.py::TestHardenedDriverEnv fails.
+const BUNDLE = /[\\/]lib[\\/]coreBundle\.js$/;
+const AFTER_CR_SESSION = /\n([ \t]*)CDPSession = class\b/;
+
+globalThis.__waferBundle = (classes) => {
+  globalThis.__waferClasses = classes; // read by the tests
+  patchAll(classes);
+};
+
+const compile = Module.prototype._compile;
+Module.prototype._compile = function (content, filename, ...rest) {
+  if (BUNDLE.test(filename)) {
+    content = content.replace(
+      AFTER_CR_SESSION,
+      (match, indent) =>
+        `\n${indent}globalThis.__waferBundle(` +
+        `{ CRConnection, CRSession, ProtocolError });${match}`,
+    );
+  }
+  return compile.call(this, content, filename, ...rest);
 };

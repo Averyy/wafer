@@ -344,6 +344,29 @@ Constraints the design carries:
   network-time request to `clients2.google.com` going out through the
   configured proxy (2026-10-06). v0.7.1 sent that on every headless launch.
 
+## Patchright 1.64 and the version cap (2026-12-07)
+
+`pyproject.toml` caps Patchright at the newest release verified with live solves
+(`<1.65`). Without a cap, fresh installs and CI took 1.64.4 unverified, and two things
+broke.
+
+**The preload patched nothing.** 1.64 ships the driver as one `lib/coreBundle.js` that
+exports none of `CRConnection` / `CRSession`, so hooking `require` found nothing: popups
+started with empty high-entropy hints (the live leak suite failed), and the shared-worker
+and unanswered-input patches were off too. The five `TestHardenedDriverEnv` tests that
+should have caught it skipped ("driver files not found"). The preload now also patches the
+bundle as it is compiled, and those tests fail instead of skipping. All four patches were
+shown working in a live 1.64.4 driver (40 blob shared workers with empty hints: 0 with the
+preload, 10 without).
+
+**Alibaba's slider looked refused** (wafer reported success 4 of 13, against 9 of 9 on
+1.59.1). It was not: the cause was wafer's own success check, a race 1.59 happened to win.
+See "Where an accepted slide lands" in `ref-baxia.md`. With that fixed, 1.64.4 solved
+`render()` 6 of 6 and `get()` 1 of 1, and the other live solves matched 1.59.1.
+
+Raising the cap takes `TestHardenedDriverEnv`, the live leak suite and live solves,
+Alibaba's slider included. A green CI shows none of the last two.
+
 ## CDP init scripts do not execute - re-applied on navigation (2026-07-27)
 
 Measured against Patchright with system Chrome 150.0.7871.182 on macOS.
