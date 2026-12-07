@@ -1886,6 +1886,27 @@ def _attempt_baxia_drag(
             fresh_frame = _find_baxia_frame(page, deadline)
             if fresh_frame is not None:
                 frame = fresh_frame
+        # Browse activity before approaching the handle, and before measuring
+        # it: the replayed browsing scrolls, so a handle measured first is no
+        # longer where the press goes.
+        bx = viewport["width"] * random.uniform(0.3, 0.7)
+        by = viewport["height"] * random.uniform(0.2, 0.4)
+        browse_state = solver._start_browse(page, bx, by)
+        settle = 1.0 + random.random() if attempt == 0 else 2.0 + random.random()
+        solver._replay_browse_chunk(
+            page,
+            browse_state,
+            min(settle, _remaining(deadline)),
+        )
+        if _remaining(deadline) <= 0:
+            return False
+        try:
+            frame.locator(_BAXIA["handle"]).scroll_into_view_if_needed(
+                timeout=max(1, min(1000, int(_remaining(deadline) * 1000))),
+            )
+        except Exception:
+            logger.debug("Could not scroll the Baxia handle into view")
+
         ready = _wait_for_baxia_geometry(page, frame, deadline)
         if ready is None:
             logger.warning("Baxia slider never reached a usable layout")
@@ -1940,19 +1961,6 @@ def _attempt_baxia_drag(
             handle_cy,
             max_slide,
         )
-        # Browse activity before approaching handle
-        bx = viewport["width"] * random.uniform(0.3, 0.7)
-        by = viewport["height"] * random.uniform(0.2, 0.4)
-        browse_state = solver._start_browse(page, bx, by)
-        settle = 1.0 + random.random() if attempt == 0 else 2.0 + random.random()
-        solver._replay_browse_chunk(
-            page,
-            browse_state,
-            min(settle, _remaining(deadline)),
-        )
-        if _remaining(deadline) <= 0:
-            return False
-
         # Drag: full-width slide using slide recordings. Page-side diagnostics
         # are invasive and therefore disabled unless explicitly requested.
         _log_baxia_diagnostic(
