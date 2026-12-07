@@ -10,6 +10,7 @@ served directly (measured 2026-12-06).
 """
 
 import pathlib
+from unittest.mock import patch
 
 import pytest
 
@@ -120,3 +121,47 @@ class TestRetryTargetsTheOriginalUrl:
         assert excinfo.value.challenge_type == "perimeterx"
         requested = [entry[1] for entry in mock.request_log]
         assert requested[:3] == [_PRODUCT, _CAPTCHA_URL, _PRODUCT]
+
+
+class TestOnlyARealInterstitial:
+    def test_the_sensor_and_a_hidden_mount_are_an_ordinary_page(self):
+        page = (
+            "<html><script>window._pxAppId = 'PXabc12345';</script>"
+            '<div id="px-captcha" style="display:none"></div>'
+            + "<p>product</p>" * 200
+            + "</html>"
+        )
+        assert not is_px_captcha_page(page)
+
+    def test_a_large_page_is_not_an_interstitial(self):
+        assert not is_px_captcha_page(_CAPTCHA + "<p>listing</p>" * 8000)
+
+
+class TestAPostIsNotSentAgain:
+    """A POST answered with a redirect may already have been processed."""
+
+    def test_sync(self):
+        session, mock = make_sync_session(
+            [
+                MockResponse(303, {"location": _CAPTCHA_URL}, ""),
+                *[MockResponse(200, {}, _CAPTCHA) for _ in range(6)],
+            ],
+            max_rotations=2,
+            max_retries=0,
+        )
+        with patch("time.sleep"), pytest.raises(ChallengeDetected):
+            session.post(_PRODUCT, json={"order": 1})
+        assert [url for _, url, *_ in mock.request_log].count(_PRODUCT) == 1
+
+    async def test_async(self):
+        session, mock = make_async_session(
+            [
+                MockResponse(303, {"location": _CAPTCHA_URL}, ""),
+                *[MockResponse(200, {}, _CAPTCHA) for _ in range(6)],
+            ],
+            max_rotations=2,
+            max_retries=0,
+        )
+        with patch("asyncio.sleep"), pytest.raises(ChallengeDetected):
+            await session.post(_PRODUCT, json={"order": 1})
+        assert [url for _, url, *_ in mock.request_log].count(_PRODUCT) == 1

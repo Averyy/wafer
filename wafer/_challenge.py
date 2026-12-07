@@ -626,6 +626,13 @@ _PX_BODY_MARKERS = ("perimeterx", "human.security", "press & hold", "px-captcha"
 # identify the document whatever the status. www.samsclub.com answers a product
 # page with a 307 to /are-you-human, which returns this page as a plain 200
 # (2026-12-06), so the 403/429 body markers never saw it.
+# The sensor snippet (with the app id) is on ordinary protected pages, and so
+# can a hidden px-captcha mount for a modal, so the document must also load the
+# captcha script and be interstitial-sized (the captured one is 16 KB).
+_PX_CAPTCHA_LOADER = re.compile(
+    r"/captcha/captcha\.js|captcha\.px-(?:cdn|cloud)\.net", re.I
+)
+_PX_CAPTCHA_MAX_CHARS = 64 * 1024
 _PX_CAPTCHA_ELEMENT = re.compile(r"""<div\b[^>]*\bid\s*=\s*["']px-captcha["']""", re.I)
 _PX_APP_ID = re.compile(r"""_pxAppId\s*=\s*["']PX[0-9A-Za-z]+["']""")
 
@@ -635,13 +642,19 @@ def is_px_captcha_page(body: str) -> bool:
 
     Structural on purpose: a page that merely mentions PerimeterX, quotes the
     ``px-captcha`` id inside escaped markup, or loads its sensor script is not
-    a challenge. The captcha mount point and the app id must both be live
-    markup.
+    a challenge. The captcha mount point, the app id and the captcha script
+    must all be there, in a document no bigger than an interstitial.
     """
 
+    if len(body) > _PX_CAPTCHA_MAX_CHARS:
+        return False
     if "px-captcha" not in body or "_pxAppId" not in body:
         return False
-    return bool(_PX_CAPTCHA_ELEMENT.search(body) and _PX_APP_ID.search(body))
+    return bool(
+        _PX_CAPTCHA_ELEMENT.search(body)
+        and _PX_APP_ID.search(body)
+        and _PX_CAPTCHA_LOADER.search(body)
+    )
 
 
 def is_akamai_denial(status_code: int, headers: dict[str, str], body: str) -> bool:

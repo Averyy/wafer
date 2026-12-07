@@ -510,7 +510,8 @@ def _log_unsolved(page, challenge_type, documents, started, budget_ms) -> bool:
     """Say what an unsolved handler left on screen. Returns True when it used up
     its time, which is no verdict from the site."""
     elapsed = time.monotonic() - started
-    ran_out = elapsed >= budget_ms / 1000 - 1.0
+    budget = budget_ms / 1000
+    ran_out = elapsed >= budget - min(1.0, budget * 0.1)
     status = documents[-1][1] if documents else None
     try:
         parsed = urlparse(str(page.url))
@@ -5792,6 +5793,7 @@ class BrowserSolver:
 
                 cookies = context.cookies()
                 captured = None
+                widget_solved = False
                 passthrough_without_clearance = False
                 passthrough_method = (
                     str(replay.get("method", "GET")).upper()
@@ -6090,7 +6092,11 @@ class BrowserSolver:
                         challenge_type or "unknown",
                     )
                     if report is not None:
-                        report["outcome"] = "refused"
+                        # A TMD slider that was accepted but earned no x5sec
+                        # got past the challenge: a browser read may still work.
+                        report["outcome"] = (
+                            "cleared" if widget_solved else "refused"
+                        )
                     return None
 
                 extras = getattr(page, "_kasada_result", None)

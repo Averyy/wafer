@@ -2814,9 +2814,12 @@ class SyncSession(BaseSession):
                 # was reached for the original request, and the page that
                 # asked is what a browser must load -- a stock Chrome loading
                 # the product URL is served it directly, while the redirect
-                # target shows the captcha to everyone. Rewind the same way.
+                # target shows the captcha to everyone. Rewind the same way,
+                # but only a read: a POST the server answered with a redirect
+                # may have been processed, and rewinding would send it again.
                 if (
                     challenge is ChallengeType.PERIMETERX
+                    and str(original_method).upper() in ("GET", "HEAD")
                     and current_url != url
                     and history
                     and isinstance(body, str)

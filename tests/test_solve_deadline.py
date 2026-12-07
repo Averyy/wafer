@@ -31,7 +31,7 @@ def test_a_spent_deadline_still_gives_a_positive_budget():
     assert _handler_budget_ms(time.monotonic() - 5) == 1
 
 
-def _solve(handler, timeout):
+def _solve(handler, timeout, challenge="cloudflare"):
     solver = BrowserSolver()
     solver._browser = MagicMock()
     solver._browser.is_connected.return_value = True
@@ -58,7 +58,7 @@ def _solve(handler, timeout):
         patch("wafer.browser._solver._quiet_read", return_value="Just a moment..."),
     ):
         result = solver._solve_on_worker(
-            URL, "cloudflare", timeout=timeout, report=report
+            URL, challenge, timeout=timeout, report=report
         )
     solver.close()
     return result, report, given
@@ -85,3 +85,16 @@ def test_a_handler_that_gives_up_early_is_still_a_refusal(caplog):
     assert result is None
     assert _solver_report_outcome(report, True) == "refused"
     assert any("gave up" in m for m in caplog.messages)
+
+
+def test_an_accepted_slide_without_x5sec_is_cleared_not_refused():
+    """So the session still tries reading the page in the browser."""
+    with patch("wafer.browser._solver._TMD_CLEARANCE_POLL_SECONDS", 0.1):
+        result, report, _ = _solve(lambda ms: True, timeout=20, challenge="tmd")
+    assert result is None
+    assert _solver_report_outcome(report, True) == "cleared"
+
+
+def test_a_short_budget_does_not_turn_a_quick_refusal_into_a_timeout():
+    _, report, _ = _solve(lambda ms: False, timeout=1)
+    assert _solver_report_outcome(report, True) == "refused"

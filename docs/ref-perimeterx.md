@@ -166,8 +166,11 @@ document as HTTP 200 (16 KB, `<div id="px-captcha">`, `_pxAppId='PXsLC3j22K'`,
 - Detection read PerimeterX's body markers only on 403/429, so the 200 was
   returned as content (`challenge_type=None`). `is_px_captcha_page` now
   recognises the document at any status, and only structurally: the mount
-  element AND the app id must both be live markup, so a page that merely
-  quotes them or loads the sensor script is not a challenge
+  element, the app id and the captcha script must all be there, in a document
+  under 64 KB. The sensor snippet (with the app id) is on ordinary protected
+  pages, and a hidden mount for a modal can be too. The rewind to the original
+  URL applies to GET and HEAD only: a POST answered with a redirect may already
+  have been processed
   (`tests/test_px_captcha_page.py`, real page in `tests/fixtures`).
 - The retry loop was parked on the redirect target, so a rotation or browser
   solve loaded `/are-you-human`, which shows the captcha to everyone. A stock

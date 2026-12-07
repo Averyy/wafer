@@ -666,7 +666,8 @@ browser; **browser** = needs a `BrowserSolver`.
 "akamai_denied"    browser  explicit edge 403; one attempt, no rotation
 "datadome"         browser  non-interactive check only; captchas not solved
 "perimeterx"       browser  also its captcha page served as 200 after a
-                            redirect; the retry targets your original URL
+                            redirect; for GET/HEAD the retry targets your
+                            original URL
 "imperva"          inline (native TLS) or browser
 "kasada"           browser
 "shape"            browser  F5 Shape
