@@ -1909,7 +1909,12 @@ class BaseSession:
                     headers["User-Agent"] = ua
             # Low-entropy only; the high-entropy hints go per request to the
             # origins that asked for them (_build_headers).
-            headers.update(self._fingerprint.sec_ch_ua_headers(high_entropy=False))
+            hints = self._fingerprint.sec_ch_ua_headers(high_entropy=False)
+            # wafer's hints replace the caller's whatever their capitalisation:
+            # "Sec-CH-UA" beside "sec-ch-ua" would send both.
+            ours = {name.lower() for name in hints}
+            headers = {k: v for k, v in headers.items() if k.lower() not in ours}
+            headers.update(hints)
             # Chrome's navigation Accept depends on its version (156+ names
             # image/jxl): match the version on the wire, a rotated profile's
             # or a solving browser's. Only wafer's own envelope is touched; a
