@@ -562,6 +562,25 @@ work. The pressed-pointer clamp is therefore still applied on the default
 path; only a full-track slide, whose handle pins at the track maximum, is
 exempt.
 
+### Where an accepted slide lands (2026-12-07)
+
+On an application page there is no punishment callback to wait for, so wafer has to
+recognise the destination. Alibaba's search redirects `/trade/search?SearchText=...` to
+`/search/page`, at one of two moments:
+
+- before the slider: it is shown at `/search/page`, and the accept reloads that address;
+- after it: it is shown at the issued URL, and the reload redirects.
+
+Only the issued URL (plus added parameters) counted. The first case could never succeed;
+the second succeeded only when a poll read the DOM between the accept and the redirect's
+commit, which Patchright 1.59 allowed and 1.64 did not. Both logged "result remained
+pending after release" while the browser held 1.4 MB of results. `_baxia_arrivals` now
+also accepts the slider's own address and where a redirect from it or from the issued URL
+lands, on the issued host, never a punishment path. The slider must still be gone and the
+document free of the punishment marker.
+
+A "pending" verdict is therefore not evidence of a refusal: read the page before saying so.
+
 ### Do not retry inside a rejected document
 
 Lines above describe Baxia destroying and recreating the widget, which reads

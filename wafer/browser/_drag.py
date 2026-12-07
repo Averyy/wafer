@@ -1605,11 +1605,64 @@ def _url_extends(current, target) -> bool:
         return False
 
 
+def _baxia_arrivals(issued_url: str, slider_url: str, documents) -> set[str]:
+    """Other addresses an accepted slide on an application page lands on.
+
+    The slider is not always shown at the issued URL: Alibaba's search can
+    redirect to ``/search/page`` first and show it there, and an accepted slide
+    reloads that address. Or it is shown at the issued URL, whose reload then
+    redirects. Matching only the issued URL logged both as "pending" although
+    the browser held the results; one of them passed only when a poll read the
+    DOM between the accept and the commit of the redirect, which Patchright
+    1.64 stopped allowing (2026-12-07).
+
+    Returns the slider's own URL, and where each main-frame document in
+    *documents* (responses received since the slider was found) landed when its
+    request chain started at the issued or the slider URL. Only application
+    pages on the issued host count.
+    """
+
+    target = _expected_baxia_application_target(issued_url)
+    if target is None:
+        return set()
+    host = urlparse(target).hostname
+
+    def application(url) -> str | None:
+        checked = _expected_baxia_application_target(url)
+        if checked is None or urlparse(checked).hostname != host:
+            return None
+        return checked
+
+    starts = [urlparse(target)]
+    arrivals = set()
+    shown_at = application(slider_url)
+    if shown_at is not None:
+        arrivals.add(shown_at)
+        starts.append(urlparse(shown_at))
+    for response in list(documents):
+        try:
+            if not 200 <= response.status < 300:
+                continue
+            request = response.request
+            while request.redirected_from is not None:
+                request = request.redirected_from
+            first = urlparse(request.url)
+            landed = application(response.url)
+            if landed is not None and any(
+                _url_extends(first, start) for start in starts
+            ):
+                arrivals.add(landed)
+        except Exception:
+            continue
+    return arrivals
+
+
 def _page_left_punish(
     page,
     issued_url: str,
     *,
     challenge_gone: bool = False,
+    arrivals: set[str] | None = None,
 ) -> bool:
     """Require the exact callback or a cleared application target.
 
@@ -1635,7 +1688,10 @@ def _page_left_punish(
         target = urlparse(expected)._replace(fragment="")
         if current == target:
             return True
-        return application and _url_extends(current, target)
+        return application and (
+            _url_extends(current, target)
+            or any(current == urlparse(url) for url in arrivals or ())
+        )
     except Exception:
         return False
 
@@ -1644,6 +1700,7 @@ def _page_reached_baxia_target(
     page,
     issued_url: str,
     deadline: float | None,
+    arrivals: set[str] | None = None,
 ) -> bool:
     """Recognize only a strict callback or a challenge-free exact target.
 
@@ -1663,6 +1720,7 @@ def _page_reached_baxia_target(
             page,
             issued_url,
             challenge_gone=True,
+            arrivals=arrivals,
         ):
             return False
         probe_deadline = time.monotonic() + 0.35
@@ -1800,6 +1858,8 @@ def _attempt_baxia_drag(
     *,
     deadline: float | None = None,
     issued_url: str,
+    slider_url: str = "",
+    documents: list | None = None,
 ) -> bool:
     """Attempt the Baxia slider drag with retries.
 
@@ -1971,10 +2031,18 @@ def _attempt_baxia_drag(
             saw_movement = _baxia_has_movement(frame, deadline)
         except Exception:
             saw_movement = False
+        def reached() -> bool:
+            return _page_reached_baxia_target(
+                page,
+                issued_url,
+                deadline,
+                _baxia_arrivals(issued_url, slider_url, documents or []),
+            )
+
         for _ in range(15):
             if not _sleep_with_deadline(deadline, 0.3):
                 return False
-            if _page_reached_baxia_target(page, issued_url, deadline):
+            if reached():
                 logger.info("Baxia solved via expected target navigation")
                 return True
             try:
@@ -1990,7 +2058,7 @@ def _attempt_baxia_drag(
                     deadline=deadline,
                 )
             except Exception:
-                if _page_reached_baxia_target(page, issued_url, deadline):
+                if reached():
                     logger.info("Baxia solved via expected target navigation")
                     return True
                 logger.info("Baxia frame detached during result check")
@@ -2231,11 +2299,31 @@ def solve_baxia(
     # was rejected and every success came from attempt 1 in a fresh context,
     # while failures grew from ~67s to ~120s -- the retry only spent the
     # deadline that pays for the fresh context which actually works.
-    return _attempt_baxia_drag(
-        solver,
-        page,
-        frame,
-        max_attempts=1,
-        deadline=deadline,
-        issued_url=challenge_url or page.url,
-    )
+    slider_url = page.url
+    documents: list = []
+
+    def record(response) -> None:
+        try:
+            request = response.request
+            if (
+                request.resource_type == "document"
+                and request.frame == page.main_frame
+            ):
+                documents.append(response)
+        except Exception:
+            return
+
+    page.on("response", record)
+    try:
+        return _attempt_baxia_drag(
+            solver,
+            page,
+            frame,
+            max_attempts=1,
+            deadline=deadline,
+            issued_url=challenge_url or slider_url,
+            slider_url=slider_url,
+            documents=documents,
+        )
+    finally:
+        page.remove_listener("response", record)
