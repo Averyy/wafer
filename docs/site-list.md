@@ -450,7 +450,7 @@ Wafer has **no Arkose Labs solver**. Arkose presents 3D puzzle CAPTCHAs (rotate,
 |---|---|---|---|
 | **Cloudflare** (JS + Turnstile) | Yes | 17 | Browser solve with cookie replay or validated browser passthrough. |
 | **Akamai** | Yes | 18 | Browser solve. Cookie replay difficult (_abck continuously validated). |
-| **DataDome** | Partial | 17 | WASM PoW auto-resolve + confirm button + cookie replay. Match OS. Interactive challenges (slider, audio) are **unsolvable** - DD detects CDP input events. See `docs/ref-datadome.md`. |
+| **DataDome** | Yes (non-interactive) | 17 | WASM PoW auto-resolve + confirm button + cookie replay. Match OS. Interactive challenges (slider, audio) are not solved: DD detects CDP input events. See `docs/ref-datadome.md`. |
 | **PerimeterX** (press-and-hold) | Yes | 21 | Browser solve with recorded mouse input. **SOLVED** on wayfair. |
 | **AWS WAF** | Yes | 6 | Browser solve for JS challenge. |
 | **Imperva** | Yes | 6 | Browser solve + cookie replay. Handles modern reese84, legacy ___utmvc, and classic incap_ses. |
@@ -463,7 +463,7 @@ Wafer has **no Arkose Labs solver**. Arkose presents 3D puzzle CAPTCHAs (rotate,
 | **Arkose Labs** (FunCaptcha) | **No** | 4 | 3D puzzle CAPTCHA on login flows. Microsoft, Roblox, GitHub, EA. |
 | **Alibaba Baxia** | Yes | 2 | Browser solve with full-width drag + mousse replay. Live-tested on AliExpress. Real browser passes invisible check -interactive CAPTCHA hard to trigger externally. |
 | **Chinese custom** (JD, Shopee) | **No** | 3 | Each has proprietary slider; needs per-vendor work. |
-| **In-house** (Shein, LinkedIn, etc.) | **No** | 10 | No generic approach; each is unique. |
+| **In-house** (Shein, LinkedIn, etc.) | No generic solver | 10 | Homepages load over TLS alone; deeper protections are specific to each site. |
 
 ---
 

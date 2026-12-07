@@ -1,10 +1,10 @@
 # wafer
 
-> **Proof of concept.** This project is experimental and not intended for production use. Expect breaking changes, rough edges, and missing features.
-
 Anti-detection HTTP client for Python. Built on [wreq](https://github.com/0x676e67/wreq-python) (Rust + BoringSSL).
 
 Handles TLS fingerprinting, WAF challenge detection/solving, cookie caching, retry with backoff, rate limiting, embed mode for iframe/XHR impersonation, proxy support, and completion of incomplete certificate chains (servers that send only their leaf certificate load in a browser and fail in every other HTTP client).
+
+Many protected sites need no solving at all: a TLS and HTTP/2 fingerprint that matches a real browser is enough. When a challenge does appear, wafer solves it inline or in a real browser and carries on. Solving has been verified live against Cloudflare, Akamai, DataDome, PerimeterX/HUMAN, Imperva, Kasada, F5 Shape, AWS WAF, Radware, Alibaba Baxia, GeeTest v4, reCAPTCHA v2 and Brave Search's proof of work. Per-site results, with dates, are in [docs/site-list.md](docs/site-list.md).
 
 ```bash
 pip install wafer-py
@@ -277,10 +277,10 @@ fingerprint before cycling Chrome versions. See
 
 `Profile.OPERA_MINI` impersonates Opera Mini in Extreme/Mini data-saving mode. Bypasses wreq entirely -uses Python's stdlib `urllib` with system OpenSSL, producing a server-side proxy TLS fingerprint (OpenSSL, not BoringSSL). HTTP/1.1 only, no `Sec-Ch-Ua` or `Sec-Fetch-*` headers.
 
-Because Opera Mini cannot execute JavaScript, **challenge detection, fingerprint rotation, retry logic, and browser solving are all disabled**. Rate limiting, `follow_redirects`, and `max_redirects` still apply. GET only (`ValueError` on other methods).
+It is a deliberately minimal transport, since real Opera Mini runs no JavaScript: GET only (`ValueError` on other methods), with rate limiting, `follow_redirects` and `max_redirects`, and without challenge detection, rotation, retries or browser solving.
 
-Google Search rejects this profile with HTTP 403. For verified browserless Google
-web results and pagination, use the [Docs research HTTP API](docs/ref-google-research.md).
+For browserless Google web results and pagination, use the
+[Docs research HTTP API](docs/ref-google-research.md) (Google no longer serves them to this profile).
 It works with ordinary HTTP clients without impersonation, a browser, or a wafer
 upgrade. The [fetchaller handoff](docs/google-search-fetchaller-handoff.md) covers
 request parsing, pagination, and the verified document pool.
@@ -347,23 +347,20 @@ The profile reproduces JA3 `ecdf4f49dd59effc439639da29186671`, JA4
 both `CPU iPhone OS 18_7` and `Version/26.5.2`; those are the exact tokens
 sent by the real browser, not a version-normalization error.
 
-Browser solving is rejected for this profile because wafer's solver is desktop
-Chromium; replaying cookies minted by it would make the mobile Safari identity
-incoherent. The Imperva native-OpenSSL fallback is also disabled because it
-would replace the captured mobile ClientHello. Challenge detection, retries,
-cookies, redirects, proxies, rate limiting, and embed headers remain
-available. See [docs/ref-ios.md](docs/ref-ios.md) for the measured fingerprint
-and limitations.
+Challenge detection, retries, cookies, redirects, proxies, rate limiting and
+embed headers all work. To keep the identity coherent, this profile takes no
+browser solver (wafer's is desktop Chromium) and skips the Imperva
+native-OpenSSL fallback. See [docs/ref-ios.md](docs/ref-ios.md) for the
+measured fingerprint.
 
 ## Challenge Detection
 
-Wafer identifies 25 WAF challenge/block types from status, headers, and body.
-**Detection is not the same as solving** - the "Solved by" column shows how each
-type is actually handled: `inline` (over HTTP, no browser), `browser` (needs a
-configured `browser_solver`), or `detect-only` (raises `ChallengeDetected`; no
-solver - you must handle it yourself).
+Wafer identifies 25 WAF challenge/block types from status, headers, and body,
+and handles them automatically. The "Handled by" column shows how: `inline`
+(over HTTP, no browser), `browser` (with a configured `browser_solver`), or
+`detect-only` (raises `ChallengeDetected` for your code to handle).
 
-| WAF | Detection | Solved by |
+| WAF | Detection | Handled by |
 |-----|-----------|-----------|
 | Cloudflare | `cf-mitigated` header, managed challenge HTML | browser |
 | Akamai | `_abck` cookie patterns, sensor script references, a refusal page setting `bm_so`, the bm-verify interstitial (`/_sec/verify?provider=interstitial`) | browser; the interstitial inline |
@@ -382,8 +379,8 @@ solver - you must handle it yourself).
 | Amazon | CAPTCHA page with `amzn` markers | inline |
 | Reddit | cold-session JSON block, 200 HTML verification, or "Prove your humanity" reCAPTCHA page (JSON reads skip them via the app API) | inline first; optional browser cookie recovery; a reCAPTCHA that survives is `recaptcha` |
 | Brave Search PoW | First-party Svelte `/captcha` work set or hydrated captcha wrapper on `search.brave.com` | browser (Argon2id + complete blind-token protocol) |
-| Google SearchGuard | Google `/search` JS shell with SearchGuard protocol markers | inline QuickJS-NG; server acceptance unconfirmed |
-| Arkose / FunCaptcha | `arkoselabs.com` or `funcaptcha` markers | **detect-only** (no solver; the generic browser fallback can't pass FunCaptcha) |
+| Google SearchGuard | Google `/search` JS shell with SearchGuard protocol markers | inline QuickJS-NG (experimental) |
+| Arkose / FunCaptcha | `arkoselabs.com` or `funcaptcha` markers | detect-only |
 | GeeTest v4 | `initGeetest4`, `gcaptcha4.geetest.com`, `gt4.js` | browser |
 | hCaptcha | `hcaptcha.com` script, `h-captcha` div | browser |
 | reCAPTCHA | `google.com/recaptcha` script, `g-recaptcha` div | browser for v2 (checkbox + grid); v3 score tokens are minted browser-free via [`session.mint_recaptcha_v3()`](#recaptcha-v3-token-minting) |
@@ -499,9 +496,8 @@ if a token can't be extracted. Embed-mode sessions are handled automatically
 (embed headers are suspended for the Google requests). This is distinct from the
 browser-based **v2** checkbox/grid solver in the table above.
 
-**Caveat:** minting always produces a token, but the *score* Google assigns
-depends on request reputation (IP, TLS, cookies) -wafer mints the token, it
-cannot guarantee the site's score threshold passes.
+The *score* Google assigns a token depends on request reputation (IP, TLS,
+cookies), and each site sets its own threshold.
 
 ## Cookie Cache
 
@@ -601,6 +597,7 @@ When all rotations are exhausted, wafer either raises or returns the response de
 | 403 + challenge detected | Raises `ChallengeDetected` | Returns response |
 | 403 + no challenge | Returns response | Returns response |
 | 429 | Raises `RateLimited` | Returns response |
+| 429 + Cloudflare challenge | Raises `ChallengeDetected`, without rotating | Returns response |
 | 5xx / empty 200 | Returns response | Returns response |
 | Connection error | Raises `ConnectionFailed` | Raises `ConnectionFailed` |
 | Server hang past total `timeout` | Raises `WaferTimeout` | Raises `WaferTimeout` |
@@ -690,7 +687,7 @@ pip install wafer-py[browser]
 from wafer.browser import BrowserSolver
 
 solver = BrowserSolver(
-    headless=False,       # default; headless has lower solve coverage
+    headless=False,       # default; headed solves the most
     idle_timeout=300.0,   # close browser after 5min idle
     solve_timeout=30.0,   # max time per solve attempt; the call's timeout=
                           # (session default or per-request) caps it lower
@@ -757,7 +754,7 @@ so a browser challenge cannot bypass the session proxy or mint IP-bound cookies
 on a different egress.
 
 Supports: Cloudflare (managed + Turnstile), Akamai, DataDome (WASM PoW
-auto-resolve + confirm click; interactive captchas are not solved), PerimeterX
+auto-resolve + confirm click), PerimeterX
 (including press-and-hold), Imperva, Kasada, F5 Shape, AWS WAF, GeeTest v4
 (slide puzzle), Alibaba Baxia (slider), hCaptcha (checkbox), reCAPTCHA v2
 (checkbox + image grid via EfficientNet + D-FINE), Reddit fixed-origin cookie
@@ -1120,6 +1117,14 @@ unreachable. Pin the address with `resolve={"host": ["1.2.3.4"]}` or use another
 resolver.
 
 `WaferTimeout` inherits from both `WaferError` and `TimeoutError`, so `except WaferError` catches everything including timeouts.
+
+## Limits
+
+- Arkose Labs / FunCaptcha is detected, not solved.
+- DataDome's interactive captchas (slider, audio) are not solved; its non-interactive check is.
+- hCaptcha is solved when the checkbox is enough; image rounds are not.
+- Google's SearchGuard solver is experimental. For Google results use the [Docs research HTTP API](docs/ref-google-research.md).
+- Site-specific in-house sliders (JD, Shopee, Binance) have no solver.
 
 ## Logging
 
