@@ -1348,9 +1348,8 @@ class BaseSession:
         # Optional browser solver for JS challenges. The session closes
         # a solver only if it created the solver itself (_owns_solver);
         # a solver passed in via browser_solver= is shared and its
-        # lifecycle belongs to the caller. wafer never auto-creates a
-        # solver today, so _owns_solver is always False for now -- the
-        # flag keeps the ownership invariant explicit and future-proof.
+        # lifecycle belongs to the caller. render() on a session with no
+        # solver creates one and sets _owns_solver.
         self._browser_solver = browser_solver
         self._owns_solver = False
         if profile is Profile.IOS_SAFARI and (
