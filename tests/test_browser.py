@@ -3987,8 +3987,30 @@ class TestFindPxButton:
         btn = MagicMock()
         frame.locator.return_value = btn
         btn.count.return_value = 1
+        btn.nth.return_value = btn.first
         btn.first.bounding_box.return_value = box
         return frame
+
+    def test_the_accessibility_icon_is_not_the_button(self):
+        """Sam's Club's real frame lists a 40x40 icon before the button."""
+        solver = BrowserSolver()
+        icon, button = MagicMock(), MagicMock()
+        icon.get_attribute.return_value = "Accessible challenge"
+        icon.bounding_box.return_value = {"x": 450, "y": 243, "width": 40, "height": 40}
+        button.get_attribute.return_value = "Press & Hold Human Challenge"
+        button.bounding_box.return_value = {
+            "x": 498, "y": 213, "width": 252, "height": 100,
+        }
+        frame = MagicMock()
+        frame.evaluate.return_value = "Human verification challenge"
+        frame.locator.return_value.count.return_value = 2
+        frame.locator.return_value.nth.side_effect = [icon, button]
+        page = MagicMock()
+        page.frames = [frame]
+
+        x, y, _ = solver._find_px_button(page, timeout=0.1)
+        assert 498 < x < 750
+        assert 213 < y < 313
 
     def test_finds_button_in_px_frame(self):
         solver = BrowserSolver()
@@ -4122,6 +4144,7 @@ class TestWaitForPxSolve:
         )
         btn_loc = MagicMock()
         btn_loc.count.return_value = 1
+        btn_loc.nth.return_value = btn_loc.first
         btn_loc.first.bounding_box.return_value = {
             "x": 400,
             "y": 300,
@@ -7091,6 +7114,7 @@ class TestSolvePerimeterx:
         )
         btn_locator = MagicMock()
         btn_locator.count.return_value = 1
+        btn_locator.nth.return_value = btn_locator.first
         btn_locator.first.bounding_box.return_value = {
             "x": 400,
             "y": 300,
@@ -7210,6 +7234,7 @@ class TestSolvePerimeterx:
         px_frame.evaluate.side_effect = frame_eval
         btn_loc = MagicMock()
         btn_loc.count.return_value = 1
+        btn_loc.nth.return_value = btn_loc.first
         btn_loc.first.bounding_box.return_value = {
             "x": 400,
             "y": 300,

@@ -44,6 +44,14 @@ Frame 0: main page
 
 PX creates 5-6 `about:blank` iframes inside `#px-captcha`. All have identical `<title>Human verification challenge</title>` and `role="button"` elements. **Only one** has elements with a visible bounding box (> 10px). The rest are decoys (0x0 invisible elements). This is the single biggest trap in PX solving.
 
+The real frame can hold **two** `role="button"` elements: an `<a aria-label="Accessible
+challenge">` icon (40x40) comes first in the DOM, then the press-and-hold button
+(`aria-label="Press & Hold Human Challenge"`, 252x100). wafer took the first, in both the
+click target and the progress-bar script, so on www.samsclub.com it held the icon for the
+full 20 s three times and ran out of time (2026-12-07). Both now take the largest visible
+button and never the accessibility one; the bar then filled in 5.4 to 9.6 s and the captcha
+cleared (one attempt of four ran to the 20 s limit and the retry passed).
+
 ### Main Page DOM
 
 ```html

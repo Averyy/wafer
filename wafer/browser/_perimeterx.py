@@ -35,13 +35,19 @@ def _measured_viewport(page) -> dict:
     return {"width": 1920, "height": 1080}
 
 # JS to check progress bar fill percentage inside the PX frame.
-# Finds the absolute-positioned, z-index:-1 div inside
-# role="button" (the progress bar) and returns its width
-# as a fraction of its parent's width (0.0 to 1.0).
+# Finds the absolute-positioned, z-index:-1 div inside the
+# press-and-hold button (see _press_button_box) and returns its
+# width as a fraction of its parent's width (0.0 to 1.0).
 # NOTE: Must use ``(function(){...})()`` IIFE — Playwright
 # auto-wraps bare ``() =>`` / ``function`` strings as callables.
 _PROGRESS_JS = """(function() {
-    var btn = document.querySelector('[role="button"]');
+    var btn = null, area = 0;
+    document.querySelectorAll('[role="button"]').forEach(function(b) {
+        var label = (b.getAttribute('aria-label') || '').toLowerCase();
+        if (label.indexOf('accessib') >= 0) return;
+        var r = b.getBoundingClientRect();
+        if (r.width * r.height > area) { btn = b; area = r.width * r.height; }
+    });
     if (!btn) return -1;
     var divs = btn.querySelectorAll('div');
     for (var i = 0; i < divs.length; i++) {
@@ -68,6 +74,30 @@ def has_px_challenge(page) -> bool:
         return False
 
 
+def _press_button_box(frame) -> dict | None:
+    """Box of the press-and-hold button in a PX frame, or None.
+
+    The real frame can hold two ``role="button"`` elements, and the first is a
+    40x40 "Accessible challenge" icon beside the button. Holding the first one
+    pressed the icon for the full 20s every time (www.samsclub.com,
+    2026-12-07). Take the largest visible button, never the accessibility one.
+    """
+    buttons = frame.locator('[role="button"]')
+    best = None
+    for index in range(min(buttons.count(), 8)):
+        button = buttons.nth(index)
+        label = button.get_attribute("aria-label", timeout=500)
+        if isinstance(label, str) and "accessib" in label.lower():
+            continue
+        box = button.bounding_box(timeout=500)
+        if box and box["width"] > 10 and box["height"] > 10:
+            if best is None or (
+                box["width"] * box["height"] > best["width"] * best["height"]
+            ):
+                best = box
+    return best
+
+
 def find_px_frame(page):
     """Find the real (visible) PX captcha frame.
 
@@ -80,15 +110,7 @@ def find_px_frame(page):
             title = frame.evaluate("document.title")
             if "human verification" not in title.lower():
                 continue
-            btn = frame.locator('[role="button"]')
-            if btn.count() == 0:
-                continue
-            box = btn.first.bounding_box(timeout=500)
-            if (
-                box
-                and box["width"] > 10
-                and box["height"] > 10
-            ):
+            if _press_button_box(frame) is not None:
                 return frame
         except Exception:
             pass
@@ -125,33 +147,27 @@ def find_px_button(
             if "human verification" not in title.lower():
                 continue
             try:
-                btn = frame.locator('[role="button"]')
-                if btn.count() > 0:
-                    box = btn.first.bounding_box(timeout=500)
-                    if (
-                        box
-                        and box["width"] > 10
-                        and box["height"] > 10
-                    ):
-                        # Click within 20-80% of width,
-                        # 30-60% of height (not dead center)
-                        rx = random.uniform(0.2, 0.8)
-                        ry = random.uniform(0.3, 0.6)
-                        x = box["x"] + box["width"] * rx
-                        y = box["y"] + box["height"] * ry
-                        logger.info(
-                            "Found button in PX frame "
-                            "(title=%r): box=%s "
-                            "click=(%.0f,%.0f) "
-                            "at %.0f%%,%.0f%%",
-                            title,
-                            box,
-                            x,
-                            y,
-                            rx * 100,
-                            ry * 100,
-                        )
-                        return (x, y, frame)
+                box = _press_button_box(frame)
+                if box:
+                    # Click within 20-80% of width,
+                    # 30-60% of height (not dead center)
+                    rx = random.uniform(0.2, 0.8)
+                    ry = random.uniform(0.3, 0.6)
+                    x = box["x"] + box["width"] * rx
+                    y = box["y"] + box["height"] * ry
+                    logger.info(
+                        "Found button in PX frame "
+                        "(title=%r): box=%s "
+                        "click=(%.0f,%.0f) "
+                        "at %.0f%%,%.0f%%",
+                        title,
+                        box,
+                        x,
+                        y,
+                        rx * 100,
+                        ry * 100,
+                    )
+                    return (x, y, frame)
             except Exception:
                 pass
 
