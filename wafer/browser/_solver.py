@@ -48,7 +48,7 @@ from concurrent.futures import (
     TimeoutError as FutureTimeoutError,
 )
 from dataclasses import dataclass, field
-from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urldefrag, urlparse, urlsplit
 
 from wafer._brave import is_brave_challenge
 from wafer._challenge import (
@@ -569,6 +569,53 @@ def _main_document_response(records: list[tuple], landed):
     return None
 
 
+def _track_challenged_fetches(page, max_size: int | None) -> None:
+    """Note the page's requests that Cloudflare challenges.
+
+    A ``fetch`` cannot solve a challenge, so a gate page whose script depends on
+    one never gets past it: the document itself is not a Cloudflare page, and a
+    browser with no clearance is stuck on it (a "checking your browser" page
+    that POSTs to its own endpoint, 2026-12-07). *max_size* is the page's own
+    navigation limit, kept for the tab that clears such a request.
+    """
+    seen: list[str] = []
+
+    def record(response) -> None:
+        try:
+            if (
+                response.request.resource_type in ("fetch", "xhr")
+                and response.headers.get("cf-mitigated") == "challenge"
+            ):
+                seen.append(response.url)
+        except Exception:
+            return
+
+    page.on("response", record)
+    page._wafer_challenged_fetches = seen
+    page._wafer_max_size = max_size
+
+
+def _challenged_gate_request(page, documents: list | None) -> str | None:
+    """The address to clear for a gate page, or None to leave the page alone.
+
+    Opening it sends a GET to something the page asked for itself, and
+    Cloudflare's challenge then POSTs back to it, so this is held to a page the
+    server refused (a healthy page with one challenged background request is
+    left alone) and to the page's own origin.
+    """
+    seen = getattr(page, "_wafer_challenged_fetches", None)
+    if not documents or not isinstance(seen, list) or not seen:
+        return None
+    if documents[-1][1] not in (403, 429):
+        return None
+    shown = urlparse(page.url)
+    for url in seen:
+        asked = urlparse(url)
+        if (asked.scheme, asked.netloc) == (shown.scheme, shown.netloc):
+            return url
+    return None
+
+
 def _landed_on_cloudflare_challenge(records: list[tuple], navigation_response) -> bool:
     """Whether a solve's newest main-frame document is a Cloudflare challenge.
 
@@ -698,6 +745,15 @@ _RENDER_REREADS = 3
 # Post-solve phase bound: how long the capture may spend re-navigating
 # and settling after a challenge clears, clamped to the caller deadline.
 _RENDER_POST_SOLVE_SECONDS = 30.0
+
+# A gate page's challenged request (see _clear_challenged_fetch): the least
+# budget worth starting on, what is left unspent so a render() can still hand
+# the gate back (the Cloudflare wait runs in 2s steps), and how long the
+# reloaded gate has to be passed.
+_GATE_CLEARANCE_MIN_SECONDS = 6.0
+_GATE_RESERVE_SECONDS = 3.0
+_GATE_PASS_SECONDS = 15.0
+
 # The challenges whose in-place solve can outrun an ordinary render budget:
 # a reCAPTCHA that escalates to image grids took 61.6s over two rounds on
 # Google's /sorry/ page and up to 112s over three (2026-10-06), against the
@@ -5482,9 +5538,9 @@ class BrowserSolver:
                     page,
                     challenge_type=challenge_type,
                 )
-                size_guard = self._install_navigation_size_limit(
-                    page, max_size if embedder is None else None
-                )
+                page_limit = max_size if embedder is None else None
+                _track_challenged_fetches(page, page_limit)
+                size_guard = self._install_navigation_size_limit(page, page_limit)
 
                 if self._browser_ua is None:
                     self._browser_ua = _quiet_read(page, "navigator.userAgent")
@@ -5745,12 +5801,16 @@ class BrowserSolver:
                     challenge_url=url,
                     documents=main_documents,
                 )
-                if dispatch_result is False and _log_unsolved(
-                    page,
-                    dispatch_type,
-                    main_documents,
-                    handler_started,
-                    dispatch_ms,
+                if dispatch_result is False and (
+                    _log_unsolved(
+                        page,
+                        dispatch_type,
+                        main_documents,
+                        handler_started,
+                        dispatch_ms,
+                    )
+                    # The gate clearing stops short of the handler's budget.
+                    or getattr(page, "_wafer_gate_out_of_time", False) is True
                 ):
                     if report is not None:
                         # As when the watchdog ended it: the site gave no
@@ -6274,6 +6334,7 @@ class BrowserSolver:
                 context = self._create_context(cookies=cookies)
                 page = context.new_page()
                 self._setup_headless_patches(page, challenge_type=None)
+                _track_challenged_fetches(page, max_size)
                 size_guard = self._install_navigation_size_limit(page, max_size)
 
                 if self._browser_ua is None:
@@ -7047,9 +7108,11 @@ class BrowserSolver:
 
             return wait_for_recaptcha(self, page, timeout_ms)
         else:
-            return self._wait_for_generic(page, timeout_ms)
+            return self._wait_for_generic(page, timeout_ms, documents=documents)
 
-    def _wait_for_generic(self, page, timeout_ms: int) -> bool:
+    def _wait_for_generic(
+        self, page, timeout_ms: int, documents: list | None = None
+    ) -> bool:
         """Generic wait: bounded quiescence + extra time for JS execution."""
         deadline = time.monotonic() + max(timeout_ms, 0) / 1000
         try:
@@ -7072,9 +7135,108 @@ class BrowserSolver:
             if remaining <= 0:
                 return False
             idle(min(2.0, remaining))
+            target = _challenged_gate_request(page, documents)
+            if (
+                target is not None
+                and deadline - time.monotonic() >= _GATE_CLEARANCE_MIN_SECONDS
+            ):
+                return self._clear_challenged_fetch(
+                    page, target, documents, deadline - _GATE_RESERVE_SECONDS
+                )
             return time.monotonic() <= deadline
         except Exception:
             return False
+
+    def _clear_challenged_fetch(
+        self, page, target: str, documents: list, deadline: float
+    ) -> bool:
+        """Earn clearance for a gate page's challenged request, then reload it.
+
+        *target* is opened in a second tab, so a challenge that does not clear
+        leaves the gate and its documents as they were. *documents* is the
+        live list of the gate page's main-frame ``(url, status, response)``.
+        True once the reloaded page is answered 2xx.
+        """
+        from wafer.browser._cloudflare import wait_for_cloudflare
+
+        logger.info(
+            "A request this page makes is Cloudflare-challenged; clearing it at %s",
+            urlparse(target).path[:80],
+        )
+        tab = page.context.new_page()
+        try:
+            self._setup_headless_patches(tab)
+            # An oversize answer here is only cut off, not raised: nothing in
+            # this tab is returned, so it says nothing about the size of the
+            # caller's page, and the clearance may already be earned.
+            self._install_navigation_size_limit(
+                tab, getattr(page, "_wafer_max_size", None)
+            )
+            answers: list[tuple[str, int, object]] = []
+
+            def record(response) -> None:
+                try:
+                    request = response.request
+                    if (
+                        request.resource_type == "document"
+                        and request.frame == tab.main_frame
+                    ):
+                        answers.append((response.url, response.status, response))
+                except Exception:
+                    return
+
+            tab.on("response", record)
+            try:
+                tab.goto(
+                    target,
+                    wait_until="domcontentloaded",
+                    timeout=_navigation_budget_ms(deadline),
+                )
+            except Exception as exc:
+                logger.debug("Challenged address: %s", type(exc).__name__)
+            self._verify_headless_patches(tab)
+            cleared = wait_for_cloudflare(
+                self,
+                tab,
+                max(1, int((deadline - time.monotonic()) * 1000)),
+                documents=answers,
+            )
+        finally:
+            bind_page(page)
+            tab.close()
+        if cleared is not True:
+            # Out of time is no verdict from the site (see solve()'s report).
+            page._wafer_gate_out_of_time = time.monotonic() >= deadline
+            return False
+
+        seen_before = len(documents)
+        try:
+            # Without the fragment, or this is a scroll rather than a load.
+            page.goto(
+                urldefrag(page.url).url,
+                wait_until="domcontentloaded",
+                timeout=_navigation_budget_ms(deadline),
+            )
+        except Exception as exc:
+            # The gate's own navigation can cut this one short.
+            logger.debug("Gate reload: %s", type(exc).__name__)
+        # The gate may answer first and its script then load the real page.
+        settle = min(deadline, time.monotonic() + _GATE_PASS_SECONDS)
+        while time.monotonic() < settle:
+            if len(documents) > seen_before and 200 <= documents[-1][1] < 300:
+                # Let the answer become the page before waiting for its DOM.
+                idle(min(1.0, max(0.0, deadline - time.monotonic())))
+                try:
+                    page.wait_for_load_state(
+                        "domcontentloaded",
+                        timeout=_navigation_budget_ms(deadline),
+                    )
+                except Exception as exc:
+                    logger.debug("Gate passed, still loading: %s", type(exc).__name__)
+                return True
+            idle(0.25)
+        page._wafer_gate_out_of_time = time.monotonic() >= deadline
+        return False
 
     # ------------------------------------------------------------------
     # Iframe interception
