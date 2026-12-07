@@ -4,6 +4,23 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.7.21 - 2026-12-07
+
+### Fixed
+
+- PerimeterX press-and-hold held the accessibility icon instead of the button.
+- An accepted Alibaba slider was reported as failed after a redirect.
+- wafer's browser patches did nothing on Patchright 1.64 (now capped below 1.65).
+- Concurrent async requests ran one browser solve each; they now share one.
+- New challenge handling: PerimeterX captchas served as 200, fccid.io's gate,
+  and Alibaba punishments on other hosts.
+- A Cloudflare 429 challenge is no longer retried with new identities.
+
+### Changed
+
+- A long `Retry-After` now raises `RateLimited` at once, not `WaferTimeout`.
+- Browser solve timeouts and certificate errors are easier to diagnose.
+
 ## 0.7.20 - 2026-12-02
 
 ### Fixed
