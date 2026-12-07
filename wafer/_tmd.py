@@ -690,17 +690,21 @@ def is_tmd_punish_page(body: str) -> bool:
     return find_tmd_punish_target(body) is not None
 
 
-def is_tmd_challenge(body: str, url: str | None) -> bool:
+def is_tmd_challenge(body: str, url: str | None, headers=None) -> bool:
     """Whether a status-200 *body* fetched from *url* is a TMD punishment.
 
     On a TMD host the marker alone decides: the real alibaba.com search
     punishment (tests/fixtures, served at 89,630 characters, no title) names
     the path only in a config literal, which the structural rule does not
-    recognize. Anywhere else, including ``url=None``, the document must load
-    the punish URL itself.
+    recognize. Alibaba's edge also marks a punishment with a ``bxpunish: 1``
+    response header (every capture so far), which says the same on a host not in
+    the list (Lazada, Daraz, ...): with the marker it decides there too.
+    Anywhere else, including ``url=None``, the document must load the punish URL
+    itself.
     """
     if _PUNISH_TAIL not in body:
         return False
-    if PUNISH_PATH in body and is_tmd_host(url):
+    marked = str((headers or {}).get("bxpunish", "")).strip() == "1"
+    if PUNISH_PATH in body and (marked or is_tmd_host(url)):
         return True
     return is_tmd_punish_page(body)

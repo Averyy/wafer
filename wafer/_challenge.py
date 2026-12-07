@@ -747,7 +747,7 @@ def detect_challenge(
     # hosts, like the PoW and cookie-gate arms, so a page quoting a punish URL
     # (an issue tracker page, 190 KB, 2026-12-01) is not sent to a browser
     # solve with nothing to solve (see is_tmd_challenge).
-    if status_code == 200 and is_tmd_challenge(body, url):
+    if status_code == 200 and is_tmd_challenge(body, url, headers):
         logger.info("Challenge detected: tmd")
         return ChallengeType.TMD
 

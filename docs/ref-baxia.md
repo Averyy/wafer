@@ -181,9 +181,10 @@ was recorded before the retry:
   the config.
 - Response headers include `bxpunish: 1` (as on the dialog document),
   `cache-control: max-age=0, no-cache, no-store`, `edge-type: akamai` and
-  `server: Tengine`. Detection does not use `bxpunish`. Both real captures
-  carry it, and a header test would recognize this body off every TMD host
-  (closing the Alibaba-group residual below); it is not implemented.
+  `server: Tengine`. Every punishment captured since (2026-12-07 too) carries
+  `bxpunish: 1`, and no ordinary page has: with the punish marker in a 200 it
+  now decides on any host, so the Alibaba-group hosts below no longer depend on
+  the structural rule when the header reaches wafer.
 - The structural rule does not recognize it: there is no loading markup and
   no navigating script. The bare marker on a TMD host does. This is the shape
   the host exception exists for, and the fixture's test pins both halves.
@@ -205,12 +206,12 @@ dialog captures and synthetic fixtures (`tests/test_tmd_detection.py`). Known
 residuals, all off TMD hosts (on them the marker decides):
 
 - **Other Alibaba-group hosts.** Lazada, Miravia, Daraz, aliexpress.ru and
-  Goofish are not in `TMD_HOSTS`. A punishment there has to pass the
-  structural rule, and an absolute punish URL on those hosts is not a target
-  (only TMD hosts are). Whether they serve this punishment at all is
-  unverified, and this is the residual most likely to matter. When a real one
-  is seen, the fix is one line: add the host to `TMD_HOSTS`. Do not add hosts
-  without a sighting.
+  Goofish are not in `TMD_HOSTS`. A punishment there is recognised by its
+  `bxpunish` header; if a proxy strips it, only the structural rule is left.
+  Whether they serve this punishment at all is unverified, and the browser
+  solver clears only the alibaba.com and aliexpress.com families, so elsewhere
+  the likely result is a visible `ChallengeDetected`. Do not add hosts without
+  a sighting.
 - A punish URL held in one inline script and navigated to by an external
   (`src=`) script is not recognized; nor is navigation through
   `setAttribute`, `location["href"]`, a ternary or `document.write('<meta ...>')`.

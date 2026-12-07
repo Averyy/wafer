@@ -684,7 +684,8 @@ browser; **browser** = needs a `BrowserSolver`.
 "cookie_gate"      inline   "Continue" page whose script writes a fixed cookie
 "tmd"              inline warm-up, then browser (Baxia slider / reCAPTCHA).
                             HTTP 200 only; off Alibaba-group hosts, only a page
-                            that loads the punish URL itself counts
+                            with a bxpunish: 1 header or that loads the punish
+                            URL itself counts
 "amazon"           inline
 "reddit"           inline, optional browser recovery
 "searchguard"      inline (needs [browser] for QuickJS-NG); experimental,

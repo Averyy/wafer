@@ -1474,3 +1474,36 @@ class TestHostileInput:
         step), so a browser never runs it."""
         body = '<script>location.href="' + _P + '?x=1"'
         assert self._timed(body) == (None, None)
+
+
+class TestBxpunishHeader:
+    """Alibaba's edge marks a punishment; with the marker it counts anywhere."""
+
+    _OFF_LIST = ("https://www.lazada.sg/catalog/?q=x", "https://example.com/", None)
+
+    def _body(self) -> str:
+        return (_FIXTURES / "alibaba_tmd_search_punishment_2026-12-02.html").read_text(
+            encoding="utf-8"
+        )
+
+    def test_the_captured_punishment_off_the_host_list(self):
+        for url in self._OFF_LIST:
+            for value in ("1", " 1 "):
+                assert (
+                    detect_challenge(200, {"bxpunish": value}, self._body(), url)
+                    == ChallengeType.TMD
+                )
+
+    def test_needs_the_marker_too(self):
+        page = "<html><body>an ordinary page</body></html>"
+        assert detect_challenge(200, {"bxpunish": "1"}, page, self._OFF_LIST[0]) is None
+
+    def test_other_values_and_statuses_do_not_count(self):
+        url = self._OFF_LIST[0]
+        for headers in ({}, {"bxpunish": "0"}, {"bxpunish": ""}):
+            assert not is_tmd_challenge(self._body(), url, headers)
+        for status in (302, 403):
+            assert (
+                detect_challenge(status, {"bxpunish": "1"}, self._body(), url)
+                != ChallengeType.TMD
+            )
