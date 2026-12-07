@@ -2518,8 +2518,10 @@ class BaseSession:
             and self._fingerprint_pool is None
         ):
             logger.warning(
+                # Whether anything is retired depends on the rotation budget
+                # left; _retire_session logs it when it happens.
                 "Session health: %d consecutive failures for %s "
-                "(threshold=%d), retiring",
+                "(threshold=%d)",
                 count,
                 domain,
                 self.max_failures,
