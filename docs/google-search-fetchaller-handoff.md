@@ -190,7 +190,8 @@ Retry the **same query and cursor** when changing documents.
 | 401 / 403 / 404 | Mark that document unavailable for a cooldown; try the next configured ID within a small bounded budget |
 | Any redirect | Do not follow it; record failure and its destination host/path |
 | 429 | Honor `Retry-After` and the existing Google-wide backoff; do not cycle document IDs to evade throttling |
-| 5xx / timeout | Use bounded transient retries/backoff, then report Google unavailable |
+| 5xx | Set the document aside for a few minutes and retry once on another, then report Google unavailable |
+| Timeout | One bounded retry, then report Google unavailable |
 | HTML or unexpected response structure | Report a provider/protocol error; retain useful diagnostics without logging cookies |
 
 Apply the request budget and rate limit across **all** document IDs. Do not

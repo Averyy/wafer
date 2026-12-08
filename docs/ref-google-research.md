@@ -88,8 +88,8 @@ def read_google_research_page(response):
     return results, cursor or None
 ```
 
-Supply an eligible publicly readable document ID. Three publicly linked
-Kubernetes community documents passed ordinary curl searches and pagination;
+Supply an eligible publicly readable document ID. Several publicly linked
+Kubernetes community documents have passed searches and pagination;
 their IDs, titles, source links, and validation counts are recorded in the
 [verified pool](google-search-document-pool.json). Fetchaller should load the
 array and implement bounded failover as described in the handoff.
@@ -139,6 +139,11 @@ async def search_two_pages(document_id, query):
 
 Both recipes disable redirect following. A redirect or non-200 response is a
 failed request; do not follow `/sorry` or an authentication redirect.
+
+**On a 5xx, retry on another document.** A document can answer every query with
+HTTP 500 (`["er",...,500,...,13]`) while others answer, and recover later
+(2026-12-07). Keep several IDs and set a failing one aside for a few minutes
+rather than dropping it. The examples use one ID for brevity.
 
 The route was discovered through the
 [SearXNG discussion](https://github.com/searxng/searxng/issues/6359) and the
