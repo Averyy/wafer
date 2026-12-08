@@ -252,8 +252,8 @@ def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
                     hard_block_checked = True
                     if _is_hard_block(dd_frame):
                         logger.warning(
-                            "DataDome hard block detected "
-                            "(IP/device flagged), cannot solve"
+                            "DataDome refused this browser (blocked page, "
+                            "no challenge to solve)"
                         )
                     else:
                         logger.warning(

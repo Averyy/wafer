@@ -44,6 +44,19 @@ The bail-out was added March 2026. Previously the solver spent 15-30s on audio t
 
 **A mouse move Chrome never answers** (mouser.com): DD's interstitial is a full-page iframe, removed when the cleared page reloads; a `mouseMoved` in flight at that commit was never answered, and the solve waited in `mouse.move` until its timeout. The driver preload now bounds input (see `docs/ref-headless.md`).
 
+## Linux Without a GPU: No SwiftShader
+
+DataDome answers SwiftShader's WebGL renderer with its interactive captcha or its blocked page, neither of which can be solved. stopandshop.com in fetchaller's linux/amd64 image (Chrome for Testing 158, Xvfb), 2026-12-07, one load each, the Mac on the same network served throughout:
+
+| Browser | WebGL | Result |
+|---|---|---|
+| wafer 0.7.21 | SwiftShader | refused (6 of 6: 5 blocked page, 1 interactive captcha) |
+| Chrome, no automation, no flags | none | the page |
+| Chrome, no automation, wafer's GL flags | SwiftShader | interactive captcha |
+| wafer without the GL flags | none | interstitial resolved by itself, the page |
+
+Akamai needs the opposite (it refused a browser with no WebGL, see `ref-headless.md`), so the launch follows the challenge: `solve()` for `datadome` launches with `webgl=False`, every other solve with SwiftShader, and a running browser of the other kind is relaunched. `render()` learns the vendor only after navigating, so one that lands on DataDome starts over in a relaunched browser. Hosts with a GPU, macOS and Windows are unaffected. Not measured: DataDome on llvmpipe, or on a Linux host with a GPU.
+
 ## Cookie Replay
 
 DataDome cookies can be replayed via TLS. Requirements:

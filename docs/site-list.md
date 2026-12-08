@@ -255,6 +255,7 @@ cookies through the TLS client or returns a validated browser response.
 
 | URL | Challenge Type | Status | Notes |
 |---|---|---|---|
+| `stopandshop.com` | DataDome | browser-solve | 2026-12-07: macOS and fetchaller's Linux image pass (200, interstitial resolves by itself; `render()` 375KB in the image). The image was refused until the solver stopped using SwiftShader for DataDome (see `ref-datadome.md`). |
 | `g2.com` | DataDome | pass | 2026-02-21: 200 420KB via TLS -no DD challenge on homepage. Previously required browser-solve. |
 | `airbnb.com` | DataDome | pass | 2026-02-21: 200 583KB via TLS -no DD challenge on homepage |
 | `neimanmarcus.com` | DataDome | browser-solve | 2026-02-21: Browser-solve verified. 403→browser→datadome cookie→200 760KB. 2026-02-22: passed TLS-only (intermittent) |
@@ -299,6 +300,7 @@ cookies through the TLS client or returns a validated browser response.
 
 | URL | Challenge Type | Status | Notes |
 |---|---|---|---|
+| `www.amazon.ca/s?k=usb+c+cable` | 503 error page to a visitor with no session | homepage warm-up + browser-solve | 2026-12-07 (macOS): a cold search got Amazon's 503 "Something Went Wrong" from wafer and from unautomated Chrome alike; after the homepage both got results. wafer now visits the homepage itself: 200, 60 results, 3.6s. An earlier try without the homepage as `Referer` stayed 503 (that run's browser also held 6 cookies, not 8). |
 | `amazon.com` | AWS WAF JS challenge | browser-solve | 2026-02-21: Browser-solve verified. 202→browser→aws-waf-token→200 790KB. 2026-02-22: passed TLS-only (intermittent) **2026-10-06 v0.7.1 vs headless-hardening comparison** (system Chrome 154, one request at a time): awswaf detected and browser-solved on both versions, headed and headless (1.2-1.8MB real page). |
 | `booking.com` | AWS WAF | browser-solve | 2026-02-21: Browser-solve verified. 202→browser→200 487KB. 2026-07-27 on Chrome 150: 200/1.47MB via TLS in 5.1s. A deliberate 5-request search burst also stayed clean (all 200, 1.5MB each) -- **AWS WAF never challenged**, so the solver is unexercised, not broken. |
 | `shutterstock.com` | DataDome | browser-solve | 2026-02-21: Browser-solve verified. 403→browser→datadome cookie→200 978KB. **Reclassified from AWS WAF to DataDome** |

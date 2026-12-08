@@ -634,7 +634,8 @@ session `post()`: no browser, `[browser]` extra or login. You POST a form with a
 JSON `request` field to an eligible public Google Doc's `/explore/search`
 endpoint and get URLs, titles, snippets and a next-page cursor. Results are
 general web, but ranking may differ from `/search`. The document is a dependency:
-keep a small fallback list, and never follow `/sorry` or a login redirect.
+keep several, on a 5xx retry with a different one (one can fail for a while and
+recover), and never follow `/sorry` or a login redirect.
 Recipe and request format: `docs/ref-google-research.md`; verified document IDs:
 `docs/google-search-document-pool.json`.
 
@@ -698,6 +699,12 @@ browser; **browser** = needs a `BrowserSolver`.
 "recaptcha"        browser  v2 checkbox and image grid (v3: mint a token)
 "arkose"           not solved; handle it yourself
 ```
+
+Amazon's 503 "Something went wrong" page on a GET is not a `challenge_type`:
+wafer visits the marketplace homepage once and resends. The homepage is usually
+an AWS WAF challenge, so this needs a `browser_solver`; otherwise (and when
+Amazon is down) the 503 is returned after the normal server-error retries. Not
+done in embed mode.
 
 The generic JS wait also handles a 403/429 gate page whose own same-origin
 `fetch`/XHR Cloudflare challenges (a fetch cannot solve one): the browser opens
@@ -807,7 +814,8 @@ solves that earn clearance align the session's UA and hints to the browser.
 With a `browser_solver`, a `User-Agent` in session or per-request `headers=`
 raises `ValueError` unless the solver was preflighted and the value equals
 `solver.browser_identity[0]`. On
-Linux without a GPU the solver uses SwiftShader automatically.
+Linux without a GPU the solver runs WebGL on SwiftShader, except for DataDome,
+which it meets without WebGL; changing between the two relaunches the browser.
 
 ```python
 solver.preflight() -> None         # launch and validate without navigating
@@ -902,6 +910,7 @@ hardened_launch_config(*, headless,       # required
     user_agent=None,  # headless only; without it workers say HeadlessChrome
     viewport=None,    # headless macOS: page (width, height)
     gpu=None,         # Linux: auto-detects a /dev/dri render node
+    webgl=True,       # Linux without a GPU: False for DataDome sites
 ) -> HardenedLaunch   # .args, .ignore_default_args, .init_scripts (harden_page
                       # already registers these)
 harden_page(page, *, headless: bool, user_agent: str | None = None) -> None

@@ -407,6 +407,24 @@ class TestChildTargets:
             "Runtime.runIfWaitingForDebugger"
         ]
 
+    @pytest.mark.parametrize(
+        "error,traceback", [("TargetClosedError", False), ("RuntimeError", True)]
+    )
+    def test_only_a_live_targets_failure_logs_a_traceback(
+        self, caplog, error, traceback
+    ):
+        # A closed page needs no protecting; a live one left unprotected does.
+        cdp = FakeCDP()
+
+        def plan(_type, _depth):
+            raise type(error, (Exception,), {})("boom")
+
+        _harden_child_targets(cdp, plan)
+        with caplog.at_level(logging.DEBUG, logger="wafer"):
+            cdp.emit("Target.attachedToTarget", _attached("s1", "iframe"))
+        [record] = [r for r in caplog.records if "harden" in r.getMessage()]
+        assert bool(record.exc_info) is traceback
+
     def test_async_variant_matches(self):
         cdp = AsyncFakeCDP()
 

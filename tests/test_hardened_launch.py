@@ -1328,3 +1328,88 @@ class TestDriverLoss:
             submit.assert_not_called()
         finally:
             solver.close()
+
+
+_GL_ARGS = {"--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"}
+
+
+class TestNoWebGLForDataDome:
+    """DataDome answers SwiftShader with its interactive captcha.
+
+    stopandshop.com under Xvfb (2026-12-07): the same unautomated Chrome got
+    the page without these flags and the slider with them. Akamai wants them.
+    """
+
+    def test_webgl_off_leaves_angle_alone_without_a_gpu(self):
+        config = hardened_launch_config(
+            headless=False, platform="linux", gpu=False, webgl=False
+        )
+        assert not _GL_ARGS & set(config.args)
+        assert "--use-angle=gl" not in config.args
+        assert "--enable-gpu" in config.args
+
+    @pytest.mark.parametrize(
+        "platform,gpu", [("linux", True), ("darwin", False), ("win32", False)]
+    )
+    def test_webgl_off_changes_nothing_elsewhere(self, platform, gpu):
+        kwargs = {"headless": False, "platform": platform, "gpu": gpu}
+        assert hardened_launch_config(**kwargs, webgl=False) == (
+            hardened_launch_config(**kwargs)
+        )
+
+    @staticmethod
+    def _launches(calls, *, platform="linux", gpu=False):
+        """Run _ensure_browser once per ``calls`` entry; the args of each launch."""
+        solver = BrowserSolver(headless=False)
+        playwright = MagicMock()
+        playwright.chromium.launch.side_effect = lambda **_: _browser_reporting(
+            "unused"
+        )
+        with (
+            patch("patchright.sync_api.sync_playwright") as sync_playwright,
+            patch("wafer.browser._solver.sys.platform", platform),
+            patch("wafer.browser._solver._linux_gpu_available", return_value=gpu),
+            patch.object(solver, "_ensure_browser_installed"),
+            patch.object(
+                solver, "_expected_browser_version", return_value="149.0.7827.201"
+            ),
+            patch.object(solver, "_browser_executable", return_value="/bin/chrome"),
+        ):
+            sync_playwright.return_value.start.return_value = playwright
+            try:
+                for webgl in calls:
+                    solver._ensure_browser(webgl=webgl)
+            finally:
+                solver.close()
+        return [
+            "swiftshader" if _GL_ARGS <= set(call.kwargs["args"]) else "other"
+            for call in playwright.chromium.launch.call_args_list
+        ]
+
+    def test_relaunches_only_when_the_wanted_mode_changes(self):
+        calls = [True, True, False, False, None, True, None]
+        assert self._launches(calls) == ["swiftshader", "other", "swiftshader"]
+
+    def test_first_launch_for_datadome_has_no_swiftshader(self):
+        assert self._launches([False]) == ["other"]
+
+    @pytest.mark.parametrize("platform,gpu", [("linux", True), ("darwin", False)])
+    def test_never_relaunches_where_the_mode_changes_nothing(self, platform, gpu):
+        assert len(self._launches([True, False, True], platform=platform, gpu=gpu)) == 1
+
+    @pytest.mark.parametrize(
+        "challenge_type,webgl",
+        [("datadome", False), ("akamai", True), ("cloudflare", True), (None, True)],
+    )
+    def test_solve_asks_for_webgl_unless_the_challenge_is_datadome(
+        self, challenge_type, webgl
+    ):
+        solver = BrowserSolver()
+        try:
+            with patch.object(
+                solver, "_ensure_browser", side_effect=RuntimeError("stop here")
+            ) as ensure:
+                solver.solve("https://example.com/", challenge_type, timeout=5)
+            assert ensure.call_args.kwargs == {"webgl": webgl}
+        finally:
+            solver.close()

@@ -644,6 +644,31 @@ def parse_amazon_captcha(body: str, page_url: str) -> dict | None:
     return None
 
 
+# Amazon's error page, served for any server error and also to a search from a
+# visitor with no session. Its artwork is what every marketplace's copy shares.
+_AMAZON_ERROR_ASSET_RE = re.compile(
+    r"(?:ssl-images-amazon|media-amazon)\.com/images/G/\d+/error/"
+)
+
+
+def amazon_session_url(status: int, url: str, body: str | None) -> str | None:
+    """The homepage to visit when Amazon answers *url* with its error page.
+
+    Amazon answers a search from a visitor with no session that way, real
+    Chrome included, and serves it once the homepage has been visited
+    (amazon.ca, 2026-12-07). None when this is not that page, or *url* is the
+    homepage itself.
+    """
+    if status != 503 or not body or len(body) > 10_000:
+        return None
+    if not _is_amazon_domain(url) or not _AMAZON_ERROR_ASSET_RE.search(body):
+        return None
+    parsed = urlparse(url)
+    if parsed.path in ("", "/") and not parsed.query:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
 # ── TMD (Alibaba) ─────────────────────────────────────────────────────────────
 # TMD just needs valid session cookies from the homepage. No JS execution.
 

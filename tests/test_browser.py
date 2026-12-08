@@ -13742,3 +13742,110 @@ class TestInPlaceChallengeClassification:
         finally:
             solver.close()
         dispatch.assert_not_called()
+
+
+class TestRenderMeetsDataDomeOnSwiftShader:
+    """A render only learns it met DataDome after launching with SwiftShader."""
+
+    _DOM = (
+        "<html><body><script src='https://ct.captcha-delivery.com/c.js'>"
+        "</script></body></html>"
+    )
+
+    def _render(self, *, platform, gpu):
+        solver, context, page = TestRenderOnWorker._setup(
+            dom=self._DOM, nav_status=403
+        )
+        # DataDome's 403 sets its own cookie, which is what names it.
+        refusal = page.goto()
+        refusal.headers_array.return_value = [
+            {"name": "set-cookie", "value": "datadome=refused; Path=/"}
+        ]
+        solver._linux_gpu = gpu
+        modes = []
+
+        def ensure(_deadline=None, *, webgl=None):
+            modes.append(webgl)
+            solver._browser_webgl = webgl
+
+        with (
+            patch("wafer.browser._solver.sys.platform", platform),
+            patch.object(solver, "_ensure_browser", side_effect=ensure),
+            patch.object(solver, "_dispatch_challenge", return_value=False) as solve,
+        ):
+            result = TestRenderOnWorker._run(solver, context, timeout=5)
+        return modes, solve.call_count, result
+
+    def test_starts_over_without_webgl(self):
+        modes, solves, result = self._render(platform="linux", gpu=False)
+        assert modes == [True, False]
+        # The handler only ever sees the browser DataDome will accept.
+        assert solves == 1
+        assert result is not None
+
+    @pytest.mark.parametrize("platform,gpu", [("linux", True), ("darwin", None)])
+    def test_solves_in_place_elsewhere(self, platform, gpu):
+        modes, solves, _ = self._render(platform=platform, gpu=gpu)
+        assert modes == [True]
+        assert solves == 1
+
+
+class TestRenderWarmsAmazon:
+    """A render has its own cookie-less context, so it visits the homepage."""
+
+    _URL = "https://www.amazon.ca/s?k=usb+c+cable"
+    _HOME = "https://www.amazon.ca/"
+    _ERROR = (
+        '<html><body><img src="https://images-na.ssl-images-amazon.com/images/'
+        'G/15/error/500-title._TTD_.png"></body></html>'
+    )
+
+    def _render(self, *, error_dom, still_refused=False):
+        solver, context, page = TestRenderOnWorker._setup(url=self._URL)
+        visits = []
+        handlers = {}
+        page.on.side_effect = lambda event, fn: handlers.__setitem__(event, fn)
+        results = "<html><body>" + "result " * 50 + "</body></html>"
+
+        def goto(url, **_kwargs):
+            visits.append(url)
+            status, dom = 200, results
+            if error_dom and (len(visits) == 1 or (still_refused and url == self._URL)):
+                status, dom = 503, error_dom
+            page.url = url
+            page.content.return_value = dom
+            page.evaluate.return_value = len(dom)
+            response = _fake_document_response(url, status)
+            handlers["response"](response)
+            return response
+
+        page.goto.side_effect = goto
+        with (
+            patch.object(solver, "_create_context", return_value=context),
+            patch.object(solver, "_setup_headless_patches"),
+            patch.object(solver, "_verify_headless_patches"),
+            patch("wafer.browser._solver._RENDER_POLL_INTERVAL", 0.0),
+        ):
+            try:
+                return visits, solver._render_on_worker(self._URL, timeout=5)
+            finally:
+                solver.close()
+
+    def test_homepage_then_the_url_again(self):
+        visits, result = self._render(error_dom=self._ERROR)
+        assert visits == [self._URL, self._HOME, self._URL]
+        assert result.response.status == 200
+        assert b"result" in result.response.body
+        # The token the homepage earned is bound to this browser.
+        assert result.challenge_absent is False
+
+    def test_a_page_still_refused_pins_nothing(self):
+        visits, result = self._render(error_dom=self._ERROR, still_refused=True)
+        assert visits == [self._URL, self._HOME, self._URL]
+        assert result.response.status == 503
+        assert result.challenge_absent is True
+
+    def test_an_ordinary_page_is_loaded_once(self):
+        visits, result = self._render(error_dom=None)
+        assert visits == [self._URL]
+        assert result.challenge_absent is True

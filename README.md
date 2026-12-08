@@ -436,6 +436,11 @@ bootstrap fails:
   sets the `__uzm*` clearance on the origin, so wafer replays the original URL
   on the same jar.
 - **Amazon CAPTCHA** -Parses the captcha form and submits it programmatically.
+- **Amazon cold-visitor error page** -Amazon answers a deep link from a visitor
+  with no session with its 503 "Something went wrong" page. On a GET, wafer
+  visits that marketplace's homepage once (solving its AWS WAF challenge with
+  the browser solver) and sends your request again. Without a solver, or if
+  Amazon is really down, you get the 503 as before.
 - **TMD (Alibaba TMD)** -Detected on an HTTP 200 page that names the
   `/_____tmd_____/punish` path. On Alibaba, AliExpress, Taobao, Tmall and 1688
   hosts that is enough. On any other host the page has to load that URL itself

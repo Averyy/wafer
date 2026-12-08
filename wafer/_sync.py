@@ -108,6 +108,7 @@ from wafer._solvers import (
     REDDIT_OUTCOME_VERIFICATION_TOO_LARGE,
     REDDIT_VERIFICATION_MAX_BYTES,
     akamai_interstitial_next,
+    amazon_session_url,
     format_reddit_cookie_names,
     is_reddit_captcha_gate,
     parse_akamai_interstitial,
@@ -748,6 +749,65 @@ class SyncSession(BaseSession):
                 logger.debug("TMD homepage fetch failed")
 
         return False
+
+    def _warm_amazon_session(
+        self, homepage: str, deadline: float | None
+    ) -> bool:
+        """Visit Amazon's homepage after its error page answered a request.
+
+        Returns whether the session now holds the homepage's cookies. The
+        homepage may itself be an AWS WAF challenge, which only the browser
+        solver can answer.
+        """
+        domain = extract_domain(homepage) or homepage
+        try:
+            if self._rate_limiter:
+                self._rate_limiter.wait_sync(
+                    domain,
+                    max_wait=(
+                        deadline - time.monotonic() if deadline is not None else None
+                    ),
+                )
+            request_kwargs = {}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                request_kwargs["timeout"] = datetime.timedelta(seconds=remaining)
+            resp = self._client.get(
+                _canonicalize_url_host(homepage) if self._resolve else homepage,
+                headers=self._build_headers(homepage, {"Referer": ""}),
+                **request_kwargs,
+            )
+            if self._rate_limiter:
+                self._rate_limiter.record(domain)
+            status = resp.status.as_int()
+            headers = _decode_headers(resp.headers)
+            content = _read_body_capped(resp, 5_000_000, truncate=True)
+            body = content.decode(
+                resolve_charset(headers, content), errors="replace"
+            )
+            challenge = detect_challenge(status, headers, body, url=homepage)
+            self._cache_response_cookies(homepage, resp)
+        except Exception as exc:
+            logger.debug("Amazon homepage fetch failed (%s)", type(exc).__name__)
+            return False
+        if challenge == ChallengeType.AMAZON:
+            # The homepage itself asks to "Continue shopping" first.
+            if not self._try_inline_solve(challenge, body, homepage, deadline):
+                return False
+        elif challenge == ChallengeType.AWSWAF and self._browser_solver is not None:
+            if not self._try_browser_solve(
+                challenge, homepage, deadline, use_solve_origin=False
+            ):
+                return False
+        elif challenge is not None or not 200 <= status < 300:
+            logger.debug("Amazon homepage gave no session (HTTP %d)", status)
+            return False
+        # The replay is a navigation on from the homepage, and says so.
+        self._record_url(homepage)
+        logger.info("Amazon session established from the homepage")
+        return True
 
     def _page_runs_turnstile(
         self, page: str, url: str, deadline: float | None
@@ -2053,6 +2113,7 @@ class SyncSession(BaseSession):
         # The bootstrap ran and earned the anonymous cookie set this request.
         reddit_bootstrap_solved = False
         tmd_inline_attempted = False
+        amazon_warmed = False
         # Clearance the last Radware replay rode on, so an identical reissue is
         # not counted as a fresh solve.
         radware_clearance_seen: str | None = None
@@ -2428,6 +2489,7 @@ class SyncSession(BaseSession):
                 or state.rotation_retries > 0
                 or state.inline_solves > 0
                 or bool(browser_attempted)
+                or amazon_warmed
             )
             content_type = headers.get("content-type", "")
             reddit_response = reddit_solve_origin(current_url) is not None
@@ -2490,6 +2552,23 @@ class SyncSession(BaseSession):
                 )
                 time.sleep(self._clamp_delay(delay, deadline))
                 continue
+
+            # Amazon's error page can mean "no session yet": earn one from the
+            # homepage, once, and send the request again. Failing that it is
+            # the server error it looks like.
+            if (
+                status == 503
+                and not amazon_warmed
+                and m == Method.GET
+                and not self._embed
+                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
+            ):
+                homepage = amazon_session_url(status, current_url, body)
+                if homepage is not None:
+                    amazon_warmed = True
+                    logger.info("Amazon error page; visiting the homepage")
+                    if self._warm_amazon_session(homepage, deadline):
+                        continue
 
             # 5xx → backoff + normal retry
             if 500 <= status < 600:
