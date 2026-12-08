@@ -4,6 +4,24 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.7.22 - 2026-12-08
+
+### Fixed
+
+- DataDome refused the browser on Linux without a GPU. Its solves now run
+  without SwiftShader's WebGL; other challenges keep it, and the browser
+  relaunches to switch.
+- Amazon answered a cold `get()` of a search with its 503 error page. wafer now
+  visits the homepage once and resends (a `browser_solver` clears the AWS WAF
+  check there).
+- Closing the browser could log a traceback for an iframe or worker that had
+  already gone.
+
+### Changed
+
+- `hardened_launch_config` takes `webgl=` (Linux without a GPU).
+- The Google document pool in `docs/` lists 25 documents; on a 500, use another.
+
 ## 0.7.21 - 2026-12-07
 
 ### Fixed
