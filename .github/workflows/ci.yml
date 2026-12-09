@@ -9,6 +9,10 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
         with:
@@ -17,11 +21,10 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@eac588ad8def6316056a12d4907a9d4d84ff7a3b  # v7.3.0
 
-      - name: Set up Python
-        run: uv python install 3.12
-
+      # --managed-python: the runner's own 3.14 is an old patch release, and uv
+      # would otherwise use it instead of the newest one.
       - name: Install dependencies
-        run: uv venv && uv pip install ".[dev,browser]"
+        run: uv venv --managed-python --python ${{ matrix.python }} && uv pip install ".[dev,browser]"
 
       - name: Lint
         run: uv run ruff check wafer/ tests/
@@ -41,6 +44,7 @@ jobs:
       # unpinned twine would float alongside hatchling and accept metadata the
       # publisher still rejects, which is a check that can never fail.
       - name: Validate distribution metadata
+        if: matrix.python == '3.14'
         run: |
           uv build
           uvx --from twine==7.0.0 twine check --strict dist/*
