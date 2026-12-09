@@ -57,6 +57,8 @@ DataDome answers SwiftShader's WebGL renderer with its interactive captcha or it
 
 Akamai needs the opposite (it refused a browser with no WebGL, see `ref-headless.md`), so the launch follows the challenge: `solve()` for `datadome` launches with `webgl=False`, every other solve with SwiftShader, and a running browser of the other kind is relaunched. `render()` learns the vendor only after navigating, so one that lands on DataDome starts over in a relaunched browser. Hosts with a GPU, macOS and Windows are unaffected. Not measured: DataDome on llvmpipe, or on a Linux host with a GPU.
 
+**The container is still refused some of the time** (2026-12-08, same image, emulated amd64): the three Ahold sites refused 2 of 5 loads in an unautomated Chrome with no flags, and 2 of 3 in wafer minutes before, with the same blocked page. Both Europe/London and America/Toronto passed and failed. Before treating such a refusal as wafer's, load the page in plain Chrome in the same container, more than once.
+
 ## Cookie Replay
 
 DataDome cookies can be replayed via TLS. Requirements:

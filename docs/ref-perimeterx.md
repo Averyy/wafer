@@ -187,6 +187,16 @@ from the rewound HTTP retry or from the browser solve, since the run's log
 showed only the detection line before the page arrived; and whether
 `/are-you-human` itself is ever solvable.
 
+## Solve time in a Linux container (www.samsclub.com, 2026-12-08)
+
+One captcha each, first attempt both times: macOS 23.6 s, fetchaller's linux/amd64 image
+(emulated on Apple Silicon) 29.6 s. The difference is spread over launch, the screen probe,
+finding the button and the mouse replay, not the hold (5.7 s against 6.0 s). The bar read full
+after 1.0 s in the image and 4.3 s on the Mac; both released at the 5 s floor and passed.
+A 73.6 s solve reported from the image the day before was not reproduced and left no log. A
+failed first attempt would account for it (up to 20 s waiting for a verdict, then a second
+idle, path and hold). Two further loads drew no captcha.
+
 ## Testing
 
 ### How to Trigger PX
