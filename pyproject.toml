@@ -79,6 +79,7 @@ exclude = [".DS_Store", "**/.DS_Store", "**/.gitkeep"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "live: test hits the real network (skipped unless WAFER_LIVE=1)",
 ]
