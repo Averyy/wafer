@@ -35,7 +35,7 @@ jobs:
       - name: Name git's initial branch
         run: git config --global init.defaultBranch main
 
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # hatch-vcs needs the tags to version the sdist.
           fetch-depth: 0
@@ -44,17 +44,16 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
-      - name: Set up Python
-        run: uv python install 3.12
-
+      # --managed-python: the runner's own 3.14 is an old patch release.
       - name: Install dependencies
         run: |
-          uv venv
+          uv venv --managed-python --python 3.14
           uv pip install ".[dev,browser]"
           uv pip install \
-            "torch==2.10.0" \
-            "torchvision==0.25.0" \
-            "timm==1.0.25"
+            "torch==2.15.0" \
+            "torchvision==0.29.2" \
+            "timm==1.0.32" \
+            "onnxscript==0.7.2"
 
       - name: Build source distribution
         run: uv build --sdist
@@ -127,4 +126,37 @@ jobs:
                   f"training-contract gate failed: {counts}"
               )
           print(f"training-contract gate passed: {counts}")
+          PY
+
+      # The contract tests never call torch.onnx.export, whose default exporter
+      # (dynamo, since torch 2.9) imports onnxscript; a setup without it trains
+      # fine and then fails at export. Export an untrained model end to end,
+      # including export.py's onnxruntime shape check.
+      - name: Export an untrained model to ONNX
+        run: |
+          PYTHONPATH=. .venv/bin/python - <<'PY'
+          import tempfile
+          from pathlib import Path
+
+          import timm
+          import torch
+
+          from training.recaptcha.classes import CLS_NAMES, NUM_CLASSES
+          from training.recaptcha.export import SIZE_TO_MODEL, export_cls
+
+          model = timm.create_model(
+              SIZE_TO_MODEL["s"], pretrained=False, num_classes=NUM_CLASSES
+          )
+          with tempfile.TemporaryDirectory() as tmp:
+              ckpt = Path(tmp) / "untrained.pt"
+              torch.save(
+                  {
+                      "model_name": SIZE_TO_MODEL["s"],
+                      "num_classes": NUM_CLASSES,
+                      "classes": list(CLS_NAMES),
+                      "state_dict": model.state_dict(),
+                  },
+                  ckpt,
+              )
+              export_cls(ckpt, "s", None)
           PY

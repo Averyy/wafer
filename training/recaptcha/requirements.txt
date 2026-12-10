@@ -3,3 +3,5 @@ torch>=2.0
 huggingface_hub
 onnx
 onnxruntime
+# torch.onnx.export's default (dynamo) exporter imports it.
+onnxscript
