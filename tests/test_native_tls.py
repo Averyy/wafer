@@ -133,7 +133,7 @@ def test_native_prepare_builds_clean_request():
 @pytest.mark.parametrize(
     ("emulation", "token"),
     [
-        ("Chrome154", "Chrome/158.0.0.0 Safari/537.36"),
+        ("Chrome154", "Chrome/159.0.0.0 Safari/537.36"),
         ("Edge148", "Edg/148.0.0.0"),
         ("Firefox152", "Firefox/152.0"),
     ],

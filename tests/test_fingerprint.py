@@ -35,12 +35,12 @@ class TestWireIdenticalReleases:
             wire_identical_chrome,
         )
 
-        assert presented_chrome_version(Emulation.Chrome154) == 158
+        assert presented_chrome_version(Emulation.Chrome154) == 159
         assert presented_chrome_version(Emulation.Chrome153) == 153
-        for release in (154, 155, 156, 157, 158):
+        for release in (154, 155, 156, 157, 158, 159):
             assert emulation_for_version(release) == Emulation.Chrome154
             assert wire_identical_chrome(release, Emulation.Chrome154)
-        assert emulation_for_version(159) is None
+        assert emulation_for_version(160) is None
         assert not wire_identical_chrome(153, Emulation.Chrome154)
 
     def test_brands_match_the_real_browsers(self):
@@ -54,6 +54,10 @@ class TestWireIdenticalReleases:
         # Captured 2026-11-24: Google Chrome 158.0.8127.38 (macOS).
         assert generate_sec_ch_ua(158) == (
             '"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"'
+        )
+        # Captured 2026-12-09: Google Chrome 159.0.8154.59 (macOS).
+        assert generate_sec_ch_ua(159) == (
+            '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"'
         )
 
 
@@ -267,19 +271,19 @@ class TestChromeVersion:
         assert chrome_full_version(Emulation.Chrome149) == "149.0.7827.201"
 
     def test_full_version_outside_the_table(self):
-        # Above the table: the recent build rate (real 159 is 8154, seen
-        # 2026-11-24); the 130-era 61 a major gave 8492. Below it: unchanged.
-        assert full_version(159) == "159.0.8150.88"
-        assert full_version(160) == "160.0.8172.88"
+        # Above the table: the recent build rate (real 160 is 8195, seen
+        # 2026-12-09); the 130-era 61 a major would give 8553. Below it:
+        # unchanged.
+        assert full_version(160) == "160.0.8178.58"
         assert full_version(120) == "120.0.6113.58"
         assert full_version(100) == "100.0.4893.58"
 
     def test_full_version_of_the_wire_verified_default(self):
-        # Chrome154 presents 158, the newest release measured wire-identical
-        # to it (2026-11-24), with the stable build all three desktop
+        # Chrome154 presents 159, the newest release measured wire-identical
+        # to it (2026-12-09), with the stable build all three desktop
         # platforms were served that day; the build the profile itself was
         # wire-verified against stays in the table.
-        assert chrome_full_version(Emulation.Chrome154) == "158.0.8127.88"
+        assert chrome_full_version(Emulation.Chrome154) == "159.0.8154.58"
         assert full_version(154) == "154.0.8037.93"
         assert chrome_full_version(Emulation.Chrome153) == "153.0.8010.53"
 
@@ -388,7 +392,7 @@ class TestFingerprintManager:
         assert "sec-ch-ua" in headers
         assert "sec-ch-ua-mobile" in headers
         assert "sec-ch-ua-platform" in headers
-        assert '"158"' in headers["sec-ch-ua"]
+        assert '"159"' in headers["sec-ch-ua"]
         assert headers["sec-ch-ua-mobile"] == "?0"
 
     def test_sec_ch_ua_updates_after_rotation(self):
@@ -459,7 +463,7 @@ class TestPinToBrowser:
         assert fm.ch_version_override is None
         assert fm.ch_full_version_override is None
         # sec-ch-ua falls back to the emulation version
-        assert '"158"' in fm.sec_ch_ua_headers()["sec-ch-ua"]
+        assert '"159"' in fm.sec_ch_ua_headers()["sec-ch-ua"]
 
     def test_missing_full_version_falls_back_to_major(self):
         # No real build available (e.g. UA-only) -> still sends coherent hints.
@@ -473,16 +477,16 @@ class TestPinToBrowser:
         # A browser newer than any release measured wire-identical to a wreq
         # profile must not fail silently.
         fm = FingerprintManager(initial=Emulation.Chrome154)
-        ua159 = self._UA_155.replace("155.0.0.0", "159.0.0.0")
+        ua160 = self._UA_155.replace("155.0.0.0", "160.0.0.0")
         with caplog.at_level("WARNING", logger="wafer"):
-            fm.pin_to_browser(ua159, 159, "159.0.8154.34")
+            fm.pin_to_browser(ua160, 160, "160.0.8195.19")
         assert any(
-            "159" in r.message and "wreq Emulation" in r.message
+            "160" in r.message and "wreq Emulation" in r.message
             for r in caplog.records
         )
 
     def test_a_wire_identical_browser_does_not_warn(self, caplog):
-        # 155-158 send Chrome154's ClientHello and HTTP/2 exactly.
+        # 155-159 send Chrome154's ClientHello and HTTP/2 exactly.
         fm = FingerprintManager(initial=Emulation.Chrome154)
         with caplog.at_level("WARNING", logger="wafer"):
             fm.pin_to_browser(self._UA_155, 155, "155.0.8059.86")
@@ -536,7 +540,7 @@ class TestSessionFingerprint:
     def test_the_accept_follows_the_presented_version(self):
         # Chrome 156+ names image/jxl in its navigation Accept, 154 does not
         # (measured 2026-11-03), so the Accept goes with the version on the
-        # wire: the default's 158, a rotated profile's, a solving browser's.
+        # wire: the default's 159, a rotated profile's, a solving browser's.
         from wafer import SyncSession
 
         s = SyncSession()
@@ -565,15 +569,15 @@ class TestSessionFingerprint:
             )
             assert older._build_client_kwargs()["headers"]["Accept"] == accept
 
-    def test_default_presents_158_over_chrome154(self):
+    def test_default_presents_159_over_chrome154(self):
         from wafer import SyncSession
 
         s = SyncSession()
         headers = s._build_client_kwargs()["headers"]
         assert s.emulation == Emulation.Chrome154
-        assert "Chrome/158.0.0.0" in headers["User-Agent"]
+        assert "Chrome/159.0.0.0" in headers["User-Agent"]
         assert headers["sec-ch-ua"] == (
-            '"Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158"'
+            '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"'
         )
 
     def test_auto_sec_ch_ua_overrides_user_header(self):
@@ -591,7 +595,7 @@ class TestSessionFingerprint:
         # Client-level headers should have the correct sec-ch-ua
         client_kwargs = s._build_client_kwargs()
         assert client_kwargs["headers"]["sec-ch-ua"] != "custom-bad-value"
-        assert '"158"' in client_kwargs["headers"]["sec-ch-ua"]
+        assert '"159"' in client_kwargs["headers"]["sec-ch-ua"]
         # Per-request delta should NOT include sec-ch-ua (already correct)
         built = s._build_headers("https://example.com")
         assert "sec-ch-ua" not in built
@@ -751,7 +755,7 @@ class TestFamilyHeaders:
         # Edge is Chromium: the navigation Accept of its Chromium version
         # (Edge148 predates image/jxl, which Chrome names from 156).
         assert family_headers("edge")["Accept"] == chrome_navigation_accept(148)
-        assert family_headers("chrome")["Accept"] == chrome_navigation_accept(158)
+        assert family_headers("chrome")["Accept"] == chrome_navigation_accept(159)
 
     def test_safari_short_accept_no_zstd_no_nav_headers(self):
         # wreq's Safari Emulation profiles (desktop + mobile iOS/iPad) get
@@ -964,8 +968,8 @@ class TestFingerprintEnvelope:
         env = s.fingerprint_envelope()
         assert env["family"] == "chrome"
         assert env["emulation"] == "Profile.Chrome154"
-        assert "Chrome/158.0.0.0" in env["user_agent"]
-        assert '"158"' in env["sec_ch_ua"]
+        assert "Chrome/159.0.0.0" in env["user_agent"]
+        assert '"159"' in env["sec_ch_ua"]
 
     def test_session_envelope_firefox(self):
         from wafer import SyncSession

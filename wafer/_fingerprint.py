@@ -289,7 +289,7 @@ _CHROME_BUILDS: dict[int, tuple[int, int]] = {
     # 154.0.8037.93 is the build the Chrome154 profile was wire-verified
     # against (2026-10-05, Google Chrome on macOS).
     154: (8037, 93),
-    # 155-158 are presented over the Chrome154 profile (see
+    # 155-159 are presented over the Chrome154 profile (see
     # _WIRE_IDENTICAL_RELEASES). 155 and 156 are macOS's last stable builds;
     # 157.0.8103.38 is in the stable history of macOS, Linux and Windows, and
     # is what Linux stable reported in its client hints (2026-11-03).
@@ -299,13 +299,17 @@ _CHROME_BUILDS: dict[int, tuple[int, int]] = {
     156: (8078, 81),
     157: (8103, 38),
     158: (8127, 88),
+    # 159.0.8154.58 is the stable build served to macOS, Windows and Linux on
+    # 2026-12-09 (all of Linux's rollout; macOS and Windows mostly got .59).
+    159: (8154, 58),
 }
 
 # Fallback for versions outside the lookup table. Below it, wreq's old
 # profiles (Chrome100-129) follow the 130-era rate of about 61 builds a major.
 # Above it, builds come from the newest real entries: Chrome's build numbers
 # rose 19-25 a major from 154 to 158, so the 61 step put 159 near 8492 when the
-# real 159 is 8154 (versionhistory, 2026-11-24).
+# real 159 is 8154 (versionhistory, 2026-11-24). The real 160 is 8195
+# (2026-12-09), above this estimate's 8178.
 _FULL_VERSION_ANCHOR = (130, 6723, 58)
 _CHROME_BUILDS_DEFAULT_MAJOR = max(_CHROME_BUILDS)
 _NEWER_BUILD_SPAN = 4
@@ -656,7 +660,8 @@ _CHROME_ACCEPT = (
 # Chrome's navigation Accept names image/jxl once JPEG XL decoding is on by
 # default. Measured 2026-11-03 at tls.peet.ws: Chrome for Testing 154 sends
 # _CHROME_ACCEPT; Google Chrome 156 (macOS) and 157 (Linux) send this, and so
-# does 158 (macOS, 2026-11-24). 155 was not captured; it gets the older form.
+# do 158 (macOS, 2026-11-24) and 159 (macOS, 2026-12-09). 155 was not
+# captured; it gets the older form.
 _CHROME_ACCEPT_JXL = (
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,"
     "image/avif,image/webp,image/apng,*/*;q=0.8,"
@@ -955,9 +960,11 @@ _EMULATION_BY_VERSION: dict[int, Emulation] = {
 # profile) sends the same JA4, the same peetprint
 # (fc97c1cdfb1409c9a9326c1b726d1dee), the same Akamai HTTP/2 and frames, and
 # the same navigation header order and Accept as wafer's Chrome154 wire; JA3
-# differs only by Chrome's per-connection extension shuffle.
+# differs only by Chrome's per-connection extension shuffle. Measured
+# 2026-12-09 the same way: Google Chrome 159.0.8154.59 (macOS) matches on all
+# of those, and its sec-ch-ua is exactly generate_sec_ch_ua(159).
 _WIRE_IDENTICAL_RELEASES: dict[int, tuple[int, ...]] = {
-    154: (155, 156, 157, 158),
+    154: (155, 156, 157, 158, 159),
 }
 _PROFILE_FOR_RELEASE: dict[int, int] = {
     release: profile
