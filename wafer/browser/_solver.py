@@ -2050,6 +2050,18 @@ def _wire_matches_default(version: str | None) -> bool:
     return wire_identical_chrome(major, DEFAULT_EMULATION)
 
 
+def _default_wire() -> str:
+    """What wafer's default session sends, e.g. "Chrome 159.0.8154.58 over
+    wreq's Chrome154 TLS": the presented version and the profile under it."""
+    from wafer._base import DEFAULT_EMULATION
+    from wafer._fingerprint import emulation_major_version
+
+    return (
+        f"Chrome {chrome_full_version(DEFAULT_EMULATION)} over wreq's "
+        f"Chrome{emulation_major_version(DEFAULT_EMULATION)} TLS"
+    )
+
+
 _OFFLINE_ARGS = [
     "--proxy-server=http://127.0.0.1:9",
     "--proxy-bypass-list=<-loopback>",
@@ -3841,12 +3853,12 @@ class BrowserSolver:
             if actual != expected:
                 if not _wire_matches_default(actual):
                     logger.warning(
-                        "Installed Chrome %s differs from wafer's default "
-                        "emulation Chrome %s; the TLS shape may diverge "
-                        "(bump DEFAULT_EMULATION/_CHROME_BUILDS once wreq "
-                        "ships this Chrome)",
+                        "Installed Chrome %s has not been measured against "
+                        "what wafer sends (%s); its TLS may differ (measure "
+                        "it and add it to _WIRE_IDENTICAL_RELEASES, or update "
+                        "wreq)",
                         actual,
-                        expected,
+                        _default_wire(),
                     )
                 else:
                     logger.debug(
@@ -3994,10 +4006,10 @@ class BrowserSolver:
             if launched_version != expected_version:
                 if not _wire_matches_default(launched_version):
                     logger.warning(
-                        "Launched Chrome %s differs from wafer's default "
-                        "emulation Chrome %s; the TLS shape may diverge",
+                        "Launched Chrome %s has not been measured against "
+                        "what wafer sends (%s); its TLS may differ",
                         launched_version,
-                        expected_version,
+                        _default_wire(),
                     )
                 else:
                     logger.debug(

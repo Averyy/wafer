@@ -1215,15 +1215,14 @@ class FingerprintManager:
             # DEFAULT_EMULATION + _CHROME_BUILDS once wreq ships this Chrome
             # profile so the TLS shape tracks it too. See CLAUDE.md
             # wreq-upgrade steps.
-            newest = emulation_major_version(self._current)
             logger.warning(
-                "Browser identity is Chrome %s but newest wreq Emulation is "
-                "Chrome %s; pinning %s TLS with the browser's real Chrome %s "
-                "UA/hints (the TLS fingerprint may not match the browser's; "
-                "update wreq to close the gap)",
+                "Browser is Chrome %s, which no wreq profile has been measured "
+                "to match: sending its UA and client hints over wreq's "
+                "Chrome%s TLS, which may not be the ClientHello Chrome %s "
+                "sends (measure it and add it to _WIRE_IDENTICAL_RELEASES, or "
+                "update wreq)",
                 major_version,
-                newest,
-                self._current,
+                emulation_major_version(self._current),
                 major_version,
             )
         else:

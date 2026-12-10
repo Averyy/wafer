@@ -481,7 +481,7 @@ class TestPinToBrowser:
         with caplog.at_level("WARNING", logger="wafer"):
             fm.pin_to_browser(ua160, 160, "160.0.8195.19")
         assert any(
-            "160" in r.message and "wreq Emulation" in r.message
+            r.levelname == "WARNING" and "Chrome 160" in r.message
             for r in caplog.records
         )
 
@@ -490,7 +490,7 @@ class TestPinToBrowser:
         fm = FingerprintManager(initial=Emulation.Chrome154)
         with caplog.at_level("WARNING", logger="wafer"):
             fm.pin_to_browser(self._UA_155, 155, "155.0.8059.86")
-        assert not any("wreq Emulation" in r.message for r in caplog.records)
+        assert not any(r.levelname == "WARNING" for r in caplog.records)
         assert fm.current == Emulation.Chrome154
 
     def test_exact_match_does_not_warn(self, caplog):
@@ -499,7 +499,7 @@ class TestPinToBrowser:
         ua154 = self._UA_155.replace("155.0.0.0", "154.0.0.0")
         with caplog.at_level("WARNING", logger="wafer"):
             fm.pin_to_browser(ua154, 154, "154.0.8037.93")
-        assert not any("wreq Emulation" in r.message for r in caplog.records)
+        assert not any(r.levelname == "WARNING" for r in caplog.records)
 
 
 class TestSessionFingerprint:
