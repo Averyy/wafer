@@ -11,6 +11,8 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from wafer._markup import JS_SCRIPT_TYPES
+
 PUNISH_PATH = "/_____tmd_____/punish"
 _MARK = "_____tmd_____"
 # The path without its leading slash: a relative target may omit it.
@@ -162,30 +164,6 @@ def _refresh_url(content: str) -> str | None:
 
 
 # --- inline scripts ---
-
-# Script types the browser runs: the HTML standard's JavaScript MIME types,
-# an empty type and module. Any other (application/json, ld+json,
-# text/template) is a data block, never executed.
-_JS_TYPES = frozenset({
-    "",
-    "module",
-    "text/javascript",
-    "application/javascript",
-    "application/x-javascript",
-    "text/ecmascript",
-    "application/ecmascript",
-    "text/jscript",
-    "application/x-ecmascript",
-    "text/x-ecmascript",
-    "text/x-javascript",
-    "text/livescript",
-    "text/javascript1.0",
-    "text/javascript1.1",
-    "text/javascript1.2",
-    "text/javascript1.3",
-    "text/javascript1.4",
-    "text/javascript1.5",
-})
 
 # One token a script is masked by: a string or template literal (its closing
 # quote group is None when unterminated), a block comment (likewise), a line
@@ -515,7 +493,7 @@ class _PunishDocument(HTMLParser):
     def _script_start(self, found: dict[str, str], inert: bool, self_closing):
         self._in_script = True
         self._script = None
-        runs = found.get("type", "").strip(_WS).lower() in _JS_TYPES
+        runs = found.get("type", "").strip(_WS).lower() in JS_SCRIPT_TYPES
         if inert or not runs:
             return
         if self._foreign:

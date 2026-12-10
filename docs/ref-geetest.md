@@ -4,6 +4,8 @@
 
 **Detection**: Done. Browser-level: `.geetest_slider`, `.geetest_btn_click`, `window.initGeetest4` in DOM (`_drag.py::detect_drag_vendor`).
 
+HTTP-level (`detect_challenge`, 200 under 100KB): `initGeetest4`, `gcaptcha4.geetest.com` or `gt4.js` must be in a script the page runs (`executable_scripts` in `wafer/_markup.py`). GeeTest's own deployment guide (`docs.geetest.com/BehaviorVerification/deploy/client/web`, 62KB, 2026-12-09) names them only in text, code samples and download links, and was taken for a challenge before (issue #4). The demo page still detects.
+
 **Browser solve**: Done. **12/12 consecutive solves** on live GeeTest demo (Feb 2026). Full pipeline: network intercept → CV notch detection → mousse replay → verify.
 
 **CV**: `find_notch(bg_png, piece_png)` in `_cv.py`. Multi-blur edge voting + HSV brightness-invariant matching. 16 unit tests.

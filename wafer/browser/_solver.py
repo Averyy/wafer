@@ -53,6 +53,7 @@ from urllib.parse import parse_qs, unquote, urldefrag, urlparse, urlsplit
 from wafer._brave import is_brave_challenge
 from wafer._challenge import (
     ChallengeType,
+    detect_challenge,
     is_akamai_denial,
     is_ebay_splash_challenge,
     loads_cf_challenge_platform,
@@ -6150,6 +6151,28 @@ class BrowserSolver:
                                         net_response,
                                     )
                                     used_network = True
+                                    # A challenge can clear in place, with no
+                                    # new document: F5 Shape on nordstrom.com
+                                    # (2026-12-09) left the page showing the
+                                    # real site while the only document the
+                                    # server sent was the 257 KB interstitial,
+                                    # and that went back as content. The page
+                                    # itself is what the solve earned.
+                                    if (
+                                        detect_challenge(
+                                            landed_status or 200,
+                                            {
+                                                **headers,
+                                                "set-cookie": "\n".join(set_cookie),
+                                            },
+                                            body.decode("utf-8", errors="replace"),
+                                            url=page.url,
+                                        )
+                                        is not None
+                                    ):
+                                        body = None
+                                        set_cookie = []
+                                        used_network = False
                             if body is None:
                                 body = html.encode("utf-8")
                                 headers = {

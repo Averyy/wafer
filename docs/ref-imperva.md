@@ -20,6 +20,14 @@ each differently. Detection is shared; the solve path is not.
   this to "marker present" -see the same false-positive class on wellfound's
   `ddjskey` (`docs/site-list.md`).
 
+  The hook must be in a script the page runs (`executable_scripts` in
+  `wafer/_markup.py`). support.lutron.com's interstitial (2026-12-09,
+  `tests/fixtures/lutron_imperva_interstitial_2026-12-09.html`) sets three hooks
+  in inline scripts and names `_Incapsula_Resource` only in a CSS `url()`, so
+  the loader itself cannot be required in a script. A page that quotes a hook,
+  such as GitHub's rendering of `docs/site-list.md`, has it only in text and in
+  a `<script type="application/json">` data block, and is content (issue #4).
+
 ## Two solve paths
 
 ### 1. reese84 JS challenge -> browser solve (`wafer/browser/_imperva.py`)

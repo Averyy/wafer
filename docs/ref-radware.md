@@ -72,6 +72,13 @@ every page the site serves and spins the retry loop forever. Keying on a
 template string alone would fire on any page that merely writes about the
 vendor.
 
+Both halves can still be quoted together: GitHub's rendering of this document
+carries every marker in its text and in a `<script type="application/json">`
+data block (2026-12-09, issue #4). So the sensor marker must be in a script
+the page runs (`executable_scripts` in `wafer/_markup.py`); in the captured
+captcha it is in a `<script type="text/javascript">`. The template markers may
+be anywhere, since the stylesheet link and the title are not scripts.
+
 Detection runs on any status code and is ordered ahead of the 403/429 block in
 `detect_challenge`, so a deployment that serves the interstitial as 403 is not
 swallowed by the `generic_js` fallback.

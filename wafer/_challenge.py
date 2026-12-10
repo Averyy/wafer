@@ -16,6 +16,7 @@ import re
 from urllib.parse import urlparse
 
 from wafer._brave import is_brave_challenge
+from wafer._markup import executable_scripts, visible_text_length
 from wafer._solvers import (
     is_akamai_interstitial,
     is_cookie_gate,
@@ -154,9 +155,21 @@ def is_imperva_interstitial(body: str) -> bool:
     challenged URL.
     """
     body_lower = body.lower()
-    return "_incapsula_resource" in body_lower and any(
-        hook in body_lower for hook in IMPERVA_INTERSTITIAL_HOOKS
-    )
+    return "_incapsula_resource" in body_lower and _imperva_hooks_run(body_lower)
+
+
+def _imperva_hooks_run(body_lower: str) -> bool:
+    """Whether an interstitial-only hook is in a script the page runs.
+
+    support.lutron.com's interstitial sets three in inline scripts (and names
+    the resource only in a CSS url, 2026-12-09), while a page quoting a hook
+    (GitHub's rendering of docs/site-list.md) has it only in text and a JSON
+    data block.
+    """
+    if not any(hook in body_lower for hook in IMPERVA_INTERSTITIAL_HOOKS):
+        return False
+    scripts = executable_scripts(body_lower)
+    return any(hook in scripts for hook in IMPERVA_INTERSTITIAL_HOOKS)
 
 
 # Radware Bot Manager (the vendor formerly shipped as ShieldSquare) splits
@@ -224,6 +237,14 @@ def is_radware_challenge_redirect(location: str) -> bool:
     )
 
 
+_GEETEST_MARKERS = ("initgeetest4", "gcaptcha4.geetest.com", "gt4.js")
+_ARKOSE_MARKERS = ("arkoselabs.com", "funcaptcha")
+
+
+def _any_marker(text: str, markers) -> bool:
+    return any(m in text for m in markers)
+
+
 def _matches_radware_markers(body_lower: str) -> bool:
     """Marker test against an ALREADY-lowercased body.
 
@@ -231,10 +252,18 @@ def _matches_radware_markers(body_lower: str) -> bool:
     computes for every response. Lowercasing an 85KB body costs ~0.14ms and is
     linear in body size, so doing it a second time here would have added that
     to every response wafer handles, Radware-protected or not.
+
+    The sensor must be in a script the page runs (see ``executable_scripts``):
+    the captcha template runs it, while GitHub's rendering of a document
+    quoting both halves has them only in text and a JSON data block
+    (docs/ref-radware.md, 2026-12-09).
     """
-    return any(m in body_lower for m in RADWARE_SENSOR_MARKERS) and any(
-        m in body_lower for m in RADWARE_CHALLENGE_MARKERS
-    )
+    if not any(m in body_lower for m in RADWARE_CHALLENGE_MARKERS):
+        return False
+    if not any(m in body_lower for m in RADWARE_SENSOR_MARKERS):
+        return False
+    scripts = executable_scripts(body_lower)
+    return any(m in scripts for m in RADWARE_SENSOR_MARKERS)
 
 
 def is_radware_challenge(body: str) -> bool:
@@ -563,6 +592,28 @@ def _looks_like_shape_sensor(val: str) -> bool:
     return val[0].isdigit() or any(c in _SHAPE_SEPARATORS for c in val)
 
 
+# Shape's interstitial shows nothing: nordstrom.com on 2026-12-01 served a
+# 255 KB document that was one script under an empty <title>, with 0 visible
+# characters in 9 of 9 captures (issue #4).
+_SHAPE_MAX_VISIBLE_CHARS = 1000
+
+
+def is_shape_interstitial(body: str, body_lower: str | None = None) -> bool:
+    """F5 Shape's interstitial, as opposed to a document quoting its markers.
+
+    The markers are plain words, so wafer's README, its PyPI and GitHub pages
+    and any article about Shape carry them too. Those were taken for the
+    interstitial and handed to the browser, which waited the whole timeout for
+    a marker that is part of the content. The interstitial is all script and
+    no text, so a marker counts only in a body with next to no visible text.
+    """
+    if body_lower is None:
+        body_lower = body.lower()
+    if "istlwashere" not in body_lower and "_imp_apg_r_" not in body:
+        return False
+    return visible_text_length(body) < _SHAPE_MAX_VISIBLE_CHARS
+
+
 # Google's "unusual traffic" page (/sorry/index): a reCAPTCHA form posting
 # back with the blocked URL in a hidden "continue" input. Served as 429 on
 # the redirect, but a render can capture it under a 200 document, and as
@@ -875,8 +926,9 @@ def detect_challenge(
     body_lower = body.lower()
 
     # F5 Shape body markers — checked on any status code because Shape
-    # returns 200 for interstitial challenge pages (nordstrom.com).
-    if "istlwashere" in body_lower or "_imp_apg_r_" in body:
+    # returns 200 for interstitial challenge pages (nordstrom.com). Only in a
+    # body with next to no visible text: a page quoting a marker is content.
+    if is_shape_interstitial(body, body_lower):
         logger.info("Challenge detected (body): shape")
         return ChallengeType.SHAPE
 
@@ -1002,28 +1054,34 @@ def detect_challenge(
     #      unsuccessful" block page, AND
     #   2. interstitial-only JS hooks from the modern reese "Pardon Our
     #      Interruption" template (e.g. realtor.ca, ~6.4KB). These hooks
-    #      never appear on real content pages, so they hold at any size.
+    #      never appear on real content pages, so they hold at any size, as
+    #      long as one is in a script the page runs (see _imperva_hooks_run).
     if status_code == 200 and "_incapsula_resource" in body_lower:
-        interstitial_markers = any(
-            hook in body_lower for hook in IMPERVA_INTERSTITIAL_HOOKS
-        )
-        if len(body) < 5_000 or interstitial_markers:
+        if len(body) < 5_000 or _imperva_hooks_run(body_lower):
             logger.info("Challenge detected (body): imperva interstitial")
             return ChallengeType.IMPERVA
 
-    # Arkose Labs on 200 — embedded enforcement widget on login/signup pages
+    # Arkose Labs on 200 — embedded enforcement widget on login/signup pages.
+    # The widget is loaded by a script; a page that names Arkose in its text
+    # or links to it is not one.
     if status_code == 200 and len(body) < 100_000:
-        if "arkoselabs.com" in body or "funcaptcha" in body_lower:
+        if _any_marker(body_lower, _ARKOSE_MARKERS) and _any_marker(
+            executable_scripts(body_lower), _ARKOSE_MARKERS
+        ):
             logger.info("Challenge detected (body): arkose")
             return ChallengeType.ARKOSE
 
     # GeeTest v4 — slide CAPTCHA on login/rate-limit pages.
     # Only trigger on small pages (<100KB) to avoid false positives on
-    # normal pages that embed GeeTest as an optional form component.
-    if status_code == 200 and len(body) < 100_000 and (
-        "initGeetest4" in body
-        or "gcaptcha4.geetest.com" in body
-        or "gt4.js" in body
+    # normal pages that embed GeeTest as an optional form component, and only
+    # when a script the page runs loads or calls it: GeeTest's own deployment
+    # guide (docs.geetest.com, 62 KB, 2026-12-09) names gt4.js and
+    # initGeetest4 in text, code samples and download links only.
+    if (
+        status_code == 200
+        and len(body) < 100_000
+        and _any_marker(body_lower, _GEETEST_MARKERS)
+        and _any_marker(executable_scripts(body_lower), _GEETEST_MARKERS)
     ):
         logger.info("Challenge detected (body): geetest")
         return ChallengeType.GEETEST

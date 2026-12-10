@@ -18,6 +18,7 @@ from urllib.parse import urlencode, urljoin, urlparse
 
 from wafer._bytes import as_text
 from wafer._cookies import cookie_domain_matches, registrable_domain
+from wafer._markup import script_runs
 
 logger = logging.getLogger("wafer")
 
@@ -96,12 +97,14 @@ _POW_DATA_RE = re.compile(r"POW_CHALLENGE_DATA\s*=\s*\{([^{}]*)\}")
 # but script text between the tag and the assignment. Prose that quotes the
 # object, and an HTML-rendered doc whose tags are escaped, both fail this;
 # the real page is exactly ``<script>\n window.POW_CHALLENGE_DATA={``.
+# A data block (``<script type="application/json">``, as a code host embeds a
+# document's raw text) is never run, so the script must be one a browser runs.
 # The attribute scan is bounded (``{0,512}``) so a body stuffed with ``<script``
 # and no ``>`` costs at most 512 chars per occurrence instead of a scan to
 # end-of-body each; with that, and ``[^<]*`` / ``[^{}]*`` unable to cross
 # their delimiters, every start position does bounded work.
 _POW_SCRIPT_RE = re.compile(
-    r"<script[^>]{0,512}>[^<]*POW_CHALLENGE_DATA\s*=\s*\{[^{}]*\}", re.IGNORECASE
+    r"<script([^>]{0,512})>[^<]*POW_CHALLENGE_DATA\s*=\s*\{[^{}]*\}", re.IGNORECASE
 )
 _POW_FIELD_RE = re.compile(r"(\w+)\s*:\s*'([^']*)'")
 # Real values: nonce 32 hex, hmac 24 hex. Bounded so a page cannot hand back
@@ -142,7 +145,7 @@ def is_pow_challenge(body: str) -> bool:
         return False
     if "POW_CHALLENGE_DATA" not in body or POW_COOKIE_NAME not in body:
         return False
-    return _POW_SCRIPT_RE.search(body) is not None
+    return any(script_runs(m.group(1)) for m in _POW_SCRIPT_RE.finditer(body))
 
 
 @dataclass(frozen=True)
@@ -336,7 +339,7 @@ def _gate_cookie_writes(body: str) -> list[str] | None:
     if len(body) > COOKIE_GATE_MAX_PAGE_BYTES or "document.cookie" not in body:
         return None
     for match in _SCRIPT_OPEN_RE.finditer(body):
-        if "src=" in match.group(1).lower():
+        if "src=" in match.group(1).lower() or not script_runs(match.group(1)):
             continue
         end = body.find("</script", match.end())
         script = body[match.end() : end if end != -1 else len(body)]

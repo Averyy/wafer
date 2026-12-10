@@ -7039,6 +7039,22 @@ class TestPostSolvePassthroughLanding:
         assert result.response.body == server_body
         assert result.response.body != self._HTML.encode("utf-8")
 
+    def test_challenge_cleared_in_place_passes_the_page_not_the_challenge(self):
+        # nordstrom.com, 2026-12-09: Shape's interstitial cleared without a
+        # new document, so the only one recorded is the interstitial itself.
+        url = "https://www.nordstrom.com/"
+        interstitial = (
+            b"<!doctype html><html><head><title></title></head><body>"
+            b"<script>window['istlWasHere'] = true;"
+            + b"var a={};" * 2000
+            + b"</script></body></html>"
+        )
+        result = self._solve(
+            url, url, documents=[(url, 200, interstitial)], challenge_type="shape"
+        )
+        assert result.response is not None
+        assert result.response.body == self._HTML.encode("utf-8")
+
     def test_passthrough_falls_back_to_dom_when_body_fails(self):
         url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
         result = self._solve(
@@ -7291,6 +7307,24 @@ class TestWaitForShape:
         page.content.side_effect = [
             "<html>istlWasHere challenge</html>",
             "<html>Real content</html>",
+        ]
+        mock_mono.side_effect = [0.0, 1.0, 3.0]
+
+        assert wait_for_shape(solver, page, 10000) is True
+
+    @patch("time.sleep")
+    @patch("time.monotonic")
+    def test_page_past_it_quoting_the_marker_is_content(self, mock_mono, mock_sleep):
+        """The cleared page names the marker in prose (a doc about Shape)."""
+        from wafer.browser._shape import wait_for_shape
+
+        page = MagicMock()
+        solver = MagicMock()
+        page.url = "https://example.com/docs/shape"
+        prose = "<p>" + "How the interstitial works and what it checks. " * 40 + "</p>"
+        page.content.side_effect = [
+            "<html><head></head><body><script>window['istlWasHere']=true;</script></body></html>",
+            f"<html><body>{prose}<code>istlWasHere</code></body></html>",
         ]
         mock_mono.side_effect = [0.0, 1.0, 3.0]
 

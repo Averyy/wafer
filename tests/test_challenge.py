@@ -1,5 +1,7 @@
 """Tests for challenge detection."""
 
+import html
+import json
 import pathlib
 import time
 
@@ -370,10 +372,56 @@ class TestShape:
         body = '<script src="/_imp_apg_r_/js/loader.js"></script>'
         assert detect_challenge(200, {}, body) == ChallengeType.SHAPE
 
-    def test_large_body_with_istlwashere_still_detected(self):
-        """Shape interstitials are JS-heavy — no size limit on body check."""
-        body = "x" * 60_000 + "istlWasHere" + "y" * 10_000
+    def test_interstitial_as_served(self):
+        """nordstrom.com, 2026-12-01: an empty title and one 255 KB script, no text."""
+        code = (
+            "window['istlWasHere'] = true; (function W(w,G,q,n){"
+            + "var RA={},RU={};" * 15_000
+            + "})();"
+        )
+        body = (
+            "<!doctype html>\n<html>\n<head>\n  <title></title>\n  <style>\n"
+            "    html, body { margin: 0; padding: 0; background-color: white; }\n"
+            "  </style>\n</head>\n<body>\n"
+            f"    <script>{code}</script>\n</body>\n</html>"
+        )
+        assert len(body) > 240_000
         assert detect_challenge(200, {}, body) == ChallengeType.SHAPE
+
+    def test_page_quoting_marker_is_content(self):
+        """A document naming the markers (wafer's README on PyPI, issue #4)."""
+        prose = "<p>" + "What the interstitial checks and how to tell. " * 40 + "</p>"
+        body = (
+            f"<html><body>{prose}<pre><code>window['istlWasHere'] = true;"
+            "</code></pre><p>or a <code>/_imp_apg_r_/</code> path</p></body></html>"
+        )
+        assert detect_challenge(200, {}, body) is None
+
+    def test_wafer_docs_as_a_code_host_renders_them_are_content(self):
+        """Issue #4: wafer's PyPI and GitHub pages were taken for challenges.
+
+        GitHub shows a document as escaped text and also embeds its raw text
+        in a ``<script type="application/json">`` data block, with "<" as
+        \\u003c (docs/site-list.md and docs/ref-radware.md, 2026-12-09). Every
+        document here quotes some vendor's markers; none is a challenge.
+        """
+        root = pathlib.Path(__file__).parent.parent
+        docs = [root / "README.md", root / "CHANGELOG.md", root / "llms.txt"]
+        docs += sorted((root / "docs").glob("*.md"))
+        verdicts = {}
+        for doc in docs:
+            text = doc.read_text()
+            data = json.dumps({"rawLines": text.splitlines()}).replace("<", "\\u003c")
+            page = (
+                f"<!DOCTYPE html><html><head><title>{doc.name}</title></head><body>"
+                f"<article><pre>{html.escape(text)}</pre></article>"
+                f'<script type="application/json" data-target="react-app.embeddedData">'
+                f"{data}</script></body></html>"
+            )
+            verdict = detect_challenge(200, {"content-type": "text/html"}, page)
+            if verdict is not None:
+                verdicts[doc.name] = verdict
+        assert verdicts == {}
 
     def test_200_without_shape_markers_not_challenge(self):
         """Normal 200 page is not Shape."""
@@ -745,6 +793,18 @@ class TestImperva:
         headers = {"x-cdn": "Imperva"}
         body = '<html><head><script src="/app.js"></script></head>' + 'x' * 10_000
         assert detect_challenge(200, headers, body) is None
+
+    def test_reese_interstitial_naming_the_resource_only_in_css(self):
+        """support.lutron.com, 2026-12-09: the hooks run in inline scripts and
+        _Incapsula_Resource appears only in a CSS background url."""
+        body = (
+            pathlib.Path(__file__).parent
+            / "fixtures"
+            / "lutron_imperva_interstitial_2026-12-09.html"
+        ).read_text()
+        assert detect_challenge(200, {"content-type": "text/html"}, body) == (
+            ChallengeType.IMPERVA
+        )
 
     def test_pardon_our_interruption_reese_interstitial(self):
         """Modern Imperva 'Pardon Our Interruption' reese interstitial:
@@ -1462,8 +1522,12 @@ class TestArkose:
         assert detect_challenge(200, {}, body) == ChallengeType.ARKOSE
 
     def test_funcaptcha_on_200(self):
-        """FunCaptcha marker on 200 page."""
-        body = '<div id="FunCaptcha">Solve the puzzle</div>'
+        """FunCaptcha's legacy embed on a 200 page (the script loads it)."""
+        body = (
+            '<div id="FunCaptcha">Solve the puzzle</div>'
+            '<script src="https://funcaptcha.com/fc/api/?onload=loadFunCaptcha"'
+            " async defer></script>"
+        )
         assert detect_challenge(200, {}, body) == ChallengeType.ARKOSE
 
     def test_arkoselabs_large_page_not_detected(self):
