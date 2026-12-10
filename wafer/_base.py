@@ -1,5 +1,7 @@
 """BaseSession -- shared configuration and logic, zero I/O."""
 
+import base64
+import binascii
 import contextlib
 import datetime
 import inspect
@@ -129,6 +131,10 @@ def _browser_attempt_key(challenge, url: str) -> tuple[str, str]:
 # reports it (see its docstring). "passthrough" is internal: the browser's
 # page was returned, so nothing is raised.
 _BROWSER_OUTCOMES = ("refused", "cleared", "failed")
+
+# Per-request kwargs wreq turns into credentials on the request (see
+# _drop_redirect_credentials).
+_REDIRECT_CREDENTIAL_KWARGS = ("auth", "bearer_auth", "basic_auth", "cookies")
 
 
 def _solver_report_outcome(report: dict, reported: bool) -> str | None:
@@ -670,8 +676,58 @@ def _cert_store_from_pems(pem_stack: bytes | None) -> CertStore | None:
         return None
 
 
+# Roots wafer refuses even where the platform still ships them, as the exact
+# DER of each one's SubjectPublicKeyInfo, so a re-issued certificate for the
+# same key is caught too. Matched as bytes inside each certificate's DER, which
+# needs no X.509 parser at import.
+#
+# emSign ECC Root CA - G3 (SPKI SHA-256 8d417db2...b8c782): intermediates under
+# it had their private keys published. webpki-root-certs 1.0.10, certifi
+# 2026.10.18 and NSS (2026-10-20) dropped it (RUSTSEC-2026-0383). macOS 26.6
+# still ships it in SystemRootCertificates.keychain (2026-12-09), and wreq
+# checks no revocation, so the revoked intermediates would still verify.
+# Windows, where wafer passes no store, gets wreq's bundled roots, which carry
+# it until wreq ships webpki-root-certs >= 1.0.10 and chromium-roots >= 0.1.3.
+_DISTRUSTED_ROOT_KEYS = (
+    base64.b64decode(
+        "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEI6UMuC0S9SjzsbLd4gISgJ45X0lNn8kl"
+        "NFl07LsGHOfAcq/ori/hQVSHFKhKsuh8guZbarXcs3XOiwbQhiO/RtWODz8E9Ncc"
+        "kn72pWPC9V+OLk+hGBkCKzIKgmR9FpPR"
+    ),
+)
+_PEM_CERT_RE = re.compile(
+    rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.DOTALL
+)
+
+
+def _without_distrusted_roots(pem_stack: bytes | None) -> bytes | None:
+    """The PEM stack minus any root in ``_DISTRUSTED_ROOT_KEYS``.
+
+    Returned unchanged when nothing matches. A block that does not decode is
+    kept: it reached the store before, and ``CertStore`` judges it.
+    """
+    if not pem_stack:
+        return pem_stack
+    kept: list[bytes] = []
+    dropped = 0
+    for match in _PEM_CERT_RE.finditer(pem_stack):
+        try:
+            der = base64.b64decode(b"".join(match.group(1).split()), validate=True)
+        except (binascii.Error, ValueError):
+            kept.append(match.group(0))
+            continue
+        if any(key in der for key in _DISTRUSTED_ROOT_KEYS):
+            dropped += 1
+            continue
+        kept.append(match.group(0))
+    if not dropped:
+        return pem_stack
+    logger.debug("Left %d distrusted root(s) out of the system store", dropped)
+    return b"\n".join(kept) + b"\n"
+
+
 # Cache the cert store at module load time
-_SYSTEM_CERT_PEMS = _load_system_cert_pems()
+_SYSTEM_CERT_PEMS = _without_distrusted_roots(_load_system_cert_pems())
 _SYSTEM_CERT_STORE = _cert_store_from_pems(_SYSTEM_CERT_PEMS)
 if _SYSTEM_CERT_STORE:
     logger.debug("Loaded system CA certificate store")
@@ -1344,6 +1400,10 @@ class BaseSession:
             from wreq import Proxy
 
             self._proxy = Proxy.all(proxy)
+        if self._om_identity is not None:
+            # Opera Mini goes out over urllib, not wreq; it gets the same
+            # proxy and pins (and refuses a proxy urllib cannot reach).
+            self._om_identity.use_transport(proxy, self._resolve)
 
         # Optional browser solver for JS challenges. The session closes
         # a solver only if it created the solver itself (_owns_solver);
@@ -2825,22 +2885,52 @@ class BaseSession:
         return old_host != new_host
 
     @staticmethod
+    def _redirect_drops_credentials(old_url: str, new_url: str) -> bool:
+        """True when credentials the caller gave must not follow a redirect.
+
+        They stay with the host they were given to, and never go from https
+        down to http, where they would cross the network in cleartext (as
+        requests does for Authorization).
+        """
+        old, new = urlparse(old_url), urlparse(new_url)
+        if (old.hostname or "") != (new.hostname or ""):
+            return True
+        return old.scheme.lower() == "https" and new.scheme.lower() == "http"
+
+    @classmethod
+    def _drop_redirect_credentials(cls, kwargs: dict) -> None:
+        """Remove the per-request credential kwargs before a redirect hop.
+
+        wreq applies ``auth=``, ``bearer_auth=``, ``basic_auth=`` and
+        ``cookies=`` to every request they are passed to, and wafer follows
+        redirects itself with the same kwargs, so without this they reached
+        the redirect's target (2026-12-09, a local two-server test).
+        """
+        dropped = [name for name in _REDIRECT_CREDENTIAL_KWARGS if name in kwargs]
+        for name in dropped:
+            del kwargs[name]
+        if dropped:
+            logger.debug("Redirect: dropped %s", ", ".join(dropped))
+
+    @staticmethod
     def _strip_sensitive_headers(
         extra_headers: dict[str, str] | None,
-        cross_origin: bool,
+        drop_credentials: bool,
         method_changed: bool,
     ) -> dict[str, str] | None:
         """Strip headers that should not survive a redirect hop.
 
         Per the Fetch spec and consistent with requests/httpx/curl:
-        - Authorization is stripped on cross-origin redirects
+        - Authorization and a caller's own Cookie are stripped when the hop
+          leaves the host or drops from https to http
+          (see ``_redirect_drops_credentials``)
         - Content-Type is stripped when method changes (POST → GET)
         """
         if extra_headers is None:
             return None
         drop = set()
-        if cross_origin:
-            drop.add("authorization")
+        if drop_credentials:
+            drop.update(("authorization", "cookie"))
         if method_changed:
             drop.update(("content-type", "content-length"))
         if not drop:
@@ -3291,6 +3381,13 @@ class BaseSession:
             kwargs["tls_verify"] = store
         if self._proxy is not None:
             kwargs["proxies"] = [self._proxy]
+        elif self._resolve:
+            # Given no proxies, wreq falls back to HTTPS_PROXY / HTTP_PROXY /
+            # ALL_PROXY from the environment (and, from its next release, the
+            # OS proxy settings). A proxy resolves the target itself, so the
+            # pins below would be silently bypassed (2026-12-09: a pinned
+            # session sent CONNECT for the pinned host to an HTTPS_PROXY).
+            kwargs["no_proxy"] = True
         if self._resolve:
             # SSRF DNS pinning. Applies to all three fingerprint branches
             # (Dart / Safari / Chrome) and, because this runs on every
@@ -4981,6 +5078,10 @@ class BaseSession:
             kwargs["tls_verify"] = store
         if self._proxy is not None:
             kwargs["proxies"] = [self._proxy]
+        elif self._resolve:
+            # As in _build_client_kwargs: no environment proxy may carry a
+            # pinned request.
+            kwargs["no_proxy"] = True
         if self._resolve:
             from ipaddress import ip_address
 

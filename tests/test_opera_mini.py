@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 from wafer._opera_mini import (
     _LOCALE_ACCEPT_LANG,
     _LOCALES,
@@ -541,3 +543,45 @@ class TestOperaMiniSetCookie:
         resp = asyncio.run(session.get("https://example.com"))
         assert resp.cookies == {"a": "1", "b": "2"}
         assert resp.get_all("set-cookie") == ["a=1; Path=/", "b=2; Path=/"]
+
+
+class TestOperaMiniProxy:
+    """proxy= reaches the Opera Mini transport (urllib), which went direct."""
+
+    def test_http_proxy_carries_the_request(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            s = SyncSession(
+                profile=Profile.OPERA_MINI,
+                proxy=f"http://127.0.0.1:{srv.server_address[1]}",
+            )
+            resp = s.get("http://target.invalid/page")
+        finally:
+            srv.shutdown()
+        assert resp.status_code == 200
+        assert seen == ["http://target.invalid/page"]
+
+    def test_a_proxy_urllib_cannot_reach_is_refused(self):
+        from wafer import SyncSession
+
+        with pytest.raises(ValueError, match="http:// proxies"):
+            SyncSession(profile=Profile.OPERA_MINI, proxy="socks5://127.0.0.1:1080")

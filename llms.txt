@@ -151,7 +151,10 @@ SyncSession(
     # app route needs www.reddit.com pinned, plus oauth.reddit.com (JSON reads)
     # and gql-fed.reddit.com (GraphQL); else JSON reads use the web path and an
     # anonymous GraphQL POST raises ConnectionFailed.
-    # Session-only: a per-request resolve= is silently ignored.
+    # Session-only: a per-request resolve= is silently ignored, and a
+    # per-request proxy= on such a session raises ValueError. Environment and
+    # OS proxy settings (HTTPS_PROXY etc.) are not used while it is set;
+    # without it they are.
     resolve: dict[str, list[str]] | None = None,
 
     reddit_app: bool = True,  # Reddit JSON via the app API (see "Reddit")
@@ -419,7 +422,7 @@ wafer.sec_ch_ua(major_version: int, brand: str = "Google Chrome") -> str
 wafer.full_version(major: int) -> str            # "147.0.7727.24"
 wafer.chrome_full_version(emulation) -> str | None
 # The version wafer sends for that Emulation (None if not Chrome). The newest
-# profile is presented as a newer release: Chrome154 -> "158.0.8127.88"
+# profile is presented as a newer release: Chrome154 -> "159.0.8154.58"
 wafer.emulation_family(emulation) -> str | None
 wafer.emulation_is_mobile(emulation) -> bool
 wafer.build_fingerprint_envelope(emulation, user_agent: str | None = None, *,
@@ -592,7 +595,7 @@ retry at the flow level.
 
 ### Chrome (default)
 
-- TLS/HTTP2 from `Emulation.Chrome154`, presented as Chrome 158 (same
+- TLS/HTTP2 from `Emulation.Chrome154`, presented as Chrome 159 (same
   handshake; WAFs may penalize an outdated version). Rotating to an older
   profile, or pinning to a solving browser, presents that version
 - UA and platform hints follow the host OS (Linux, Windows, macOS)
@@ -624,8 +627,9 @@ raises. Retry, rate limiting, cookies, redirects and proxy work.
 
 Opera Mini data-saving mode, for server-rendered variants of pages. GET only
 (`ValueError` otherwise). No challenge detection, retry, browser solving or
-Reddit app route. Rate limiting and redirect settings apply. Google Search
-rejects it.
+Reddit app route. Rate limiting, redirect settings and `resolve=` apply.
+`proxy=` must be `http://` (any other scheme raises `ValueError`). Google
+Search rejects it.
 
 ### Google web search
 
@@ -1057,8 +1061,9 @@ logging.getLogger("wafer").setLevel(logging.DEBUG)
 2. `resp.headers` keys are lowercase: `resp.headers.get("etag")`.
 3. The raw body kwarg is `body=`, not `data=`. Unknown kwargs are not an error,
    so `data=` silently sends nothing.
-4. There is no `auth=`; set `Authorization` in `headers=`. It is dropped on a
-   cross-origin redirect.
+4. `auth=`, `bearer_auth=`, `basic_auth=` and `cookies=` pass through to wreq.
+   They, and `Authorization` / `Cookie` in `headers=`, are dropped when a
+   redirect goes to another host or from https to http.
 5. No streaming: bodies are fully buffered.
 6. No `session.cookies`; use `add_cookie()` / `get_cookie()`. `resp.cookies` is
    that one response's.

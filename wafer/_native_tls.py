@@ -143,6 +143,49 @@ def _decompress(
     return raw
 
 
+def pin_connection(conn, host: str, port: int, resolve: dict[str, list[str]]) -> None:
+    """Pin ``conn``'s socket to a resolve-mapped IP, keeping SNI on host.
+
+    No-op when ``host`` is not in the resolve map. When it is, we redirect
+    only the socket's connect target to the pinned IP by shadowing the
+    connection's ``_create_connection`` with a closure; ``conn.host`` is
+    left as the hostname, so ``HTTPSConnection.connect`` still wraps the
+    socket with ``server_hostname=<host>`` (correct SNI + cert check) and
+    the ``Host`` header (built from the hostname) is unchanged. This closes
+    the DNS-rebinding window on an http.client path: the socket goes to the
+    exact pre-validated IP, never a re-resolved one. Shared by the
+    native-TLS transport and the Opera Mini profile's urllib transport.
+    """
+    from wafer._base import _canonical_host
+
+    pinned = resolve.get(_canonical_host(host))
+    if not pinned:
+        return
+    # Pre-validated IPs (fetchaller vets each as public before handing them
+    # over). Tried in order so a dead first entry fails over to the rest,
+    # matching the wreq path instead of hard-failing on pinned[0].
+    pinned_ips = [str(a) for a in pinned]
+
+    def _connect_to_pinned(address, timeout=None, source_address=None):
+        # http.client calls this as (address, self.timeout, source_address).
+        # Ignore the hostname-based address entirely; dial the pinned IPs.
+        last_err = None
+        for ip in pinned_ips:
+            try:
+                return socket.create_connection(
+                    (ip, port), timeout, source_address
+                )
+            except OSError as exc:
+                last_err = exc
+        raise last_err
+
+    # Shadow the class-level staticmethod on this instance. Since it is a
+    # plain function stored on the instance (not via the descriptor
+    # protocol), ``conn._create_connection(...)`` calls it without passing
+    # ``self`` -matching the staticmethod contract http.client expects.
+    conn._create_connection = _connect_to_pinned
+
+
 class NativeTLSTransport:
     """Blocking http.client transport over system OpenSSL with a cookie jar.
 
@@ -196,45 +239,8 @@ class NativeTLSTransport:
         }
 
     def _pin_socket(self, conn, host: str, port: int) -> None:
-        """Pin ``conn``'s socket to a resolve-mapped IP, keeping SNI on host.
-
-        No-op when ``host`` is not in the resolve map. When it is, we redirect
-        only the socket's connect target to the pinned IP by shadowing the
-        connection's ``_create_connection`` with a closure; ``conn.host`` is
-        left as the hostname, so ``HTTPSConnection.connect`` still wraps the
-        socket with ``server_hostname=<host>`` (correct SNI + cert check) and
-        the ``Host`` header (built from the hostname) is unchanged. This closes
-        the DNS-rebinding window on the native path: the socket goes to the
-        exact pre-validated IP, never a re-resolved one.
-        """
-        from wafer._base import _canonical_host
-
-        pinned = self._resolve.get(_canonical_host(host))
-        if not pinned:
-            return
-        # Pre-validated IPs (fetchaller vets each as public before handing them
-        # over). Tried in order so a dead first entry fails over to the rest,
-        # matching the wreq path instead of hard-failing on pinned[0].
-        pinned_ips = [str(a) for a in pinned]
-
-        def _connect_to_pinned(address, timeout=None, source_address=None):
-            # http.client calls this as (address, self.timeout, source_address).
-            # Ignore the hostname-based address entirely; dial the pinned IPs.
-            last_err = None
-            for ip in pinned_ips:
-                try:
-                    return socket.create_connection(
-                        (ip, port), timeout, source_address
-                    )
-                except OSError as exc:
-                    last_err = exc
-            raise last_err
-
-        # Shadow the class-level staticmethod on this instance. Since it is a
-        # plain function stored on the instance (not via the descriptor
-        # protocol), ``conn._create_connection(...)`` calls it without passing
-        # ``self`` -matching the staticmethod contract http.client expects.
-        conn._create_connection = _connect_to_pinned
+        """Pin ``conn``'s socket to a resolve-mapped IP (see ``pin_connection``)."""
+        pin_connection(conn, host, port, self._resolve)
 
     def add_cookies(self, cookies: list[dict]) -> None:
         """Seed the jar from Playwright-style cookie dicts.

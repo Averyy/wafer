@@ -19,6 +19,7 @@ nginx/OpenSSL proxy infrastructure, not BoringSSL/Chrome.
 """
 
 import gzip
+import http.client
 import io
 import logging
 import random
@@ -30,8 +31,10 @@ from datetime import date
 from http.cookiejar import CookieJar
 from urllib.request import (
     HTTPCookieProcessor,
+    HTTPHandler,
     HTTPRedirectHandler,
     HTTPSHandler,
+    ProxyHandler,
     Request,
     build_opener,
 )
@@ -232,6 +235,42 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
+class _PinnedHTTPHandler(HTTPHandler):
+    """urllib's HTTP handler with the session's resolve= pins applied."""
+
+    def __init__(self, resolve: dict[str, list[str]]):
+        super().__init__()
+        self._resolve = resolve
+
+    def http_open(self, req):
+        return self.do_open(self._connection, req)
+
+    def _connection(self, host, **kwargs):
+        from wafer._native_tls import pin_connection
+
+        conn = http.client.HTTPConnection(host, **kwargs)
+        pin_connection(conn, conn.host, conn.port, self._resolve)
+        return conn
+
+
+class _PinnedHTTPSHandler(HTTPSHandler):
+    """urllib's HTTPS handler with the session's resolve= pins applied."""
+
+    def __init__(self, context: ssl.SSLContext, resolve: dict[str, list[str]]):
+        super().__init__(context=context)
+        self._resolve = resolve
+
+    def https_open(self, req):
+        return self.do_open(self._connection, req, context=self._context)
+
+    def _connection(self, host, **kwargs):
+        from wafer._native_tls import pin_connection
+
+        conn = http.client.HTTPSConnection(host, **kwargs)
+        pin_connection(conn, conn.host, conn.port, self._resolve)
+        return conn
+
+
 class OperaMiniIdentity:
     """A bound Opera Mini device identity for a session.
 
@@ -259,12 +298,49 @@ class OperaMiniIdentity:
         # Gives perfect header control and realistic TLS fingerprint.
         self._ssl_ctx = ssl.create_default_context()
         self._cookie_jar = CookieJar()
+        self._transport = [HTTPSHandler(context=self._ssl_ctx)]
+        self._build_openers()
+
+    def use_transport(
+        self, proxy_url: str | None, resolve: dict[str, list[str]]
+    ) -> None:
+        """Apply the session's ``proxy=`` and ``resolve=`` to this transport.
+
+        urllib knew neither: a ``proxy=`` session sent Opera Mini requests
+        direct from the real address, and a ``resolve=`` session resolved the
+        host through real DNS, bypassing the pin (2026-12-09, loopback tests).
+        urllib can only reach a proxy over plain HTTP, so any other scheme is
+        refused rather than sent direct. With pins and no proxy, environment
+        and OS proxy settings are switched off, as on the wreq path, since a
+        proxy resolves the host itself.
+        """
+        transport: list = []
+        if proxy_url:
+            scheme = proxy_url.split("://", 1)[0].lower() if "://" in proxy_url else ""
+            if scheme != "http":
+                raise ValueError(
+                    "Profile.OPERA_MINI reaches a proxy through urllib, which "
+                    "supports only http:// proxies; got "
+                    f"{scheme or proxy_url!r}"
+                )
+            transport.append(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        elif resolve:
+            transport.append(ProxyHandler({}))
+        if resolve and not proxy_url:
+            transport.append(_PinnedHTTPHandler(resolve))
+            transport.append(_PinnedHTTPSHandler(self._ssl_ctx, resolve))
+        else:
+            transport.append(HTTPSHandler(context=self._ssl_ctx))
+        self._transport = transport
+        self._build_openers()
+
+    def _build_openers(self) -> None:
         self._opener = build_opener(
-            HTTPSHandler(context=self._ssl_ctx),
+            *self._transport,
             HTTPCookieProcessor(self._cookie_jar),
         )
         self._no_redirect_opener = build_opener(
-            HTTPSHandler(context=self._ssl_ctx),
+            *self._transport,
             HTTPCookieProcessor(self._cookie_jar),
             _NoRedirectHandler,
         )
@@ -351,7 +427,7 @@ class OperaMiniIdentity:
             handler = HTTPRedirectHandler()
             handler.max_redirections = max_redirects
             opener = build_opener(
-                HTTPSHandler(context=self._ssl_ctx),
+                *self._transport,
                 HTTPCookieProcessor(self._cookie_jar),
                 handler,
             )

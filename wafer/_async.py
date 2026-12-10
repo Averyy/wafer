@@ -2321,6 +2321,14 @@ class AsyncSession(BaseSession):
         req_attempt_timeout = kwargs.pop("attempt_timeout", None)
         # Per-request response-size cap overrides the session value.
         max_response_size = kwargs.pop("max_response_size", self.max_response_size)
+        if self._resolve and kwargs.get("proxy") is not None:
+            # The same contract the constructor enforces: a proxy resolves
+            # the target itself, so the session's pins would not apply.
+            raise ValueError(
+                "proxy= cannot be passed to a session with resolve= (SSRF DNS "
+                "pinning): the proxy resolves the target host, so the pin "
+                "would be silently ignored."
+            )
         if params:
             url = self._apply_params(url, params)
 
@@ -2379,7 +2387,7 @@ class AsyncSession(BaseSession):
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 raise WaferTimeout(url, timeout_secs)
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             _fr = self.follow_redirects
             _mr = self.max_redirects
             (
@@ -2845,6 +2853,9 @@ class AsyncSession(BaseSession):
                     # Track referer from pre-redirect URL
                     self._record_url(current_url)
                     cross_origin = self._is_cross_origin(current_url, new_url)
+                    drop_credentials = self._redirect_drops_credentials(
+                        current_url, new_url
+                    )
                     current_url = new_url
                     domain = extract_domain(current_url) or current_url
                     # A redirect to a new host gets its own native-TLS probe
@@ -2862,11 +2873,13 @@ class AsyncSession(BaseSession):
                         kwargs.pop("form", None)
                         kwargs.pop("json", None)
                         method_changed = True
-                    # Strip sensitive headers on cross-origin or
-                    # body headers on method change (Fetch spec)
-                    if cross_origin or method_changed:
+                    # Credentials stay with their host and off cleartext;
+                    # body headers go on a method change (Fetch spec).
+                    if drop_credentials:
+                        self._drop_redirect_credentials(kwargs)
+                    if drop_credentials or method_changed:
                         extra_headers = self._strip_sensitive_headers(
-                            extra_headers, cross_origin, method_changed
+                            extra_headers, drop_credentials, method_changed
                         )
                     continue
 

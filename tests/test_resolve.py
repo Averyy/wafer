@@ -250,6 +250,45 @@ class TestBuildClientKwargsLoopback:
         resp = await s.get(f"http://PINNED.INVALID:{port}/")
         assert resp.status_code == 200
 
+    @pytest.mark.parametrize("var", ["HTTP_PROXY", "ALL_PROXY"])
+    def test_environment_proxy_does_not_carry_a_pinned_request(
+        self, loopback, monkeypatch, var
+    ):
+        # wreq uses environment proxies when given none, and a proxy resolves
+        # the target itself. Pointed at a closed port, it would fail the
+        # request; the pinned socket must go straight to the loopback server.
+        port, host_records = loopback
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        dead = closed.getsockname()[1]
+        closed.close()
+        monkeypatch.setenv(var, f"http://127.0.0.1:{dead}")
+        s = SyncSession(resolve={"pinned.invalid": ["127.0.0.1"]}, max_retries=0)
+        resp = s.get(f"http://pinned.invalid:{port}/")
+        assert resp.status_code == 200
+        assert host_records == [f"pinned.invalid:{port}"]
+
+    def test_opera_mini_profile_pins_to_loopback(self, loopback, monkeypatch):
+        # Opera Mini goes out over urllib, which ignored resolve= and used
+        # real DNS. An environment proxy must not carry it either.
+        from wafer import Profile
+
+        port, host_records = loopback
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        s = SyncSession(
+            profile=Profile.OPERA_MINI, resolve={"pinned.invalid": ["127.0.0.1"]}
+        )
+        resp = s.get(f"http://pinned.invalid:{port}/")
+        assert resp.status_code == 200
+        assert host_records == [f"pinned.invalid:{port}"]
+
+    def test_per_request_proxy_on_a_pinned_session_raises(self):
+        from wreq import Proxy
+
+        s = SyncSession(resolve={"pinned.invalid": ["127.0.0.1"]})
+        with pytest.raises(ValueError, match="resolve="):
+            s.get("http://pinned.invalid/", proxy=Proxy.all("http://127.0.0.1:9"))
+
     def test_sync_wreq_path_pins_trailing_dot_host(self, loopback):
         port, _ = loopback
         s = SyncSession(

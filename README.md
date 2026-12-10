@@ -262,7 +262,7 @@ from wreq import Emulation
 wafer.sec_ch_ua(147)                          # '"Google Chrome";v="147", ...'
 wafer.sec_ch_ua(147, brand="Microsoft Edge")  # Edge brand
 wafer.full_version(147)                       # "147.0.7727.24"
-wafer.chrome_full_version(Emulation.Chrome154)  # "158.0.8127.88" (presented over Chrome154's TLS)
+wafer.chrome_full_version(Emulation.Chrome154)  # "159.0.8154.58" (presented over Chrome154's TLS)
 wafer.emulation_family(Emulation.Edge148)     # "edge"
 wafer.emulation_is_mobile(Emulation.SafariIos26_2)  # True
 wafer.build_fingerprint_envelope(Emulation.Chrome154, user_agent="...")  # full dict
@@ -277,7 +277,7 @@ fingerprint before cycling Chrome versions. See
 
 `Profile.OPERA_MINI` impersonates Opera Mini in Extreme/Mini data-saving mode. Bypasses wreq entirely -uses Python's stdlib `urllib` with system OpenSSL, producing a server-side proxy TLS fingerprint (OpenSSL, not BoringSSL). HTTP/1.1 only, no `Sec-Ch-Ua` or `Sec-Fetch-*` headers.
 
-It is a deliberately minimal transport, since real Opera Mini runs no JavaScript: GET only (`ValueError` on other methods), with rate limiting, `follow_redirects` and `max_redirects`, and without challenge detection, rotation, retries or browser solving.
+It is a deliberately minimal transport, since real Opera Mini runs no JavaScript: GET only (`ValueError` on other methods), with rate limiting, `follow_redirects`, `max_redirects`, `resolve=` and `http://` proxies (other proxy schemes raise `ValueError`, since urllib cannot reach them), and without challenge detection, rotation, retries or browser solving.
 
 For browserless Google web results and pagination, use the
 [Docs research HTTP API](docs/ref-google-research.md) (Google no longer serves them to this profile).
@@ -369,8 +369,8 @@ and handles them automatically. The "Handled by" column shows how: `inline`
 | PerimeterX / HUMAN | `_px` cookies, captcha div, press-and-hold | browser |
 | Imperva / Incapsula | `reese84`/`___utmvc` cookie, `_Incapsula_Resource` script, 200 "Pardon Our Interruption" interstitial | inline (native-TLS) + browser under load |
 | Kasada | `429` with Kasada script markers; a signed API's bare 403/429 with `x-kpsdk-*` headers, whatever its content type | browser (a signed API call is made from the site's page) |
-| F5 Shape | `istlWasHere` interstitial page | browser |
-| Radware Bot Manager | Radware sensor plus a captcha-template marker (`captcha.perfdrive.com`, `SSJSInternal`); served as a plain 200 | inline (clearance replay) |
+| F5 Shape | `istlWasHere` interstitial page with no text of its own | browser |
+| Radware Bot Manager | Radware sensor in a script the page runs, plus a captcha-template marker (`captcha.perfdrive.com`, `SSJSInternal`); served as a plain 200 | inline (clearance replay) |
 | AWS WAF | `aws-waf-token` cookie, `AwsWafIntegration` script | browser |
 | ACW (Alibaba) | `acw_sc__v2` challenge script | inline |
 | Proof-of-work gate | `POW_CHALLENGE_DATA` script, served as a plain HTTP 202 (redflagdeals.com) | inline (SHA-256 solve) |
@@ -380,8 +380,8 @@ and handles them automatically. The "Handled by" column shows how: `inline`
 | Reddit | cold-session JSON block, 200 HTML verification, or "Prove your humanity" reCAPTCHA page (JSON reads skip them via the app API) | inline first; optional browser cookie recovery; a reCAPTCHA that survives is `recaptcha` |
 | Brave Search PoW | First-party Svelte `/captcha` work set or hydrated captcha wrapper on `search.brave.com` | browser (Argon2id + complete blind-token protocol) |
 | Google SearchGuard | Google `/search` JS shell with SearchGuard protocol markers | inline QuickJS-NG (experimental) |
-| Arkose / FunCaptcha | `arkoselabs.com` or `funcaptcha` markers | detect-only |
-| GeeTest v4 | `initGeetest4`, `gcaptcha4.geetest.com`, `gt4.js` | browser |
+| Arkose / FunCaptcha | `arkoselabs.com` or `funcaptcha` in a script the page runs | detect-only |
+| GeeTest v4 | `initGeetest4`, `gcaptcha4.geetest.com`, `gt4.js` in a script the page runs | browser |
 | hCaptcha | `hcaptcha.com` script, `h-captcha` div | browser |
 | reCAPTCHA | `google.com/recaptcha` script, `g-recaptcha` div | browser for v2 (checkbox + grid); v3 score tokens are minted browser-free via [`session.mint_recaptcha_v3()`](#recaptcha-v3-token-minting) |
 | Vercel | Vercel bot protection challenge | browser (generic JS wait) |

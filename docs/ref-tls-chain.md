@@ -213,6 +213,15 @@ root with a non-positive serial number that `cryptography` warns about today
 and intends to reject outright; parsing the stack in one call would drop
 every root along with it and silently disable chasing.
 
+`_without_distrusted_roots()` then leaves out any root in
+`_DISTRUSTED_ROOT_KEYS` (matched by its SubjectPublicKeyInfo bytes inside the
+certificate's DER, so no parser runs at import). The store and AIA chasing
+both see the filtered stack. The one entry is emSign ECC Root CA - G3
+(RUSTSEC-2026-0383): intermediates under it had their private keys published,
+macOS 26.6 still ships it (2026-12-09), and wreq does no revocation checking.
+Windows gets wreq's bundled roots, which still carry it, until wreq ships
+webpki-root-certs >= 1.0.10 and chromium-roots >= 0.1.3.
+
 ## Scope and limits
 
 - One attempt per **origin** (canonical host *and* port) per session, once a
