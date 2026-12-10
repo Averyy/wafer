@@ -7117,6 +7117,20 @@ class TestPostSolvePassthroughLanding:
         assert result.response is not None
         assert result.response.body == self._HTML.encode("utf-8")
 
+    def test_a_post_about_a_vendor_is_not_a_challenge_page(self):
+        # render() re-read such a page as PerimeterX's challenge and waited
+        # out the solve (issue #4's class).
+        from wafer.browser._solver import _is_passthrough_challenge_html
+
+        post = (
+            "<html><head><title>PerimeterX bypass guide</title></head><body>"
+            + "<p>How px-captcha, reese84 and kpsdk work. Just a moment.</p>" * 100
+            + "</body></html>"
+        )
+        assert not _is_passthrough_challenge_html(post)
+        local = Path(__file__).parent / "px_captcha_local.html"
+        assert _is_passthrough_challenge_html(local.read_text())
+
     def test_a_challenge_still_on_screen_is_not_passed_through(self):
         # The network document is the interstitial and so is the page: the
         # solve has not cleared it yet, so neither is content.

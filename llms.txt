@@ -145,6 +145,10 @@ SyncSession(
     follow_redirects: bool = True,    # 304 is never treated as a redirect
     max_redirects: int = 10,
     proxy: str | None = None,         # "socks5://user:pass@host:port", "http://..."
+    # Without proxy=, wreq and Opera Mini use HTTP(S)_PROXY / ALL_PROXY from the
+    # environment; native TLS and the AIA probe go direct. A per-request proxy=
+    # covers that request and its redirect hops only; wafer's own follow-ups
+    # (AIA fetches, inline challenge answers, browser solves) use this one.
 
     # DNS pinning (SSRF guard): host -> IP strings. SNI and certificate still
     # use the hostname. An empty list or combining with proxy= raises. Reddit's
@@ -154,9 +158,10 @@ SyncSession(
     # Session-only: a per-request resolve= is silently ignored, and a
     # per-request proxy= on such a session raises ValueError. Environment and
     # OS proxy settings (HTTPS_PROXY etc.) are not used while it is set;
-    # without it they are. A URL whose host a browser and urllib.parse read
-    # differently (a backslash before the host, http://a\@b/) raises
-    # ValueError on such a session.
+    # without it they are. A URL that is not plain scheme://host... (a
+    # backslash before the host, http:host, http:///host, a %-encoded host),
+    # which a browser and urllib.parse read differently, raises ValueError on
+    # such a session.
     resolve: dict[str, list[str]] | None = None,
 
     reddit_app: bool = True,  # Reddit JSON via the app API (see "Reddit")
@@ -198,7 +203,9 @@ session.request(method: str, url: str, **kwargs) -> WaferResponse
   wins). A `Referer` or `Origin` is sent exactly as given, even if it does not
   parse (such a `Referer` gives `Sec-Fetch-Site: cross-site` and a WARNING), so
   validate values taken from users.
-- `params: dict[str, str]` - appended as the query string
+- `params: dict[str, str]` - appended as the query string (use this, not
+  wreq's `query=`, which replaces the URL's own query and which the native-TLS
+  and Opera Mini transports ignore)
 - `json: dict` (sets Content-Type), `form: dict`, `body: bytes | str`,
   `multipart` (passed to wreq)
 - `timeout`, `attempt_timeout`, `max_response_size` - override the session value
@@ -1080,7 +1087,9 @@ logging.getLogger("wafer").setLevel(logging.DEBUG)
    the native-TLS and Reddit app routes step aside for it, and Opera Mini
    raises `ValueError`.
 5. Responses typed as text, markdown, JavaScript, CSS, CSV or JSON/XML
-   (other than XHTML) are never checked for a challenge.
+   (other than XHTML) are never checked for a challenge. A `Cookie` header
+   (session or per request) or `cookies=` replaces the jar's cookies on that
+   request rather than adding to them.
 6. No streaming: bodies are fully buffered.
 7. No `session.cookies`; use `add_cookie()` / `get_cookie()`. `resp.cookies` is
    that one response's.

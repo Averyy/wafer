@@ -5,9 +5,12 @@ vendor carries the same words. The difference is where they sit: a challenge
 runs the vendor's code and shows next to nothing, while a document shows its
 text and keeps quoted code in text, links or data blocks that never run.
 Regex-based and linear on hostile input; these run on every response that
-carries a marker.
+carries a marker. The scans are cached on the body (the last few), since
+several detectors read the same response.
 """
 
+import functools
+import html
 import re
 
 # Script types the browser runs: the HTML standard's JavaScript MIME types,
@@ -77,19 +80,21 @@ _INVISIBLE_BLOCK_RE = re.compile(
 )
 _TAG_RE = re.compile(r"<[^<>]*>")
 
-# A string literal in running code is kept when it is short and has no
-# whitespace: a vendor URL, a global's name ('istlWasHere'), a hex token.
-# Prose is neither: a page whose text rides in a hydration payload
-# (self.__next_f.push, window.__INITIAL_STATE__) quotes markers in long,
-# spaced strings, and those are emptied before any marker is looked for.
-_KEEP_STRING_MAX = 64
+# A string literal in running code is kept unless it holds whitespace: a
+# vendor URL (often well over 64 characters with its query), a global's name
+# ('istlWasHere') and a hex token have none. Prose always does: a page whose
+# text rides in a hydration payload (self.__next_f.push,
+# window.__INITIAL_STATE__) quotes markers in spaced strings, and those are
+# emptied before any marker is looked for.
 _SPACED_RE = re.compile(r"\s|\\[nrtfv]|\\u0020|\\x20")
 
 
 def script_runs(attributes: str) -> bool:
     """Whether a <script> with these opening-tag attributes is run by a browser
     (or by the page's own script loader, for a deferred type)."""
-    found = _TYPE_ATTR_RE.search(attributes)
+    # A browser decodes character references in attribute values
+    # (type="text&#47;javascript" runs).
+    found = _TYPE_ATTR_RE.search(html.unescape(attributes))
     if found is None:
         return True
     value = next(g for g in found.groups() if g is not None)
@@ -115,7 +120,7 @@ def running_scripts(body: str):
 
 
 def code_without_quoted_text(code: str) -> str:
-    """*code* with comments dropped and each long or spaced string emptied."""
+    """*code* with comments dropped and each string holding whitespace emptied."""
     from wafer._tmd import (
         _JS_CLOSERS,
         _JS_EOL_RE,
@@ -144,7 +149,7 @@ def code_without_quoted_text(code: str) -> str:
         closer = _JS_CLOSERS.get(first)
         if closer is not None:
             value = token[1:-1] if match.group(closer) is not None else token[1:]
-            if len(value) > _KEEP_STRING_MAX or _SPACED_RE.search(value):
+            if _SPACED_RE.search(value):
                 out.append(first * 2)
             else:
                 out.append(token)
@@ -167,6 +172,7 @@ def code_without_quoted_text(code: str) -> str:
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=4)
 def executable_scripts(body: str, lowercase: bool = True) -> str:
     """The attributes and code of the <script> elements a browser runs.
 
@@ -174,8 +180,9 @@ def executable_scripts(body: str, lowercase: bool = True) -> str:
     or path, or inline code naming its globals. A page that only writes about
     the vendor has the same words in its text, in links, in a data block such
     as ``<script type="application/json">`` (GitHub embeds each rendered
-    document's raw text in one, 2026-12-09), or in long string literals of a
-    hydration payload, which are emptied here (``code_without_quoted_text``).
+    document's raw text in one, 2026-12-09), or in the spaced string literals
+    of a hydration payload, which are emptied here
+    (``code_without_quoted_text``).
     Markers found only there are quotes. Lowercased unless asked otherwise.
     """
     parts = []
@@ -186,6 +193,7 @@ def executable_scripts(body: str, lowercase: bool = True) -> str:
     return joined.lower() if lowercase else joined
 
 
+@functools.lru_cache(maxsize=4)
 def markup_tags(body: str) -> str:
     """Every tag outside comments and raw-text blocks, lowercased, joined.
 
@@ -204,6 +212,7 @@ def markup_tags(body: str) -> str:
     return " ".join(_TAG_RE.findall("".join(outside))).lower()
 
 
+@functools.lru_cache(maxsize=4)
 def visible_text_length(body: str) -> int:
     """How many characters of text a reader sees, whitespace runs counted once."""
     text = _TAG_RE.sub(" ", _INVISIBLE_BLOCK_RE.sub(" ", body))

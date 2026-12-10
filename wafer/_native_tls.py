@@ -423,7 +423,16 @@ class NativeTLSTransport:
                 if secure:
                     ckw["context"] = self._ctx
                 conn = conn_cls(pp.hostname, pp.port or 80, **ckw)
-                conn.set_tunnel(host, port)
+                tunnel_headers = {}
+                if pp.username:
+                    from base64 import b64encode
+                    from urllib.parse import unquote
+
+                    pair = f"{unquote(pp.username)}:{unquote(pp.password or '')}"
+                    tunnel_headers["Proxy-Authorization"] = (
+                        "Basic " + b64encode(pair.encode()).decode("ascii")
+                    )
+                conn.set_tunnel(host, port, headers=tunnel_headers or None)
             else:
                 raise ConnectionFailed(
                     url,

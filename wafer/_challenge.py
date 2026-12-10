@@ -304,8 +304,20 @@ def _akamai_behavioral_markup(body: str, both: bool) -> bool:
     (sec-if-cpt-container, behavioral-content), not words in its text: the
     docs describing the page name both (issue #4's class)."""
     tags = markup_tags(body)
-    found = ("sec-if-cpt" in tags, "behavioral-content" in tags)
+    found = (
+        _AKAMAI_CPT_ATTR_RE.search(tags) is not None,
+        _AKAMAI_BEHAVIORAL_ATTR_RE.search(tags) is not None,
+    )
     return all(found) if both else any(found)
+
+
+# The behavioral page's element ids and classes (sec-if-cpt-container,
+# behavioral-content), as attributes of its own tags: not a meta description
+# or a link naming them.
+_AKAMAI_CPT_ATTR_RE = re.compile(r"""\s(?:id|class)\s*=\s*["']?[^"'>]*sec-if-cpt""")
+_AKAMAI_BEHAVIORAL_ATTR_RE = re.compile(
+    r"""\s(?:id|class)\s*=\s*["']?[^"'>]*behavioral-content"""
+)
 
 
 # The page's ``var arg1='<hex>'``, which the solver reads.
@@ -350,8 +362,14 @@ def _matches_radware_markers(body_lower: str) -> bool:
     # The sensor rides on ordinary pages too; the template half must be part
     # of the page (its stylesheet link, its script), not text naming the
     # vendor, such as a cookie table listing "ShieldSquare".
-    markup = markup_tags(body_lower)
-    return any(m in markup or m in scripts for m in RADWARE_CHALLENGE_MARKERS)
+    # Only the resource attributes: a meta description or a link's text can
+    # name the vendor as well.
+    resources = " ".join(_RESOURCE_ATTR_RE.findall(markup_tags(body_lower)))
+    return any(m in resources or m in scripts for m in RADWARE_CHALLENGE_MARKERS)
+
+
+# The URL a tag loads (a stylesheet's href, a script's or frame's src).
+_RESOURCE_ATTR_RE = re.compile(r"""\s(?:src|href)\s*=\s*["']?([^"'\s>]+)""")
 
 
 def is_radware_challenge(body: str) -> bool:
@@ -475,10 +493,15 @@ def is_ebay_splash_challenge(body: str) -> bool:
     if "splashui" not in lower or "/rs/c/challenge-" not in lower:
         return False
     # Both are the page's own markup: the payload attribute of its logger
-    # script and its challenge bundle's src/href. A page quoting them (a
-    # README on PyPI) has them in text (issue #4's class).
-    tags = markup_tags(lower)
-    return "splashui" in tags and "/rs/c/challenge-" in tags
+    # script, and its challenge bundle as a stylesheet href or script src
+    # (the stylesheet is in the first 10 KB, which the browser solver reads).
+    # A page quoting them (a README on PyPI) has them in text, a link's text or
+    # a meta description (issue #4's class).
+    scripts = executable_scripts(lower)
+    if "splashui" not in scripts:
+        return False
+    resources = " ".join(_RESOURCE_ATTR_RE.findall(markup_tags(lower)))
+    return "/rs/c/challenge-" in resources or "/rs/c/challenge-" in scripts
 
 
 def is_kasada_api_refusal(

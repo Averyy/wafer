@@ -519,6 +519,7 @@ class SyncSession(BaseSession):
         origin_url: str | None = None,
         seen_clearance: str | None = None,
         request_user_agent: str | None = None,
+        drop_credentials: bool = False,
     ) -> bool | str:
         """Attempt inline challenge solving. Returns True or a retry URL.
 
@@ -644,7 +645,9 @@ class SyncSession(BaseSession):
                     verify = self._client.post(
                         target["url"],
                         body=json.dumps(target["json"], separators=(",", ":")),
-                        headers=xhr_headers,
+                        headers=self._sub_request_headers(
+                            xhr_headers, drop_credentials
+                        ),
                         **xhr_kw,
                         **sub_kw,
                     )
@@ -672,14 +675,18 @@ class SyncSession(BaseSession):
                         solve_resp = self._client.post(
                             target["url"],
                             form=target["params"],
-                            headers={"Referer": url},
+                            headers=self._sub_request_headers(
+                                {"Referer": url}, drop_credentials
+                            ),
                             **sub_kw,
                         )
                     else:
                         target_url = self._apply_params(target["url"], target["params"])
                         solve_resp = self._client.get(
                             target_url,
-                            headers={"Referer": url},
+                            headers=self._sub_request_headers(
+                                {"Referer": url}, drop_credentials
+                            ),
                             **sub_kw,
                         )
                     self._cache_response_cookies(target["url"], solve_resp)
@@ -732,6 +739,7 @@ class SyncSession(BaseSession):
             try:
                 homepage_resp = self._client.get(
                     homepage,
+                    headers=self._sub_request_headers(None, drop_credentials),
                     **({"timeout": sub_timeout} if sub_timeout is not None else {}),
                 )
                 homepage_status = homepage_resp.status.as_int()
@@ -755,7 +763,10 @@ class SyncSession(BaseSession):
         return False
 
     def _warm_amazon_session(
-        self, homepage: str, deadline: float | None
+        self,
+        homepage: str,
+        deadline: float | None,
+        drop_credentials: bool = False,
     ) -> bool:
         """Visit Amazon's homepage after its error page answered a request.
 
@@ -780,7 +791,9 @@ class SyncSession(BaseSession):
                 request_kwargs["timeout"] = datetime.timedelta(seconds=remaining)
             resp = self._client.get(
                 _canonicalize_url_host(homepage) if self._resolve else homepage,
-                headers=self._build_headers(homepage, {"Referer": ""}),
+                headers=self._build_headers(
+                    homepage, {"Referer": ""}, drop_credentials=drop_credentials
+                ),
                 **request_kwargs,
             )
             if self._rate_limiter:
@@ -1455,7 +1468,21 @@ class SyncSession(BaseSession):
         try:
             # *rest keeps older 4-tuple transports (test fakes) working;
             # the real transport returns the Set-Cookie list as 5th item.
-            caller_cookie = _credential_kwarg_headers(kwargs).get("Cookie")
+            caller_cookie = "; ".join(
+                c
+                for c in (
+                    next(
+                        (
+                            v
+                            for k, v in self._session_per_request_headers(False).items()
+                            if k.lower() == "cookie"
+                        ),
+                        None,
+                    ),
+                    _credential_kwarg_headers(kwargs).get("Cookie"),
+                )
+                if c
+            )
             status, hdrs, body_bytes, final_url, *rest = transport.request(
                 method,
                 url,
@@ -2210,9 +2237,7 @@ class SyncSession(BaseSession):
                     if self._rate_limiter:
                         self._rate_limiter.record(domain)
                     self._record_success(domain)
-                    self._record_url(
-                        current_url, native_resp.headers.get("content-type", "")
-                    )
+                    self._record_response_url(current_url, native_resp)
                     return native_resp
                 # Transport error or a transient (rate-based) reese84 page.
                 # OpenSSL is the only path that works for this pinned host, so
@@ -2280,13 +2305,18 @@ class SyncSession(BaseSession):
 
             # Rebuild merged headers each iteration (fingerprint may rotate)
             hop_headers = extra_headers
-            if (
-                redirect_referer is not None
-                and not self._embed
-                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
-                and not any(k.lower() == "referer" for k in (extra_headers or {}))
+            if redirect_referer is not None and self._profile not in (
+                Profile.OPERA_MINI,
+                Profile.DART,
             ):
-                hop_headers = {**(extra_headers or {}), "Referer": redirect_referer}
+                # Whatever set the first request's Referer (wafer, the caller,
+                # embed mode), a hop sends it trimmed as browsers do.
+                hop_headers = {
+                    k: v
+                    for k, v in (extra_headers or {}).items()
+                    if k.lower() != "referer"
+                }
+                hop_headers["Referer"] = redirect_referer
             kwargs["headers"] = self._build_headers(
                 current_url,
                 hop_headers,
@@ -2556,6 +2586,9 @@ class SyncSession(BaseSession):
                         method_changed = True
                     # Credentials stay with their host and off cleartext;
                     # body headers go on a method change (Fetch spec).
+                    # The Location carries the URL to fetch, query included;
+                    # wreq would otherwise put query= back on every hop.
+                    kwargs.pop("query", None)
                     if drop_credentials:
                         self._drop_redirect_credentials(kwargs)
                         credentials_dropped = True
@@ -2650,7 +2683,9 @@ class SyncSession(BaseSession):
                 if homepage is not None:
                     amazon_warmed = True
                     logger.info("Amazon error page; visiting the homepage")
-                    if self._warm_amazon_session(homepage, deadline):
+                    if self._warm_amazon_session(
+                        homepage, deadline, credentials_dropped
+                    ):
                         # The retry is a navigation on from the homepage, not a
                         # hop of the earlier redirect chain.
                         first_referer = None
@@ -3084,6 +3119,8 @@ class SyncSession(BaseSession):
                         "origin_url": url,
                         "seen_clearance": radware_clearance_seen,
                     }
+                    if credentials_dropped:
+                        inline_kwargs["drop_credentials"] = True
                     if challenge is ChallengeType.SEARCHGUARD:
                         inline_kwargs["request_user_agent"] = next(
                             (value for key, value in kwargs["headers"].items()
@@ -3164,9 +3201,7 @@ class SyncSession(BaseSession):
                         if self._rate_limiter:
                             self._rate_limiter.record(domain)
                         self._record_success(domain)
-                        self._record_url(
-                            current_url, native_resp.headers.get("content-type", "")
-                        )
+                        self._record_response_url(current_url, native_resp)
                         logger.info(
                             "Imperva bypassed via native-TLS (host pinned)",
                         )
@@ -3511,9 +3546,7 @@ class SyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
-            if not 300 <= status < 400 and status not in (204, 205):
-                # A redirect (follow_redirects=False) or an empty answer is
-                # no page a browser would show.
+            if self._shows_a_page(status):
                 self._record_url(current_url, content_type)
             # Mark host 200-capable (non-empty 2xx body) so a later empty 200
             # is treated as an identity-hot signal worth a rotation.

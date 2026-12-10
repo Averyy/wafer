@@ -176,3 +176,75 @@ def test_native_tls_redirect_to_another_host_carries_no_credentials(origins):
     assert "authorization" not in headers
     assert "proxy-authorization" not in headers
     assert "kwarg-cookie" not in headers.get("cookie", "")
+
+
+def _akamai_pair(redirect: bool):
+    """A host serving Akamai's recorded bm-verify interstitial, optionally
+    behind a redirect from another host. Returns (start url, verify POSTs)."""
+    import pathlib
+
+    fixtures = pathlib.Path(__file__).parent / "fixtures"
+    page = (fixtures / "amazon_akamai_interstitial_2026-11-03.html").read_bytes()
+    posts: list[dict[str, str]] = []
+    served = {"n": 0}
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            served["n"] += 1
+            body = page if served["n"] == 1 else b"<html><body>real page</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            posts.append({k.lower(): v for k, v in self.headers.items()})
+            answer = b'{"reload": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *args):
+            pass
+
+    target = _serve(Target)
+    servers = [target]
+    target_url = f"http://localhost:{target.server_address[1]}/s?k=x"
+    url = target_url
+    if redirect:
+        class Start(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", target_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        start = _serve(Start)
+        servers.append(start)
+        url = f"http://127.0.0.1:{start.server_address[1]}/start"
+    return url, posts, servers
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_wafers_own_challenge_answer_follows_the_credential_rule(redirect):
+    url, posts, servers = _akamai_pair(redirect)
+    try:
+        session = SyncSession(
+            max_retries=0, headers={"Authorization": "Bearer session-token"}
+        )
+        session.get(url)
+    finally:
+        for server in servers:
+            server.shutdown()
+    assert len(posts) == 1
+    # Same host: the session's credentials go with its own request. After a
+    # redirect left their origin, not even wafer's answer to the page sends
+    # them.
+    assert ("authorization" in posts[0]) is (not redirect)

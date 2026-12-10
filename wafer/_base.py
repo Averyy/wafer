@@ -792,23 +792,26 @@ def _system_ssl_context():
     """
     import ssl
 
-    if not _SYSTEM_CERT_PEMS or not _PEM_CERT_RE.search(_SYSTEM_CERT_PEMS):
+    # Only the certificate blocks: a distro bundle's comments can carry
+    # non-ASCII bytes (Fedora/RHEL), and cadata must be ASCII.
+    blocks = [
+        block.group(0).decode("ascii", "ignore")
+        for block in _PEM_CERT_RE.finditer(_SYSTEM_CERT_PEMS or b"")
+    ]
+    if not blocks:
         return ssl.create_default_context()
     try:
-        return ssl.create_default_context(
-            cadata=_SYSTEM_CERT_PEMS.decode("ascii", "replace")
-        )
-    except (ssl.SSLError, ValueError):
+        return ssl.create_default_context(cadata="\n".join(blocks))
+    except (ssl.SSLError, ValueError, TypeError):
         pass
     context = None
-    for block in _PEM_CERT_RE.finditer(_SYSTEM_CERT_PEMS):
-        pem = block.group(0).decode("ascii", "replace")
+    for pem in blocks:
         try:
             if context is None:
                 context = ssl.create_default_context(cadata=pem)
             else:
                 context.load_verify_locations(cadata=pem)
-        except (ssl.SSLError, ValueError):
+        except (ssl.SSLError, ValueError, TypeError):
             continue
     return context or ssl.create_default_context()
 
@@ -1130,6 +1133,9 @@ def _canonicalize_url_host(url: str) -> str:
 
 
 _WHATWG_STRIPPED = str.maketrans("", "", "\t\n\r")
+# scheme://, then an authority with no slash, no percent-escape and no
+# backslash before the path.
+_PLAIN_AUTHORITY_RE = re.compile(r"\s*https?://[^/\\%?#\s]+(?:[/?#]|\Z)", re.IGNORECASE)
 
 
 def _whatwg_url(url: str) -> str:
@@ -2217,6 +2223,26 @@ class BaseSession:
             if v != "" and k.lower() not in _PER_REQUEST_SESSION_HEADERS
         }
 
+    def _sub_request_headers(
+        self, headers: dict[str, str] | None, drop_credentials: bool
+    ) -> dict[str, str]:
+        """*headers* for a request wafer itself makes on the caller's behalf
+        (an inline challenge answer, a homepage visit): with the session's own
+        credentials while the request chain still holds them, without any
+        once a redirect has left their origin."""
+        out = {
+            k: v
+            for k, v in (headers or {}).items()
+            if not (drop_credentials and k.lower() in _CREDENTIAL_HEADERS)
+        }
+        if not drop_credentials:
+            for name, value in self._session_per_request_headers(False).items():
+                if name.lower() in _CREDENTIAL_HEADERS and not any(
+                    k.lower() == name.lower() for k in out
+                ):
+                    out[name] = value
+        return out
+
     def _session_per_request_headers(self, drop_credentials: bool) -> dict[str, str]:
         """The session's own credentials (unless a redirect left their origin)
         and Referer, which go per request (see _wire_client_headers)."""
@@ -2745,9 +2771,24 @@ class BaseSession:
             or repr(current).endswith("16_5")
         )
 
+    @staticmethod
+    def _shows_a_page(status: int) -> bool:
+        """Whether a response with *status* leaves a page on screen: not a
+        redirect (follow_redirects=False) or an empty 204/205. A 304 shows
+        the cached page."""
+        if status in (204, 205):
+            return False
+        return status == 304 or not 300 <= status < 400
+
     def _record_response_url(self, url: str, response) -> None:
-        """``_record_url`` for a response wafer returns (a browser's page)."""
-        self._record_url(url, (response.headers or {}).get("content-type", ""))
+        """``_record_url`` for a response wafer returns (a browser's page, a
+        native-TLS read): its final URL, if it is a page."""
+        if not self._shows_a_page(response.status_code):
+            return
+        self._record_url(
+            getattr(response, "url", None) or url,
+            (response.headers or {}).get("content-type", ""),
+        )
 
     def _record_url(self, url: str, content_type: str | None = None) -> None:
         """Record a page as the Referer of the session's next request to its host.
@@ -2761,13 +2802,17 @@ class BaseSession:
         None means the caller knows the URL is a page (a rendered document, a
         homepage visited on purpose); an empty one is taken as a page too.
         """
-        domain = urlparse(url).hostname
+        parts = urlsplit(url)
+        domain = parts.hostname
         if not domain:
             return
         self._requested_hosts[domain] = None
         if content_type is not None and not _is_page_content_type(content_type):
             return
-        self._last_url[domain] = url
+        # A browser's Referer never carries credentials or a fragment.
+        self._last_url[domain] = urlunsplit(
+            (parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, parts.query, "")
+        )
 
     def _record_failure(self, domain: str) -> bool:
         """Record a 403/429 failure for a hostname.
@@ -3095,7 +3140,9 @@ class BaseSession:
         host would otherwise send the request somewhere else, past its pin.
         """
         wire = _whatwg_url(url)
-        if self._resolve and wire != url:
+        if not self._resolve:
+            return wire
+        if wire != url:
             try:
                 before, after = urlparse(url).hostname, urlparse(wire).hostname
             except ValueError:
@@ -3105,6 +3152,14 @@ class BaseSession:
                     f"{url!r} names host {after!r} to an HTTP client but "
                     f"{before!r} to urllib.parse; refused on a resolve= session"
                 )
+        # Forms the two parsers also read differently: a missing or extra
+        # slash after the scheme (http:host, http:///host) and a
+        # percent-encoded host, which a browser decodes and urlparse does not.
+        if not _PLAIN_AUTHORITY_RE.match(wire):
+            raise ValueError(
+                f"{url!r} has no plain scheme://host form; refused on a "
+                "resolve= session"
+            )
         return wire
 
     @staticmethod
@@ -4280,7 +4335,12 @@ class BaseSession:
             "User-Agent": self._native_user_agent(extra_headers),
             "Accept": "*/*",
         }
-        credentials = _credential_kwarg_headers(kwargs)
+        credentials = {
+            k: v
+            for k, v in self._session_per_request_headers(False).items()
+            if k.lower() == "authorization"
+        }
+        credentials.update(_credential_kwarg_headers(kwargs))
         if "Authorization" in credentials:
             headers["Authorization"] = credentials["Authorization"]
         if extra_headers:

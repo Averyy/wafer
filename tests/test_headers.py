@@ -213,6 +213,30 @@ class TestRefererChain:
         assert seen == [(None, "cross-site")]
 
     @patch("time.sleep")
+    def test_the_recorded_referer_is_what_a_browser_sends(self, mock_sleep):
+        # A 304 shows the cached page; credentials and the fragment never go.
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session([
+            MockResponse(304, headers=html),
+            MockResponse(200, headers=html, body="next"),
+        ])
+        session.get("https://user:secret@example.com/page#section")
+        session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"].get("Referer") == "https://example.com/page"
+
+    @patch("time.sleep")
+    def test_a_callers_own_referer_is_trimmed_on_a_hop_too(self, mock_sleep):
+        session, mock = make_sync_session([
+            MockResponse(302, headers={"location": "https://other.example/b"}),
+            MockResponse(200, headers={"content-type": "text/html"}, body="b"),
+        ])
+        session.get(
+            "https://example.com/a",
+            headers={"Referer": "https://example.com/page?token=1"},
+        )
+        assert mock.last_kwargs["headers"].get("Referer") == "https://example.com/"
+
+    @patch("time.sleep")
     def test_an_empty_or_redirect_answer_is_no_referer(self, mock_sleep):
         html = {"content-type": "text/html"}
         session, mock = make_sync_session(

@@ -59,3 +59,15 @@ def test_the_openssl_transports_trust_the_same_filtered_roots():
         subjects = [str(cert.get("subject")) for cert in context.get_ca_certs()]
         assert subjects
         assert not any("emSign ECC Root CA - G3" in s for s in subjects)
+
+
+def test_a_bundle_with_non_ascii_comments_still_loads(monkeypatch):
+    # Fedora/RHEL bundles carry non-ASCII in comments; the context build
+    # raised TypeError on them.
+    import wafer._base as base
+
+    monkeypatch.setattr(
+        base, "_SYSTEM_CERT_PEMS", b"# Autorit\xc3\xa9 \xff\n" + _EMSIGN_G3
+    )
+    context = base._system_ssl_context()
+    assert len(context.get_ca_certs()) == 1

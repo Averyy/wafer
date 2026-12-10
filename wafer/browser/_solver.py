@@ -61,6 +61,7 @@ from wafer._challenge import (
 from wafer._cookies import browser_cookie_matches_host, registrable_domain
 from wafer._errors import ResponseTooLarge, TooManyRedirects
 from wafer._fingerprint import chrome_full_version
+from wafer._markup import executable_scripts, markup_tags
 from wafer._solvers import (
     amazon_session_url,
     is_cookie_gate,
@@ -418,21 +419,44 @@ def _page_snapshot(page) -> tuple[str, str, frozenset] | None:
     return url, dom, cookies
 
 
+# The URL a tag loads (script/frame src, stylesheet href).
+_RESOURCE_URL_RE = re.compile(r"""\s(?:src|href)\s*=\s*["']?([^"'\s>]+)""")
+_TITLE_RE = re.compile(r"<title[^<>]*>([^<]*)</title", re.IGNORECASE)
+# PerimeterX's captcha mount, as an element id.
+_PX_CAPTCHA_ID_RE = re.compile(r"""\sid\s*=\s*["']?px-captcha\b""")
+
+
 def _is_passthrough_challenge_html(html: str) -> bool:
-    """Reject structurally identifiable WAF bodies in shared passthroughs."""
+    """Reject structurally identifiable WAF bodies in shared passthroughs.
+
+    The vendor words count only in the page's own markup: the code and
+    attributes of scripts it runs and the URLs its tags load. A page writing
+    about a vendor (a blog post titled "PerimeterX bypass guide") has them in
+    text, and render() then re-read it as that vendor's challenge and waited
+    out the solve (issue #4's class, 2026-12-09 review).
+    """
 
     head = html[:10000].lower()
+    markup = executable_scripts(head) + " " + " ".join(
+        _RESOURCE_URL_RE.findall(markup_tags(head))
+    )
+    title = _TITLE_RE.search(head)
     return (
-        "kpsdk" in head
-        or "captcha-delivery" in head
-        or ("akamai" in head and "_abck" in head)
-        or "perimeterx" in head
-        or "px-captcha" in head
-        or "reese84" in head
-        or "just a moment" in head
-        or "cf_chl" in head
-        or loads_cf_challenge_platform(head)
-        or "chl_page" in head
+        "kpsdk" in markup
+        or "captcha-delivery" in markup
+        or ("akamai" in markup and "_abck" in markup)
+        or "perimeterx" in markup
+        or "px-captcha" in markup
+        or _PX_CAPTCHA_ID_RE.search(markup_tags(head)) is not None
+        or "reese84" in markup
+        or (
+            title is not None
+            and "just a moment" in title.group(1)
+            and ("cf_chl" in html.lower() or loads_cf_challenge_platform(html.lower()))
+        )
+        or "cf_chl" in markup
+        or loads_cf_challenge_platform(markup)
+        or "chl_page" in markup
         # Reddit's network-security copy can occur near the end of a ~190 KiB
         # Shreddit response, so it must not be limited to the generic 10 KiB
         # marker prefix.
@@ -6186,24 +6210,29 @@ class BrowserSolver:
                                         body.decode("utf-8", errors="replace"),
                                         url=page.url,
                                     )
-                                    if network_verdict is not None and (
-                                        network_verdict.value
-                                        in (challenge_type, dispatch_type)
-                                    ):
-                                        if (
-                                            detect_challenge(
-                                                landed_status or 200,
-                                                {"content-type": "text/html"},
-                                                html,
-                                                url=page.url,
-                                            )
-                                            is not None
+                                    if network_verdict is not None:
+                                        dom_verdict = detect_challenge(
+                                            landed_status or 200,
+                                            {"content-type": "text/html"},
+                                            html,
+                                            url=page.url,
+                                        )
+                                        if dom_verdict is None:
+                                            # Cleared in place, whatever the
+                                            # document was typed as.
+                                            body = None
+                                            set_cookie = []
+                                            used_network = False
+                                        elif network_verdict.value in (
+                                            challenge_type,
+                                            dispatch_type,
                                         ):
+                                            # Still the challenge on screen.
                                             idle(1)
                                             continue
-                                        body = None
-                                        set_cookie = []
-                                        used_network = False
+                                        # Otherwise the page carries a verdict
+                                        # of its own (a login page's widget):
+                                        # its network bytes stand.
                             if body is None:
                                 body = html.encode("utf-8")
                                 headers = {

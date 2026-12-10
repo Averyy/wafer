@@ -462,10 +462,11 @@ def is_akamai_interstitial(body: str) -> bool:
         return False
     if _AKAMAI_VERIFY_PATH not in body or "bm-verify" not in body:
         return False
-    # The arithmetic is code the page runs; a post quoting it has it in text
-    # or a code sample, where wafer would otherwise POST to the post's own
-    # site (issue #4's class).
-    return _AKAMAI_POW_RE.search(executable_scripts(body, lowercase=False)) is not None
+    # The arithmetic and the verify POST are code the page runs; a post
+    # quoting them has them in text or a code sample, where wafer would
+    # otherwise POST to the post's own site (issue #4's class).
+    scripts = executable_scripts(body, lowercase=False)
+    return _AKAMAI_VERIFY_PATH in scripts and _AKAMAI_POW_RE.search(scripts) is not None
 
 
 def parse_akamai_interstitial(body: str, url: str) -> dict | None:
@@ -544,7 +545,7 @@ def akamai_interstitial_next(answer: str, url: str) -> str | None:
 _AMAZON_DOMAIN_RE = re.compile(
     r"(?:^|\.)(?:amazon|amzn)\."
     r"(?:com|ca|co\.uk|de|fr|it|es|co\.jp|com\.au|in|com\.br|com\.mx|"
-    r"nl|sg|sa|ae|eg|pl|se|tr|to|com\.be|cn|com\.tr|com\.sg)$",
+    r"nl|sg|sa|ae|eg|pl|se|tr|to|com\.be|cn|com\.tr|com\.sg|co\.za)$",
     re.IGNORECASE,
 )
 

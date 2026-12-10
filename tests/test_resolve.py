@@ -282,6 +282,20 @@ class TestBuildClientKwargsLoopback:
         assert resp.status_code == 200
         assert host_records == [f"pinned.invalid:{port}"]
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://evil.example\\@pinned.invalid/",  # urlparse: pinned.invalid
+            "http:pinned.invalid/",
+            "http:///pinned.invalid/",
+            "http://pinned%2einvalid/",
+        ],
+    )
+    def test_a_url_two_parsers_read_differently_is_refused(self, url):
+        s = SyncSession(resolve={"pinned.invalid": ["127.0.0.1"]})
+        with pytest.raises(ValueError):
+            s.get(url)
+
     def test_per_request_proxy_on_a_pinned_session_raises(self):
         from wreq import Proxy
 
