@@ -27,6 +27,7 @@ from wafer._base import (
     _check_request_url,
     _connection_failure_reason,
     _content_length_over_cap,
+    _credential_kwarg_headers,
     _decode_headers,
     _extract_location,
     _is_binary_content_type,
@@ -49,7 +50,9 @@ from wafer._challenge import (
     is_akamai_api_refusal,
     is_cloudflare_origin_refusal,
     is_kasada_api_refusal,
+    is_px_block_redirect,
     is_px_captcha_page,
+    is_radware_challenge_redirect,
     page_runs_turnstile,
 )
 from wafer._cookies import (
@@ -1316,8 +1319,14 @@ class SyncSession(BaseSession):
         # Passthrough: browser got validated real content.
         if passthrough:
             if state_only:
-                _mark("cleared" if target_cookies else "refused")
-                return bool(target_cookies)
+                # A TMD page that passed through without a challenge minted no
+                # x5sec; reporting it as solved sent callers back to a punish
+                # page with nothing earned.
+                cleared = bool(target_cookies) and not (
+                    challenge is ChallengeType.TMD and challenge_absent_passthrough
+                )
+                _mark("cleared" if cleared else "refused")
+                return cleared
             self._cap_browser_body(result, max_size)
             response = self._browser_passthrough_response(result)
             if leftover is not None:
@@ -1446,8 +1455,15 @@ class SyncSession(BaseSession):
         try:
             # *rest keeps older 4-tuple transports (test fakes) working;
             # the real transport returns the Set-Cookie list as 5th item.
+            caller_cookie = _credential_kwarg_headers(kwargs).get("Cookie")
             status, hdrs, body_bytes, final_url, *rest = transport.request(
-                method, url, headers, body, timeout, max_size
+                method,
+                url,
+                headers,
+                body,
+                timeout,
+                max_size,
+                **({"cookie": caller_cookie} if caller_cookie else {}),
             )
         except (ResponseTooLarge, TooManyRedirects, WaferTimeout):
             # Hard limits (size cap, redirect loop, total-budget timeout),
@@ -1945,6 +1961,7 @@ class SyncSession(BaseSession):
     def request(self, method: str, url: str, **kwargs) -> WaferResponse:
         """Send an HTTP request with retry, backoff, and challenge handling."""
         _check_request_url(url)
+        url = self._wire_url(url)
         # Cookies a browser solve earned, held back from cache_dir until the
         # retry answers. Whatever no answer rejected is written however the
         # call ends: a timeout or an exhausted retry right after a solve must
@@ -2019,6 +2036,17 @@ class SyncSession(BaseSession):
                 raise ValueError(
                     f"Opera Mini profile only supports GET, got {method!r}"
                 )
+            if kwargs.get("proxy") is not None:
+                # urllib never reads it, so the request would leave from the
+                # real address while the caller believes it is proxied.
+                raise ValueError(
+                    "Opera Mini does not take a per-request proxy=; set the "
+                    "session's proxy="
+                )
+            extra_headers = {
+                **_credential_kwarg_headers(kwargs),
+                **(extra_headers or {}),
+            }
             domain = extract_domain(url) or url
             if self._rate_limiter:
                 self._rate_limiter.wait_sync(
@@ -2138,6 +2166,10 @@ class SyncSession(BaseSession):
         # keeps it (see _redirect_referer); None until a redirect is followed.
         first_referer: str | None = None
         redirect_referer: str | None = None
+        chain_fetch_site: str | None = None
+        # Set once a redirect leaves the credentials' origin: the session's
+        # own Authorization/Cookie stay out of the rest of the chain too.
+        credentials_dropped = False
 
         logger.debug("%s host=%s", method, extract_domain(url) or "unknown")
 
@@ -2159,7 +2191,9 @@ class SyncSession(BaseSession):
             # (Imperva fingerprints wreq's BoringSSL stack and challenges it
             # even with valid cookies). Route straight through urllib — and
             # the native jar, not wreq's, holds the WAF cookies.
-            if domain in self._native_tls_domains:
+            # A per-request proxy= is wreq's to honour; the native transport
+            # would send this request from the real address.
+            if domain in self._native_tls_domains and kwargs.get("proxy") is None:
                 native_resp = self._try_native_tls(
                     method,
                     current_url,
@@ -2248,12 +2282,17 @@ class SyncSession(BaseSession):
             hop_headers = extra_headers
             if (
                 redirect_referer is not None
+                and not self._embed
                 and self._profile not in (Profile.OPERA_MINI, Profile.DART)
                 and not any(k.lower() == "referer" for k in (extra_headers or {}))
             ):
                 hop_headers = {**(extra_headers or {}), "Referer": redirect_referer}
             kwargs["headers"] = self._build_headers(
-                current_url, hop_headers, method=method
+                current_url,
+                hop_headers,
+                method=method,
+                drop_credentials=credentials_dropped,
+                chain_fetch_site=None if self._embed else chain_fetch_site,
             )
 
             # Clamp per-attempt timeout to remaining deadline so a
@@ -2483,15 +2522,17 @@ class SyncSession(BaseSession):
                     # A browser keeps the first request's Referer across
                     # redirects; the redirecting URL never becomes one.
                     if first_referer is None:
-                        first_referer = next(
-                            (
-                                v
-                                for k, v in kwargs["headers"].items()
-                                if k.lower() == "referer"
-                            ),
-                            "",
+                        first_referer = self._sent_referer(kwargs["headers"])
+                    if first_referer:
+                        chain_fetch_site = self._chain_fetch_site(
+                            first_referer, (current_url, new_url), chain_fetch_site
                         )
-                    redirect_referer = self._redirect_referer(first_referer, new_url)
+                    # Each hop trims what the previous one sent, as Chromium
+                    # does: once cut to an origin, it stays cut.
+                    redirect_referer = self._redirect_referer(
+                        first_referer if redirect_referer is None else redirect_referer,
+                        new_url,
+                    )
                     cross_origin = self._is_cross_origin(current_url, new_url)
                     drop_credentials = self._redirect_drops_credentials(
                         current_url, new_url
@@ -2517,6 +2558,7 @@ class SyncSession(BaseSession):
                     # body headers go on a method change (Fetch spec).
                     if drop_credentials:
                         self._drop_redirect_credentials(kwargs)
+                        credentials_dropped = True
                     if drop_credentials or method_changed:
                         extra_headers = self._strip_sensitive_headers(
                             extra_headers, drop_credentials, method_changed
@@ -2609,6 +2651,11 @@ class SyncSession(BaseSession):
                     amazon_warmed = True
                     logger.info("Amazon error page; visiting the homepage")
                     if self._warm_amazon_session(homepage, deadline):
+                        # The retry is a navigation on from the homepage, not a
+                        # hop of the earlier redirect chain.
+                        first_referer = None
+                        redirect_referer = None
+                        chain_fetch_site = None
                         continue
 
             # 5xx → backoff + normal retry
@@ -2652,6 +2699,20 @@ class SyncSession(BaseSession):
                 and _is_challengeable_content_type(content_type)
                 else None
             )
+            if (
+                challenge is None
+                and 300 <= status < 400
+                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
+            ):
+                # A redirect into a challenge is judged by its Location alone,
+                # whatever its own content type (walmart.ca's PerimeterX hop
+                # may be text/plain): only a follow_redirects=False caller
+                # reaches here with one.
+                location = headers.get("location", "")
+                if is_px_block_redirect(location):
+                    challenge = ChallengeType.PERIMETERX
+                elif is_radware_challenge_redirect(location):
+                    challenge = ChallengeType.RADWARE
             if (
                 challenge is None
                 and self._profile not in (Profile.OPERA_MINI, Profile.DART)
@@ -2951,6 +3012,8 @@ class SyncSession(BaseSession):
                     history = []
                     first_referer = None
                     redirect_referer = None
+                    credentials_dropped = False
+                    chain_fetch_site = None
                     m = original_m
                     method = original_method
                     kwargs.update(original_body_kwargs)
@@ -2963,6 +3026,8 @@ class SyncSession(BaseSession):
                     history = []
                     first_referer = None
                     redirect_referer = None
+                    credentials_dropped = False
+                    chain_fetch_site = None
                     m = original_m
                     method = original_method
                     kwargs.update(original_body_kwargs)
@@ -3076,6 +3141,7 @@ class SyncSession(BaseSession):
                     and domain not in self._native_tls_domains
                     and not native_attempted
                     and self._native_tls_usable()
+                    and kwargs.get("proxy") is None
                 ):
                     native_attempted = True
                     native_resp = self._try_native_tls(
@@ -3136,7 +3202,11 @@ class SyncSession(BaseSession):
                             api_refusal=akamai_api_refusal,
                         ),
                         replay=self._browser_replay(
-                            method, kwargs, extra_headers, redirects_followed
+                            method,
+                            kwargs,
+                            extra_headers,
+                            redirects_followed,
+                            drop_credentials=credentials_dropped,
                         ),
                         max_size=max_response_size,
                         challenge_url=(
@@ -3149,7 +3219,7 @@ class SyncSession(BaseSession):
                     )
                     if isinstance(browser_result, WaferResponse):
                         self._record_success(domain)
-                        self._record_url(current_url)
+                        self._record_response_url(current_url, browser_result)
                         browser_result.elapsed = time.monotonic() - start_time
                         browser_result.history = history
                         return browser_result
@@ -3186,7 +3256,7 @@ class SyncSession(BaseSession):
                     )
                     if rendered is not None:
                         self._record_success(domain)
-                        self._record_url(current_url)
+                        self._record_response_url(current_url, rendered)
                         return rendered
                     self._enforce_final_cap(raw_content, current_url, max_response_size)
                     if self.max_rotations == 0:
@@ -3253,7 +3323,11 @@ class SyncSession(BaseSession):
                                 api_refusal=akamai_api_refusal,
                             ),
                             replay=self._browser_replay(
-                                method, kwargs, extra_headers, redirects_followed
+                                method,
+                                kwargs,
+                                extra_headers,
+                                redirects_followed,
+                                drop_credentials=credentials_dropped,
                             ),
                             max_size=max_response_size,
                             defer_cache=pending_browser_cookies,
@@ -3261,7 +3335,7 @@ class SyncSession(BaseSession):
                         )
                         if isinstance(browser_result, WaferResponse):
                             self._record_success(domain)
-                            self._record_url(current_url)
+                            self._record_response_url(current_url, browser_result)
                             browser_result.elapsed = time.monotonic() - start_time
                             browser_result.history = history
                             return browser_result
@@ -3275,7 +3349,7 @@ class SyncSession(BaseSession):
                         )
                         if rendered is not None:
                             self._record_success(domain)
-                            self._record_url(current_url)
+                            self._record_response_url(current_url, rendered)
                             return rendered
                         self._enforce_final_cap(
                             raw_content, current_url, max_response_size
@@ -3437,7 +3511,10 @@ class SyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
-            self._record_url(current_url, content_type)
+            if not 300 <= status < 400 and status not in (204, 205):
+                # A redirect (follow_redirects=False) or an empty answer is
+                # no page a browser would show.
+                self._record_url(current_url, content_type)
             # Mark host 200-capable (non-empty 2xx body) so a later empty 200
             # is treated as an identity-hot signal worth a rotation.
             if 200 <= status < 300 and body and body.strip():

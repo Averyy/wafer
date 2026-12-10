@@ -139,6 +139,98 @@ class TestRefererChain:
         ]
 
     @patch("time.sleep")
+    def test_a_hop_trims_from_what_the_last_hop_sent(self, mock_sleep):
+        # Once cut to an origin for another host, it stays cut on the way back.
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session([
+            MockResponse(200, headers=html, body="page"),
+            MockResponse(302, headers={"location": "https://sso.example/login"}),
+            MockResponse(302, headers={"location": "https://example.com/final"}),
+            MockResponse(200, headers=html, body="final"),
+        ])
+        session.get("https://example.com/page?secret=1")
+        session.get("https://example.com/go")
+        referers = [kw["headers"].get("Referer") for _, _, kw in mock.request_log]
+        assert referers[-2:] == ["https://example.com/", "https://example.com/"]
+
+    def test_a_session_referer_on_a_hop_matches_its_sec_fetch_site(self):
+        # The session's Referer sat on the wreq client, where a hop could not
+        # leave it out; the hop then sent it beside Sec-Fetch-Site: none.
+        # Here the hop also drops from https to http, so it sends no Referer
+        # and stays cross-site, as Chrome does.
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Target(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(
+                    (self.headers.get("Referer"), self.headers.get("Sec-Fetch-Site"))
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        target = HTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+
+        class Start(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://localhost:{target.server_address[1]}/b"
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        start = HTTPServer(("127.0.0.1", 0), Start)
+        threading.Thread(target=start.serve_forever, daemon=True).start()
+        try:
+            session = SyncSession(
+                max_retries=0,
+                headers={
+                    "Accept": "text/html",
+                    "Accept-Language": "en",
+                    "Accept-Encoding": "gzip",
+                    "Referer": "https://search.example/",
+                },
+            )
+            session.get(f"http://127.0.0.1:{start.server_address[1]}/a")
+        finally:
+            start.shutdown()
+            target.shutdown()
+        assert seen == [(None, "cross-site")]
+
+    @patch("time.sleep")
+    def test_an_empty_or_redirect_answer_is_no_referer(self, mock_sleep):
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [
+                MockResponse(200, headers=html, body="page"),
+                MockResponse(204),
+                MockResponse(302, headers={"location": "/elsewhere"}),
+                MockResponse(200, headers=html, body="next"),
+            ],
+            follow_redirects=False,
+        )
+        session.get("https://example.com/page")
+        session.get("https://example.com/beacon")
+        session.get("https://example.com/moved")
+        session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"].get("Referer") == "https://example.com/page"
+
+    @patch("time.sleep")
     def test_the_log_names_the_referer_actually_sent(self, mock_sleep, caplog):
         html = {"content-type": "text/html"}
         session, mock = make_sync_session([

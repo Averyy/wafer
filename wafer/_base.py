@@ -134,7 +134,46 @@ _BROWSER_OUTCOMES = ("refused", "cleared", "failed")
 
 # Per-request kwargs wreq turns into credentials on the request (see
 # _drop_redirect_credentials).
-_REDIRECT_CREDENTIAL_KWARGS = ("auth", "bearer_auth", "basic_auth", "cookies")
+_REDIRECT_CREDENTIAL_KWARGS = (
+    "auth",
+    "bearer_auth",
+    "basic_auth",
+    "cookies",
+    # wreq re-applies query= on every hop it is passed to; an api_key there
+    # must not ride to another host either.
+    "query",
+)
+# Headers that carry credentials. The session's own are kept off the wreq
+# client (it can only add headers per request, never remove one), so a
+# redirect that leaves their host can leave them out.
+_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+# Headers the session's own values go per request for: the credentials, and
+# a session Referer, which a redirect hop must be able to trim or leave out.
+_PER_REQUEST_SESSION_HEADERS = _CREDENTIAL_HEADERS | {"referer"}
+_FETCH_SITE_RANK = {"same-origin": 0, "same-site": 1, "cross-site": 2}
+
+
+def _credential_kwarg_headers(kwargs: dict) -> dict[str, str]:
+    """The headers wreq makes of ``auth=``, ``bearer_auth=``, ``basic_auth=``
+    and ``cookies=``, for the transports that are not wreq (native TLS, Opera
+    Mini), which otherwise sent the request without them."""
+    headers: dict[str, str] = {}
+    if kwargs.get("auth"):
+        headers["Authorization"] = str(kwargs["auth"])
+    if kwargs.get("bearer_auth"):
+        headers["Authorization"] = f"Bearer {kwargs['bearer_auth']}"
+    if kwargs.get("basic_auth"):
+        user, password = kwargs["basic_auth"]
+        pair = f"{user}:{'' if password is None else password}".encode()
+        headers["Authorization"] = "Basic " + base64.b64encode(pair).decode("ascii")
+    cookies = kwargs.get("cookies")
+    if cookies:
+        headers["Cookie"] = (
+            cookies
+            if isinstance(cookies, str)
+            else "; ".join(f"{k}={v}" for k, v in cookies.items())
+        )
+    return headers
 
 
 def _is_page_content_type(content_type: str) -> bool:
@@ -740,6 +779,40 @@ if _SYSTEM_CERT_STORE:
 else:
     logger.debug("No system CA store found; using wreq defaults")
 
+
+
+def _system_ssl_context():
+    """An OpenSSL client context trusting the roots wreq is given.
+
+    The native-TLS and Opera Mini transports used ssl.create_default_context,
+    which reads OpenSSL's own bundle (/etc/ssl/cert.pem on macOS) and so still
+    trusted the roots _without_distrusted_roots leaves out. Roots load one at
+    a time: a single root OpenSSL refuses must not empty the store. Without a
+    system stack (Windows) it is the default context.
+    """
+    import ssl
+
+    if not _SYSTEM_CERT_PEMS or not _PEM_CERT_RE.search(_SYSTEM_CERT_PEMS):
+        return ssl.create_default_context()
+    try:
+        return ssl.create_default_context(
+            cadata=_SYSTEM_CERT_PEMS.decode("ascii", "replace")
+        )
+    except (ssl.SSLError, ValueError):
+        pass
+    context = None
+    for block in _PEM_CERT_RE.finditer(_SYSTEM_CERT_PEMS):
+        pem = block.group(0).decode("ascii", "replace")
+        try:
+            if context is None:
+                context = ssl.create_default_context(cadata=pem)
+            else:
+                context.load_verify_locations(cadata=pem)
+        except (ssl.SSLError, ValueError):
+            continue
+    return context or ssl.create_default_context()
+
+
 # Default to newest Chrome emulation profile
 DEFAULT_EMULATION = Emulation.Chrome154
 
@@ -880,16 +953,32 @@ def _is_challengeable_content_type(content_type: str) -> bool:
     ct = content_type.lower().split(";")[0].strip()
     if not ct:
         return True  # Unknown - assume HTML (conservative)
-    # Explicit non-HTML text types that should NOT trigger challenge solving
-    if ct in (
-        "application/json",
-        "application/xml",
-        "text/xml",
-        "text/plain",
-        "text/csv",
-    ):
+    if ct == "application/xhtml+xml":
+        return True
+    # Types a browser never renders as a page of its own: data, source,
+    # styles and documents served as text. Markdown is how raw docs and
+    # llms.txt-style endpoints arrive, and its code samples carry raw challenge
+    # markup that would otherwise be read as a challenge (issue #4's class).
+    if ct in _NON_PAGE_CONTENT_TYPES or ct.endswith(("+json", "+xml")):
         return False
     return True
+
+
+_NON_PAGE_CONTENT_TYPES = frozenset({
+    "application/json",
+    "application/xml",
+    "text/xml",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "text/x-markdown",
+    "text/css",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "text/ecmascript",
+})
 
 
 def _decode_headers(header_map) -> dict[str, str]:
@@ -1038,6 +1127,36 @@ def _canonicalize_url_host(url: str) -> str:
     if canon == host:
         return url
     return parsed._replace(netloc=f"{userinfo}{canon}{portpart}").geturl()
+
+
+_WHATWG_STRIPPED = str.maketrans("", "", "\t\n\r")
+
+
+def _whatwg_url(url: str) -> str:
+    """*url* as wreq (a WHATWG URL parser) reads it, for http(s) and relative URLs.
+
+    WHATWG drops ASCII tab and newline anywhere and treats "\\" as "/" before
+    the query for http(s). Python's urlparse does neither, so for
+    ``http://evil\\@trusted/`` it named the host ``trusted`` while wreq
+    connected to ``evil``: a redirect carried credentials to it, and a
+    resolve= pin was looked up for the wrong host (2026-12-09 review). Every
+    host decision is made on this form, and this form is what wreq is given.
+    Other schemes are returned unchanged.
+    """
+    if not isinstance(url, str):
+        return url
+    head = url.lstrip()[:8].lower()
+    scheme_end = head.find(":")
+    if scheme_end > 0 and head[:scheme_end] not in ("http", "https"):
+        if head[:scheme_end].isalpha():
+            return url
+    url = url.translate(_WHATWG_STRIPPED)
+    cut = len(url)
+    for mark in ("?", "#"):
+        index = url.find(mark)
+        if index != -1:
+            cut = min(cut, index)
+    return url[:cut].replace("\\", "/") + url[cut:]
 
 
 def _check_request_url(url) -> None:
@@ -1283,6 +1402,9 @@ class BaseSession:
 
         # Referer chain tracking: last URL fetched per hostname
         self._last_url: dict[str, str] = {}
+        # Every host a request was answered from, pages or not (host-only
+        # cookie attribution); _last_url holds only pages, for the Referer.
+        self._requested_hosts: dict[str, None] = {}
 
         # Hosts that have served a NON-EMPTY 200 this session ("200-capable").
         # An empty 200 from such a host is bell's primary "this identity is
@@ -2089,7 +2211,22 @@ class BaseSession:
         removes it from the wire, except for a header wreq's own navigation
         set supplies outside embed mode, which then keeps wreq's value.
         """
-        return {k: v for k, v in self._client_headers.items() if v != ""}
+        return {
+            k: v
+            for k, v in self._client_headers.items()
+            if v != "" and k.lower() not in _PER_REQUEST_SESSION_HEADERS
+        }
+
+    def _session_per_request_headers(self, drop_credentials: bool) -> dict[str, str]:
+        """The session's own credentials (unless a redirect left their origin)
+        and Referer, which go per request (see _wire_client_headers)."""
+        return {
+            k: v
+            for k, v in self._client_headers.items()
+            if v != ""
+            and k.lower() in _PER_REQUEST_SESSION_HEADERS
+            and not (drop_credentials and k.lower() in _CREDENTIAL_HEADERS)
+        }
 
     @staticmethod
     def _set_default(headers: dict[str, str], name: str, value: str) -> None:
@@ -2256,6 +2393,8 @@ class BaseSession:
         url: str,
         extra: dict[str, str] | None = None,
         method: str = "GET",
+        drop_credentials: bool = False,
+        chain_fetch_site: str | None = None,
     ) -> dict[str, str]:
         """Build per-request headers as a delta over client-level headers.
 
@@ -2278,13 +2417,19 @@ class BaseSession:
         # overrides -- returning the full identity here would duplicate
         # every header at both client and request level.
         if self._profile in (Profile.OPERA_MINI, Profile.DART):
-            return dict(extra) if extra else {}
+            out = self._session_per_request_headers(drop_credentials)
+            out.update(extra or {})
+            return {k: v for k, v in out.items() if v != ""}
 
         # Use cached client-level headers (refreshed on rotation/rebuild)
         client_headers = self._client_headers
 
         # Full merged headers (same logic as before)
         merged = dict(client_headers)
+        if drop_credentials:
+            # A redirect left the host the session's credentials are for.
+            for name in [k for k in merged if k.lower() in _CREDENTIAL_HEADERS]:
+                del merged[name]
         auto_referer: str | None = None
 
         parsed = urlparse(url)
@@ -2350,7 +2495,9 @@ class BaseSession:
             )
         else:
             # Normal referer chain: auto-set from last URL on same hostname
-            if "Referer" not in merged and domain in self._last_url:
+            if domain in self._last_url and not any(
+                k.lower() == "referer" for k in merged
+            ):
                 merged["Referer"] = auto_referer = self._last_url[domain]
             if self._is_chromium_navigation():
                 # High-entropy hints only to an origin that asked for them
@@ -2403,14 +2550,19 @@ class BaseSession:
                 )
 
         if not self._embed:
-            self._align_sec_fetch_site(merged, url, extra)
+            self._align_sec_fetch_site(merged, url, extra, chain_fetch_site)
 
         # Return only the delta: headers not already at client level, or with
         # a different value (e.g. user per-request override). The client-level
         # comparison is also case-insensitive, so an override that differs
         # only in casing is not re-sent alongside the client's own copy.
         # Strip empty-string values (suppression mechanism).
-        folded_client = {k.lower(): (k, v) for k, v in client_headers.items()}
+        # Compared against what is on the wreq client: the session's
+        # credentials are not (see _wire_client_headers), so they always go
+        # per request, where a redirect can leave them out.
+        folded_client = {
+            k.lower(): (k, v) for k, v in self._wire_client_headers().items()
+        }
         delta = {}
         for k, v in merged.items():
             if v == "":
@@ -2540,7 +2692,11 @@ class BaseSession:
         return headers, options
 
     def _align_sec_fetch_site(
-        self, merged: dict[str, str], url: str, extra: dict[str, str] | None
+        self,
+        merged: dict[str, str],
+        url: str,
+        extra: dict[str, str] | None,
+        chain_fetch_site: str | None = None,
     ) -> None:
         """Make a navigation's Sec-Fetch-Site agree with its Referer.
 
@@ -2556,6 +2712,14 @@ class BaseSession:
         if self._user_headers and any(
             k.lower() == "sec-fetch-site" for k in self.headers
         ):
+            return
+        if chain_fetch_site is not None:
+            # A redirect hop: the relation of the chain's initiator page to
+            # every URL in the chain (Fetch), whatever Referer the hop carries
+            # after trimming, which may be none.
+            if self._navigation_sends_sec_fetch(merged):
+                key = next((k for k in merged if k.lower() == "sec-fetch-site"), None)
+                merged[key or "Sec-Fetch-Site"] = chain_fetch_site
             return
         referer = next(
             (v for k, v in merged.items() if k.lower() == "referer" and v), None
@@ -2581,6 +2745,10 @@ class BaseSession:
             or repr(current).endswith("16_5")
         )
 
+    def _record_response_url(self, url: str, response) -> None:
+        """``_record_url`` for a response wafer returns (a browser's page)."""
+        self._record_url(url, (response.headers or {}).get("content-type", ""))
+
     def _record_url(self, url: str, content_type: str | None = None) -> None:
         """Record a page as the Referer of the session's next request to its host.
 
@@ -2593,11 +2761,13 @@ class BaseSession:
         None means the caller knows the URL is a page (a rendered document, a
         homepage visited on purpose); an empty one is taken as a page too.
         """
+        domain = urlparse(url).hostname
+        if not domain:
+            return
+        self._requested_hosts[domain] = None
         if content_type is not None and not _is_page_content_type(content_type):
             return
-        domain = urlparse(url).hostname
-        if domain:
-            self._last_url[domain] = url
+        self._last_url[domain] = url
 
     def _record_failure(self, domain: str) -> bool:
         """Record a 403/429 failure for a hostname.
@@ -2917,6 +3087,26 @@ class BaseSession:
         new_host = urlparse(new_url).hostname or ""
         return old_host != new_host
 
+    def _wire_url(self, url: str) -> str:
+        """The request URL as wreq reads it (see ``_whatwg_url``).
+
+        On a resolve= session a URL whose host reads differently to Python's
+        urlparse is refused: a caller's SSRF check that vetted the urlparse
+        host would otherwise send the request somewhere else, past its pin.
+        """
+        wire = _whatwg_url(url)
+        if self._resolve and wire != url:
+            try:
+                before, after = urlparse(url).hostname, urlparse(wire).hostname
+            except ValueError:
+                before, after = None, ""
+            if before != after:
+                raise ValueError(
+                    f"{url!r} names host {after!r} to an HTTP client but "
+                    f"{before!r} to urllib.parse; refused on a resolve= session"
+                )
+        return wire
+
     @staticmethod
     def _redirect_referer(original: str, new_url: str) -> str:
         """The Referer a redirect hop sends, given the first request's.
@@ -2944,20 +3134,68 @@ class BaseSession:
 
         if origin(ref) == origin(new):
             return original
-        return f"{ref.scheme}://{ref.netloc.rsplit('@', 1)[-1]}/"
+        # The origin as a browser serializes it: lowercase, no userinfo, no
+        # default port.
+        scheme, host, port = origin(ref)
+        default = 443 if scheme == "https" else 80 if scheme == "http" else None
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{scheme}://{host}/" if port in (None, default) else f"{scheme}://{host}:{port}/"
+
+    @staticmethod
+    def _sent_referer(request_headers: dict[str, str]) -> str:
+        """The Referer a request went out with (always per request)."""
+        for name, value in request_headers.items():
+            if name.lower() == "referer":
+                return value
+        return ""
+
+    def _chain_fetch_site(
+        self, initiator: str, urls: tuple[str, ...], current: str | None
+    ) -> str:
+        """Sec-Fetch-Site for a redirect hop: the worst relation between the
+        chain's initiator page and any URL the chain has visited."""
+        worst = current
+        for url in urls:
+            relation = self._sec_fetch_relation(initiator, url)
+            rank = _FETCH_SITE_RANK.get(relation, 2)
+            if worst is None or rank > _FETCH_SITE_RANK.get(worst, 2):
+                worst = relation
+        return worst or "cross-site"
 
     @staticmethod
     def _redirect_drops_credentials(old_url: str, new_url: str) -> bool:
         """True when credentials the caller gave must not follow a redirect.
 
-        They stay with the host they were given to, and never go from https
-        down to http, where they would cross the network in cleartext (as
-        requests does for Authorization).
+        They stay with the origin they were given to: not another host, not
+        another port (a different service on a shared host), and never from
+        https down to http, where they would cross the network in cleartext.
+        An http to https upgrade on the default ports keeps them, as requests
+        does.
         """
         old, new = urlparse(old_url), urlparse(new_url)
         if (old.hostname or "") != (new.hostname or ""):
             return True
-        return old.scheme.lower() == "https" and new.scheme.lower() == "http"
+        old_scheme, new_scheme = old.scheme.lower(), new.scheme.lower()
+        if old_scheme == "https" and new_scheme == "http":
+            return True
+        try:
+            old_port, new_port = old.port, new.port
+        except ValueError:
+            return True
+        defaults = {"http": 80, "https": 443}
+        old_port = old_port or defaults.get(old_scheme)
+        new_port = new_port or defaults.get(new_scheme)
+        if old_port == new_port:
+            return False
+        # The one port change that stays: http upgraded to https on the
+        # default ports, as requests allows.
+        return not (
+            old_scheme == "http"
+            and new_scheme == "https"
+            and old_port == 80
+            and new_port == 443
+        )
 
     @classmethod
     def _drop_redirect_credentials(cls, kwargs: dict) -> None:
@@ -2992,7 +3230,7 @@ class BaseSession:
             return None
         drop = set()
         if drop_credentials:
-            drop.update(("authorization", "cookie"))
+            drop.update(_CREDENTIAL_HEADERS)
         if method_changed:
             drop.update(("content-type", "content-length"))
         if not drop:
@@ -3018,7 +3256,7 @@ class BaseSession:
         host, a port that is not a number or is out of range), which Fetch
         treats as a network error.
         """
-        location = location.strip()
+        location = _whatwg_url(location.strip())
         if location.startswith("//"):
             # Protocol-relative: inherit scheme from base URL
             scheme = urlparse(base_url).scheme or "https"
@@ -3906,20 +4144,30 @@ class BaseSession:
             },
         }
 
-    def _caller_headers(self, extra_headers=None) -> dict[str, str]:
+    def _caller_headers(
+        self, extra_headers=None, drop_credentials: bool = False
+    ) -> dict[str, str]:
         """The headers the caller set for a request: its session ``headers=``
         (when it passed any) under its per-request ones, matched by name
-        without regard to case. wafer's own defaults are not included."""
+        without regard to case. wafer's own defaults are not included, nor
+        the session's credentials once a redirect has left their host."""
         merged: dict[str, tuple[str, str]] = {}
         if self._user_headers:
             for name, value in (self.headers or {}).items():
+                if drop_credentials and str(name).lower() in _CREDENTIAL_HEADERS:
+                    continue
                 merged[str(name).lower()] = (str(name), str(value))
         for name, value in (extra_headers or {}).items():
             merged[str(name).lower()] = (str(name), str(value))
         return dict(merged.values())
 
     def _browser_replay(
-        self, method, kwargs, headers=None, redirects_followed: int = 0
+        self,
+        method,
+        kwargs,
+        headers=None,
+        redirects_followed: int = 0,
+        drop_credentials: bool = False,
     ) -> dict:
         """Replay descriptor (method/body/content-type) for an in-page XHR.
 
@@ -3948,7 +4196,7 @@ class BaseSession:
             "body_b64": base64.b64encode(body).decode("ascii") if body else None,
             "content_type": content_type,
             "body_unavailable": kwargs.get("multipart") is not None,
-            "headers": self._caller_headers(headers),
+            "headers": self._caller_headers(headers, drop_credentials),
             "follow_redirects": bool(self.follow_redirects),
             "max_redirects": self.max_redirects,
             "redirects_left": max(0, self.max_redirects - redirects_followed),
@@ -4032,6 +4280,9 @@ class BaseSession:
             "User-Agent": self._native_user_agent(extra_headers),
             "Accept": "*/*",
         }
+        credentials = _credential_kwarg_headers(kwargs)
+        if "Authorization" in credentials:
+            headers["Authorization"] = credentials["Authorization"]
         if extra_headers:
             headers.update(extra_headers)
         headers = sanitize_headers(headers)
@@ -4807,7 +5058,7 @@ class BaseSession:
         for h in [d for (_, d, _), only in self._cookie_scopes.items() if only]:
             if h not in hosts:
                 hosts.append(h)
-        hosts += [h for h in self._last_url if h not in hosts]
+        hosts += [h for h in self._requested_hosts if h not in hosts]
         summary = []
         for cookie in cookies[:32]:
             try:
@@ -4902,6 +5153,10 @@ class BaseSession:
         pinned: the route must not connect anywhere real DNS chose.
         """
         if not self._reddit_app_enabled:
+            return None
+        if kwargs.get("proxy") is not None:
+            # The app route's clients never read a per-request proxy=; the web
+            # path through wreq does.
             return None
         verb = method.upper() if isinstance(method, str) else method
         if verb in ("POST", Method.POST):
@@ -5312,7 +5567,7 @@ class BaseSession:
         # hosts this session could have been given them by.
         reddit_hosts = {urlparse(REDDIT_SOLVE_ORIGIN).hostname or ""} | {
             h
-            for h in self._last_url
+            for h in self._requested_hosts
             if h == "reddit.com" or h.endswith(".reddit.com")
         }
         names = set()

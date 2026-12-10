@@ -205,3 +205,21 @@ class TestBlockRedirect:
     def test_other_redirects_are_not(self, location):
         headers = {"location": location}
         assert detect_challenge(302, headers, "") is None
+
+    def test_a_text_plain_hop_is_flagged_through_a_session(self):
+        # The loop judged a body only for page content types, so the
+        # text/plain hop came back as a plain 307.
+        location = self._WALMART
+        session, client = make_sync_session(
+            [
+                MockResponse(
+                    307,
+                    {"location": location, "content-type": "text/plain"},
+                    "blocked - redirecting",
+                )
+            ],
+            follow_redirects=False,
+            max_rotations=0,
+        )
+        response = session.get("https://www.walmart.ca/en/browse/grocery?page=2")
+        assert response.challenge_type == "perimeterx"

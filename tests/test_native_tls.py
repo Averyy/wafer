@@ -252,6 +252,22 @@ async def test_async_sticky_skips_wreq():
     assert len(session._native_tls.calls) == 1
 
 
+def test_a_per_request_proxy_goes_through_wreq_even_on_a_sticky_host():
+    # The native transport never reads proxy=, so it would have sent the
+    # request from the real address while the caller believed it proxied.
+    from wreq import Proxy
+
+    session, client = make_sync_session([MockResponse(200, body="ok")])
+    session._native_tls_domains.add("api2.realtor.ca")
+    session._native_tls = FakeNativeTransport([JSON_OK])
+
+    resp = session.get(URL, headers=HDRS, proxy=Proxy.all("http://127.0.0.1:9"))
+
+    assert resp.status_code == 200
+    assert session._native_tls.calls == []
+    assert client.request_count == 1
+
+
 @pytest.mark.asyncio
 async def test_async_native_challenge_does_not_pin():
     session, client = make_async_session([_imperva_403()], max_rotations=0)

@@ -1136,6 +1136,37 @@ class TestSyncBrowserSolveIntegration:
             "https://www.example.com/category", "akamai", timeout=5
         )
 
+    def test_a_tmd_page_with_no_challenge_earned_nothing(self):
+        # The page passed through without a challenge, so no x5sec was
+        # minted; True would send the caller back to the punish page.
+        mock_solver = MockBrowserSolver(
+            result=SolveResult(
+                cookies=[
+                    {
+                        "name": "cna",
+                        "value": "x",
+                        "domain": ".example.com",
+                        "path": "/",
+                        "expires": time.time() + 3600,
+                    }
+                ],
+                user_agent="Chrome/150.0.0.0",
+                response=CapturedResponse(
+                    url="https://www.example.com/item",
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    body=b"<html><body>" + b"item " * 300 + b"</body></html>",
+                ),
+                challenge_absent=True,
+            )
+        )
+        session, _ = make_sync_session(
+            [MockResponse(200)], browser_solver=mock_solver, use_cookie_jar=True
+        )
+        assert not session.browser_solve_challenge(
+            "https://www.example.com/item", "tmd", timeout=5
+        )
+
     def test_browser_solve_challenge_rejects_unknown_type(self):
         session, _ = make_sync_session(
             [MockResponse(200)], browser_solver=MockBrowserSolver()
@@ -7086,6 +7117,40 @@ class TestPostSolvePassthroughLanding:
         assert result.response is not None
         assert result.response.body == self._HTML.encode("utf-8")
 
+    def test_a_challenge_still_on_screen_is_not_passed_through(self):
+        # The network document is the interstitial and so is the page: the
+        # solve has not cleared it yet, so neither is content.
+        url = "https://www.nordstrom.com/"
+        interstitial = (
+            "<!doctype html><html><head><title></title></head><body>"
+            "<script>window['istlWasHere'] = true;" + "var a={};" * 2000
+            + "</script></body></html>"
+        )
+        self._HTML, saved = interstitial, self._HTML
+        # Each poll waits a second; a fake clock runs the 5 s window at once.
+        clock = [time.monotonic()]
+
+        def tick(seconds=0):
+            clock[0] += max(seconds, 0.25)
+
+        try:
+            with (
+                patch("wafer.browser._solver.idle", side_effect=tick),
+                patch(
+                    "wafer.browser._solver.time.monotonic",
+                    side_effect=lambda: clock[0],
+                ),
+            ):
+                result = self._solve(
+                    url,
+                    url,
+                    documents=[(url, 200, interstitial.encode())],
+                    challenge_type="shape",
+                )
+        finally:
+            self._HTML = saved
+        assert result.response is None
+
     def test_passthrough_falls_back_to_dom_when_body_fails(self):
         url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
         result = self._solve(
@@ -7326,6 +7391,15 @@ class TestSolvePerimeterx:
 # ---------------------------------------------------------------------------
 
 
+# The interstitial's DOM as the browser holds it while Shape's VM runs: an
+# empty title and one script whose first statement is the marker.
+_SHAPE_DOM = (
+    "<html><head><title></title></head><body>"
+    "<script>window['istlWasHere'] = true; (function(D,y){var A={};})();</script>"
+    "</body></html>"
+)
+
+
 class TestWaitForShape:
     @patch("time.sleep")
     @patch("time.monotonic")
@@ -7334,14 +7408,13 @@ class TestWaitForShape:
 
         page = MagicMock()
         solver = MagicMock()
-        # First call: challenge present, second: gone
-        page.content.side_effect = [
-            "<html>istlWasHere challenge</html>",
-            "<html>Real content</html>",
-        ]
+        page.url = "https://www.example.com/"
+        page.content.side_effect = [_SHAPE_DOM, "<html>Real content</html>"]
         mock_mono.side_effect = [0.0, 1.0, 3.0]
 
         assert wait_for_shape(solver, page, 10000) is True
+        # The first read was the interstitial, so it kept waiting.
+        assert page.content.call_count == 2
 
     @patch("time.sleep")
     @patch("time.monotonic")
@@ -7354,12 +7427,13 @@ class TestWaitForShape:
         page.url = "https://example.com/docs/shape"
         prose = "<p>" + "How the interstitial works and what it checks. " * 40 + "</p>"
         page.content.side_effect = [
-            "<html><head></head><body><script>window['istlWasHere']=true;</script></body></html>",
+            _SHAPE_DOM,
             f"<html><body>{prose}<code>istlWasHere</code></body></html>",
         ]
         mock_mono.side_effect = [0.0, 1.0, 3.0]
 
         assert wait_for_shape(solver, page, 10000) is True
+        assert page.content.call_count == 2
 
     @patch("time.sleep")
     @patch("time.monotonic")
@@ -7368,26 +7442,25 @@ class TestWaitForShape:
 
         page = MagicMock()
         solver = MagicMock()
-        page.content.return_value = "<html>istlWasHere still here</html>"
+        page.content.return_value = _SHAPE_DOM
         mock_mono.side_effect = [0.0, 5.0, 15.0]
 
         assert wait_for_shape(solver, page, 10000) is False
 
     @patch("time.sleep")
     @patch("time.monotonic")
-    def test_case_insensitive(self, mock_mono, mock_sleep):
+    def test_an_apg_loader_alone_is_still_the_interstitial(self, mock_mono, mock_sleep):
         from wafer.browser._shape import wait_for_shape
 
         page = MagicMock()
         solver = MagicMock()
-        # Mixed case should still be detected
-        page.content.side_effect = [
-            "<html>IstlWasHere</html>",
-            "<html>Normal page</html>",
-        ]
-        mock_mono.side_effect = [0.0, 1.0, 3.0]
+        page.content.return_value = (
+            '<html><head></head><body><script src="/_imp_apg_r_/js/x.js"></script>'
+            "</body></html>"
+        )
+        mock_mono.side_effect = [0.0, 5.0, 15.0]
 
-        assert wait_for_shape(solver, page, 10000) is True
+        assert wait_for_shape(solver, page, 10000) is False
 
 
 # ---------------------------------------------------------------------------

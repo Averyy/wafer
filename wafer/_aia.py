@@ -570,12 +570,19 @@ def _fetch_certificate(
         # Same rule as the probe: the fetch is wafer traffic and must leave
         # by the operator's egress path, not around it. The proxy resolves
         # and enforces policy from there, so wafer does not also pin.
+        # Always the proxy: urllib's own handler goes direct for a host
+        # NO_PROXY lists, which skips both the proxy and the address check.
+        from wafer._opera_mini import _SessionProxyHandler
+
         handlers.append(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            _SessionProxyHandler({"http": proxy_url, "https": proxy_url})
         )
     else:
         # Validate and dial in one step, so the address that was checked is
         # the address that is used -- for redirects as well as the first URL.
+        # No environment or OS proxy either: build_opener would otherwise add
+        # one, and the check would then see the proxy, not the issuer host.
+        handlers.append(urllib.request.ProxyHandler({}))
         handlers.append(
             _GuardedHTTPHandler(
                 _guarded_connection_factory(http.client.HTTPConnection, 80)

@@ -46,3 +46,16 @@ def test_distrusted_root_is_dropped_and_the_rest_kept():
     assert filtered.count(b"BEGIN CERTIFICATE") == 1
     assert other.strip() in filtered
     assert _without_distrusted_roots(other) is other
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs the macOS roots")
+def test_the_openssl_transports_trust_the_same_filtered_roots():
+    # Native TLS and Opera Mini read OpenSSL's own bundle before, which
+    # still carried the root.
+    from wafer._native_tls import NativeTLSTransport
+    from wafer._opera_mini import OperaMiniIdentity
+
+    for context in (NativeTLSTransport()._ctx, OperaMiniIdentity()._ssl_ctx):
+        subjects = [str(cert.get("subject")) for cert in context.get_ca_certs()]
+        assert subjects
+        assert not any("emSign ECC Root CA - G3" in s for s in subjects)

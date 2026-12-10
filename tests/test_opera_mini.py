@@ -585,3 +585,47 @@ class TestOperaMiniProxy:
 
         with pytest.raises(ValueError, match="http:// proxies"):
             SyncSession(profile=Profile.OPERA_MINI, proxy="socks5://127.0.0.1:1080")
+
+
+class TestOperaMiniTransportLimits:
+    def test_a_file_url_is_refused(self):
+        from wafer import SyncSession
+        from wafer._errors import ConnectionFailed
+
+        with pytest.raises(ConnectionFailed):
+            SyncSession(profile=Profile.OPERA_MINI).get("file:///etc/hosts")
+
+    def test_the_session_proxy_ignores_no_proxy(self, monkeypatch):
+        # urllib skips its proxy for any host NO_PROXY lists; the request then
+        # left from the real address.
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        monkeypatch.setenv("NO_PROXY", "target.invalid")
+        try:
+            s = SyncSession(
+                profile=Profile.OPERA_MINI,
+                proxy=f"http://127.0.0.1:{srv.server_address[1]}",
+            )
+            resp = s.get("http://target.invalid/page")
+        finally:
+            srv.shutdown()
+        assert resp.status_code == 200
+        assert seen == ["http://target.invalid/page"]

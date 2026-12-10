@@ -30,7 +30,6 @@ import http.client
 import io
 import logging
 import socket
-import ssl
 import time
 import zlib
 from http.cookiejar import Cookie, CookieJar
@@ -203,7 +202,9 @@ class NativeTLSTransport:
         resolve: dict[str, list[str]] | None = None,
         extra_ca_pems: list[bytes] | None = None,
     ):
-        self._ctx = ssl.create_default_context()
+        from wafer._base import _system_ssl_context
+
+        self._ctx = _system_ssl_context()
         if extra_ca_pems:
             # Intermediates the session already proved are signed by a root in
             # the trust store (see wafer/_aia.py). Without these, a host whose
@@ -288,8 +289,11 @@ class NativeTLSTransport:
         body: bytes | None = None,
         timeout: float = 30.0,
         max_size: int | None = None,
+        cookie: str | None = None,
     ) -> tuple[int, dict[str, str], bytes, str, list[str]]:
         """Send a request via http.client.
+
+        *cookie* is the caller's own ``cookies=``, sent beside the jar's.
 
         Returns ``(status, headers, body, url, set_cookies)`` where
         ``set_cookies`` is the final response's individual Set-Cookie
@@ -329,7 +333,13 @@ class NativeTLSTransport:
                 raise WaferTimeout(url, timeout)
             requested = url
             status, resp_headers, raw, set_cookies = self._send(
-                method, requested, headers, body, hop_timeout, max_size
+                method,
+                requested,
+                headers,
+                body,
+                hop_timeout,
+                max_size,
+                **({"caller_cookie": cookie} if cookie else {}),
             )
             if (
                 self._follow_redirects
@@ -337,6 +347,16 @@ class NativeTLSTransport:
                 and resp_headers.get("location")
             ):
                 url = urljoin(requested, resp_headers["location"])
+                from wafer._base import BaseSession
+
+                if BaseSession._redirect_drops_credentials(requested, url):
+                    # As on the wreq path: credentials stay with their origin.
+                    headers = {
+                        k: v
+                        for k, v in headers.items()
+                        if k.lower() not in ("authorization", "proxy-authorization")
+                    }
+                    cookie = None
                 # 301/302/303 turn a non-GET into a GET and drop the body
                 # (per the Fetch spec / what browsers and curl do).
                 if status in (301, 302, 303) and method not in ("GET", "HEAD"):
@@ -363,6 +383,7 @@ class NativeTLSTransport:
         body: bytes | None,
         timeout: float,
         max_size: int | None = None,
+        caller_cookie: str | None = None,
     ) -> tuple[int, dict[str, str], bytes, list[str]]:
         from wafer._errors import (
             ConnectionFailed,
@@ -382,7 +403,9 @@ class NativeTLSTransport:
         # Compute the Cookie header from the jar (browser-like replay).
         cookie_req = _CookieRequest(url)
         self._jar.add_cookie_header(cookie_req)
-        cookie_header = cookie_req.get_header("Cookie")
+        cookie_header = "; ".join(
+            c for c in (cookie_req.get_header("Cookie"), caller_cookie) if c
+        )
 
         secure = parsed.scheme == "https"
         conn_cls = (

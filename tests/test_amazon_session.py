@@ -89,6 +89,17 @@ class TestWarmUp:
         # The replay navigates on from the homepage.
         assert client.request_log[-1][2]["headers"]["Referer"] == HOME
 
+    def test_the_replay_after_a_redirect_still_comes_from_the_homepage(self):
+        # A redirect before the error page used to leave its hop Referer in
+        # force, so the replay no longer said it came from the homepage.
+        hop = MockResponse(301, {"location": SEARCH}, "")
+        session, client = make_sync_session(
+            [hop, _refusal(), _home(), _results()], max_retries=0
+        )
+        response = session.get("https://www.amazon.ca/s?k=usb")
+        assert response.status_code == 200
+        assert client.request_log[-1][2]["headers"]["Referer"] == HOME
+
     def test_homepage_behind_aws_waf_goes_to_the_browser(self):
         session, client = make_sync_session(
             [_refusal(), _waf_home(), _results()],

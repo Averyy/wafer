@@ -467,6 +467,7 @@ def make_sync_session(responses, **session_kwargs):
     session._brave_state = {}
     session._domain_failures = {}
     session._last_url = {}
+    session._requested_hosts = {}
     session._body_capable_domains = set()
     embed_origin = session_kwargs.get("embed_origin", None)
     embed = session_kwargs.get("embed", None)
@@ -593,6 +594,7 @@ def make_async_session(responses, **session_kwargs):
     session._brave_state = {}
     session._domain_failures = {}
     session._last_url = {}
+    session._requested_hosts = {}
     session._body_capable_domains = set()
     embed_origin = session_kwargs.get("embed_origin", None)
     embed = session_kwargs.get("embed", None)

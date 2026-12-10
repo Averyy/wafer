@@ -154,7 +154,9 @@ SyncSession(
     # Session-only: a per-request resolve= is silently ignored, and a
     # per-request proxy= on such a session raises ValueError. Environment and
     # OS proxy settings (HTTPS_PROXY etc.) are not used while it is set;
-    # without it they are.
+    # without it they are. A URL whose host a browser and urllib.parse read
+    # differently (a backslash before the host, http://a\@b/) raises
+    # ValueError on such a session.
     resolve: dict[str, list[str]] | None = None,
 
     reddit_app: bool = True,  # Reddit JSON via the app API (see "Reddit")
@@ -628,8 +630,10 @@ raises. Retry, rate limiting, cookies, redirects and proxy work.
 Opera Mini data-saving mode, for server-rendered variants of pages. GET only
 (`ValueError` otherwise). No challenge detection, retry, browser solving or
 Reddit app route. Rate limiting, redirect settings and `resolve=` apply.
-`proxy=` must be `http://` (any other scheme raises `ValueError`). Google
-Search rejects it.
+`proxy=` must be `http://` (any other scheme raises `ValueError`) and is used
+for every host, NO_PROXY included. Only http(s) URLs (`ConnectionFailed`
+otherwise; redirects to other schemes are not followed). Google Search
+rejects it.
 
 ### Google web search
 
@@ -648,9 +652,13 @@ Recipe and request format: `docs/ref-google-research.md`; verified document IDs:
 ## What Wafer Handles (do not reimplement)
 
 - **Redirects** - followed (POST becomes GET on 301/302/303); credentials
-  (`Authorization`, `Cookie`, `auth=`, `cookies=`) dropped to another host or
-  from https to http; body headers dropped with the body. Each hop keeps the
-  first request's Referer (origin only to another origin), as browsers do
+  (`Authorization`, `Cookie`, `Proxy-Authorization`, per request or on the
+  session, and `auth=`, `bearer_auth=`, `basic_auth=`, `cookies=`, `query=`)
+  dropped to another host or port or from https to http (an http to https
+  upgrade on the default ports keeps them), on every transport; body headers
+  dropped with the body. Each hop keeps the first request's Referer, trimmed
+  as browsers do (origin only to another origin, none to http), and its
+  `Sec-Fetch-Site` follows the chain's starting page
 - **Referer** - the last HTML page fetched on that host (an API or other
   non-HTML response never becomes one), with matching `Sec-Fetch-Site`; yours
   wins
@@ -680,8 +688,9 @@ browser; **browser** = needs a `BrowserSolver`.
 "akamai_denied"    browser  explicit edge 403; one attempt, no rotation
 "datadome"         browser  non-interactive check only; captchas not solved
 "perimeterx"       browser  also its captcha page served as 200 after a
-                            redirect; for GET/HEAD the retry targets your
-                            original URL
+                            redirect, and (follow_redirects=False) the 3xx
+                            to its /blocked or /are-you-human page; for
+                            GET/HEAD the retry targets your original URL
 "imperva"          inline (native TLS) or browser
 "kasada"           browser
 "shape"            browser  F5 Shape
@@ -1064,19 +1073,24 @@ logging.getLogger("wafer").setLevel(logging.DEBUG)
 2. `resp.headers` keys are lowercase: `resp.headers.get("etag")`.
 3. The raw body kwarg is `body=`, not `data=`. Unknown kwargs are not an error,
    so `data=` silently sends nothing.
-4. `auth=`, `bearer_auth=`, `basic_auth=` and `cookies=` pass through to wreq.
-   They, and `Authorization` / `Cookie` in `headers=`, are dropped when a
-   redirect goes to another host or from https to http.
-5. No streaming: bodies are fully buffered.
-6. No `session.cookies`; use `add_cookie()` / `get_cookie()`. `resp.cookies` is
+4. `auth=`, `bearer_auth=`, `basic_auth=` and `cookies=` pass through to wreq
+   (the native-TLS and Opera Mini transports send them as headers). A
+   redirect drops them and credential headers as listed under Redirects.
+   A per-request `proxy=` (a wreq `Proxy`) is used by the wreq transport;
+   the native-TLS and Reddit app routes step aside for it, and Opera Mini
+   raises `ValueError`.
+5. Responses typed as text, markdown, JavaScript, CSS, CSV or JSON/XML
+   (other than XHTML) are never checked for a challenge.
+6. No streaming: bodies are fully buffered.
+7. No `session.cookies`; use `add_cookie()` / `get_cookie()`. `resp.cookies` is
    that one response's.
-7. No `close()` on sessions; close a `BrowserSolver` you created.
-8. `timeout=` is the whole call, not each attempt.
-9. Empty 200 raises `EmptyResponse` instead of returning (use `.bulk()`,
+8. No `close()` on sessions; close a `BrowserSolver` you created.
+9. `timeout=` is the whole call, not each attempt.
+10. Empty 200 raises `EmptyResponse` instead of returning (use `.bulk()`,
    `max_retries=0` or `max_rotations=0` to get the response).
-10. Do not detect or solve challenges yourself; catch `ChallengeDetected`.
-11. `rate_limit` is off by default. A semaphore limits concurrency, not rate.
-12. Reuse sessions: a new one discards cookies, identity and rate-limiter state.
+11. Do not detect or solve challenges yourself; catch `ChallengeDetected`.
+12. `rate_limit` is off by default. A semaphore limits concurrency, not rate.
+13. Reuse sessions: a new one discards cookies, identity and rate-limiter state.
     In a service, create one lazily and keep it (guard async creation with an
     `asyncio.Lock`). One session safely serves many hosts; use one per host only
     to give hosts separate identities. There is no built-in session pool.

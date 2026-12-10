@@ -18,6 +18,7 @@ and a more realistic TLS fingerprint — real Opera Mini routes through
 nginx/OpenSSL proxy infrastructure, not BoringSSL/Chrome.
 """
 
+import base64
 import gzip
 import http.client
 import io
@@ -29,6 +30,7 @@ import urllib.error
 import zlib
 from datetime import date
 from http.cookiejar import CookieJar
+from urllib.parse import unquote, urlsplit
 from urllib.request import (
     HTTPCookieProcessor,
     HTTPHandler,
@@ -36,6 +38,7 @@ from urllib.request import (
     HTTPSHandler,
     ProxyHandler,
     Request,
+    _parse_proxy,
     build_opener,
 )
 
@@ -235,6 +238,57 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
+class _SessionProxyHandler(ProxyHandler):
+    """The session's proxy for every request.
+
+    urllib's own handler skips its proxy for any host NO_PROXY or the macOS
+    proxy exceptions (*.local, 169.254/16) list, and those requests left from
+    the real address. wreq's Proxy.all ignores both; so does this.
+    """
+
+    def proxy_open(self, req, proxy, type):
+        orig_type = req.type
+        proxy_type, user, password, hostport = _parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = orig_type
+        if user and password:
+            pair = f"{unquote(user)}:{unquote(password)}".encode()
+            req.add_header(
+                "Proxy-authorization", "Basic " + base64.b64encode(pair).decode()
+            )
+        req.set_proxy(unquote(hostport), proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
+_CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """urllib's redirects, held to the wreq path's rules.
+
+    The stock handler copies every header to the next hop whatever its host
+    or scheme, and follows to ftp://, which bypasses the pins and the proxy.
+    Only http(s) is followed, and credentials stay with their origin (see
+    BaseSession._redirect_drops_credentials).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme.lower() not in ("http", "https"):
+            return None
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        from wafer._base import BaseSession
+
+        if BaseSession._redirect_drops_credentials(req.full_url, newurl):
+            for store in (new.headers, new.unredirected_hdrs):
+                for name in [k for k in store if k.lower() in _CREDENTIAL_HEADERS]:
+                    del store[name]
+        return new
+
+
 class _PinnedHTTPHandler(HTTPHandler):
     """urllib's HTTP handler with the session's resolve= pins applied."""
 
@@ -296,7 +350,9 @@ class OperaMiniIdentity:
 
         # HTTP transport: stdlib urllib with system OpenSSL.
         # Gives perfect header control and realistic TLS fingerprint.
-        self._ssl_ctx = ssl.create_default_context()
+        from wafer._base import _system_ssl_context
+
+        self._ssl_ctx = _system_ssl_context()
         self._cookie_jar = CookieJar()
         self._transport = [HTTPSHandler(context=self._ssl_ctx)]
         self._build_openers()
@@ -318,12 +374,15 @@ class OperaMiniIdentity:
         if proxy_url:
             scheme = proxy_url.split("://", 1)[0].lower() if "://" in proxy_url else ""
             if scheme != "http":
+                # The scheme only: the URL can carry the proxy's credentials.
                 raise ValueError(
                     "Profile.OPERA_MINI reaches a proxy through urllib, which "
                     "supports only http:// proxies; got "
-                    f"{scheme or proxy_url!r}"
+                    + (repr(scheme) if scheme else "a URL with no scheme")
                 )
-            transport.append(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+            transport.append(
+                _SessionProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
         elif resolve:
             transport.append(ProxyHandler({}))
         if resolve and not proxy_url:
@@ -338,6 +397,7 @@ class OperaMiniIdentity:
         self._opener = build_opener(
             *self._transport,
             HTTPCookieProcessor(self._cookie_jar),
+            _SafeRedirectHandler(),
         )
         self._no_redirect_opener = build_opener(
             *self._transport,
@@ -413,6 +473,12 @@ class OperaMiniIdentity:
         safe). ``ResponseTooLarge`` is raised when exceeded. ``None``
         (default) = no cap, behavior byte-identical to before.
         """
+        if urlsplit(url).scheme.lower() not in ("http", "https"):
+            # urllib would read a file:// URL off disk, or dial ftp:// past
+            # the session's pins and proxy; Opera Mini fetches web pages.
+            from wafer._errors import ConnectionFailed
+
+            raise ConnectionFailed(url, "Opera Mini fetches only http(s) URLs")
         merged = self.headers()
         if headers:
             merged.update(headers)
@@ -424,7 +490,7 @@ class OperaMiniIdentity:
         if not follow_redirects:
             opener = self._no_redirect_opener
         elif max_redirects != 10:
-            handler = HTTPRedirectHandler()
+            handler = _SafeRedirectHandler()
             handler.max_redirections = max_redirects
             opener = build_opener(
                 *self._transport,

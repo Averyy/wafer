@@ -220,7 +220,14 @@ both see the filtered stack. The one entry is emSign ECC Root CA - G3
 (RUSTSEC-2026-0383): intermediates under it had their private keys published,
 macOS 26.6 still ships it (2026-12-09), and wreq does no revocation checking.
 Windows gets wreq's bundled roots, which still carry it, until wreq ships
-webpki-root-certs >= 1.0.10 and chromium-roots >= 0.1.3.
+webpki-root-certs >= 1.0.10 and chromium-roots >= 0.1.3. The native-TLS and
+Opera Mini transports build their OpenSSL contexts from the same filtered
+stack (`_system_ssl_context`); they used OpenSSL's own bundle before.
+
+The AIA fetch never uses environment or OS proxies: with no session proxy it
+dials the issuer host itself after checking its address (an environment proxy
+made that check see the proxy instead), and with one it always goes through
+it, NO_PROXY included.
 
 ## Scope and limits
 
