@@ -5,7 +5,7 @@ vendor carries the same words. The difference is where they sit: a challenge
 runs the vendor's code and shows next to nothing, while a document shows its
 text and keeps quoted code in text, links or data blocks that never run.
 Regex-based and linear on hostile input; these run on every response that
-carries a marker. The scans are cached on the body (the last few), since
+carries a marker. The scans are cached on the body (the last two), since
 several detectors read the same response.
 """
 
@@ -119,8 +119,9 @@ def running_scripts(body: str):
             yield attributes, match.group(3)
 
 
-def code_without_quoted_text(code: str) -> str:
-    """*code* with comments dropped and each string holding whitespace emptied."""
+def code_without_quoted_text(code: str, all_strings: bool = False) -> str:
+    """*code* with comments dropped and each string holding whitespace emptied
+    (every string, with *all_strings*: only identifiers and syntax remain)."""
     from wafer._tmd import (
         _JS_CLOSERS,
         _JS_EOL_RE,
@@ -149,7 +150,7 @@ def code_without_quoted_text(code: str) -> str:
         closer = _JS_CLOSERS.get(first)
         if closer is not None:
             value = token[1:-1] if match.group(closer) is not None else token[1:]
-            if _SPACED_RE.search(value):
+            if all_strings or _SPACED_RE.search(value):
                 out.append(first * 2)
             else:
                 out.append(token)
@@ -172,7 +173,7 @@ def code_without_quoted_text(code: str) -> str:
     return "".join(out)
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=2)
 def executable_scripts(body: str, lowercase: bool = True) -> str:
     """The attributes and code of the <script> elements a browser runs.
 
@@ -193,7 +194,7 @@ def executable_scripts(body: str, lowercase: bool = True) -> str:
     return joined.lower() if lowercase else joined
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=2)
 def markup_tags(body: str) -> str:
     """Every tag outside comments and raw-text blocks, lowercased, joined.
 
@@ -212,7 +213,43 @@ def markup_tags(body: str) -> str:
     return " ".join(_TAG_RE.findall("".join(outside))).lower()
 
 
-@functools.lru_cache(maxsize=4)
+# What a tag makes the browser fetch: a script, frame, image or embed src, and
+# a stylesheet's or preload's href. An <a href> or a canonical link is where a
+# page points, not something it loads, and a write-up links its subject.
+_LOADING_TAG_RE = re.compile(r"<(script|iframe|frame|img|embed|link)\b([^<>]*)>")
+_SRC_ATTR_RE = re.compile(r"""\ssrc\s*=\s*["']?([^"'\s>]+)""")
+_HREF_ATTR_RE = re.compile(r"""\shref\s*=\s*["']?([^"'\s>]+)""")
+_REL_LOADS_RE = re.compile(
+    r"""\srel\s*=\s*["']?[^"'>]*\b(?:stylesheet|preload|modulepreload)\b"""
+)
+
+
+@functools.lru_cache(maxsize=2)
+def loaded_resources(body: str) -> str:
+    """The URLs the page's own tags load, lowercased, space-joined."""
+    urls: list[str] = []
+    for tag in _LOADING_TAG_RE.finditer(markup_tags(body)):
+        name, attributes = tag.group(1), tag.group(2)
+        if name == "link":
+            if _REL_LOADS_RE.search(attributes):
+                urls.extend(_HREF_ATTR_RE.findall(attributes))
+        else:
+            urls.extend(_SRC_ATTR_RE.findall(attributes))
+    return " ".join(urls)
+
+
+@functools.lru_cache(maxsize=2)
+def script_identifiers(body: str) -> str:
+    """The code of the scripts a browser runs with every string emptied,
+    lowercased: names and syntax only. A URL a script merely mentions (an
+    analytics page_location carrying a slug) is gone."""
+    return "\n".join(
+        code_without_quoted_text(code, all_strings=True)
+        for _, code in running_scripts(body)
+    ).lower()
+
+
+@functools.lru_cache(maxsize=2)
 def visible_text_length(body: str) -> int:
     """How many characters of text a reader sees, whitespace runs counted once."""
     text = _TAG_RE.sub(" ", _INVISIBLE_BLOCK_RE.sub(" ", body))

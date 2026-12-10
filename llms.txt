@@ -202,7 +202,8 @@ session.request(method: str, url: str, **kwargs) -> WaferResponse
 - `headers: dict[str, str]` - merged over session and embed headers (per-request
   wins). A `Referer` or `Origin` is sent exactly as given, even if it does not
   parse (such a `Referer` gives `Sec-Fetch-Site: cross-site` and a WARNING), so
-  validate values taken from users.
+  validate values taken from users. On a redirect hop a URL `Referer` is
+  trimmed as a browser trims it (origin only to another origin, none to http).
 - `params: dict[str, str]` - appended as the query string (use this, not
   wreq's `query=`, which replaces the URL's own query and which the native-TLS
   and Opera Mini transports ignore)

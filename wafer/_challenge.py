@@ -19,7 +19,12 @@ from urllib.parse import parse_qs, urlparse
 
 from wafer import _solvers
 from wafer._brave import is_brave_challenge
-from wafer._markup import executable_scripts, markup_tags, visible_text_length
+from wafer._markup import (
+    executable_scripts,
+    loaded_resources,
+    markup_tags,
+    visible_text_length,
+)
 from wafer._solvers import (
     is_akamai_interstitial,
     is_cookie_gate,
@@ -182,11 +187,6 @@ def _imperva_hooks_run(body_lower: str) -> bool:
 # quoting it inside an attribute value has its quotes escaped (&quot;).
 _IMPERVA_ID_HOOK_RE = re.compile(
     r"""<[a-z][^<>]*\sid\s*=\s*["']?interstitial-inprogress\b"""
-)
-# The Imperva resource loaded by the page: a src/href naming it, as the classic
-# interstitial's script and iframe do.
-_IMPERVA_RESOURCE_ATTR_RE = re.compile(
-    r"""\s(?:src|href|data)\s*=\s*["']?[^"'\s>]*_incapsula_resource"""
 )
 
 
@@ -362,14 +362,10 @@ def _matches_radware_markers(body_lower: str) -> bool:
     # The sensor rides on ordinary pages too; the template half must be part
     # of the page (its stylesheet link, its script), not text naming the
     # vendor, such as a cookie table listing "ShieldSquare".
-    # Only the resource attributes: a meta description or a link's text can
-    # name the vendor as well.
-    resources = " ".join(_RESOURCE_ATTR_RE.findall(markup_tags(body_lower)))
+    # Only what the page loads (its stylesheet, its scripts): a meta
+    # description, a link or a cookie table can name the vendor as well.
+    resources = loaded_resources(body_lower)
     return any(m in resources or m in scripts for m in RADWARE_CHALLENGE_MARKERS)
-
-
-# The URL a tag loads (a stylesheet's href, a script's or frame's src).
-_RESOURCE_ATTR_RE = re.compile(r"""\s(?:src|href)\s*=\s*["']?([^"'\s>]+)""")
 
 
 def is_radware_challenge(body: str) -> bool:
@@ -500,8 +496,8 @@ def is_ebay_splash_challenge(body: str) -> bool:
     scripts = executable_scripts(lower)
     if "splashui" not in scripts:
         return False
-    resources = " ".join(_RESOURCE_ATTR_RE.findall(markup_tags(lower)))
-    return "/rs/c/challenge-" in resources or "/rs/c/challenge-" in scripts
+    bundle = "/rs/c/challenge-"
+    return bundle in loaded_resources(lower) or bundle in scripts
 
 
 def is_kasada_api_refusal(
@@ -1193,7 +1189,7 @@ def detect_challenge(
     #      long as one is in a script the page runs (see _imperva_hooks_run).
     if status_code == 200 and "_incapsula_resource" in body_lower:
         small_loader = len(body) < 5_000 and (
-            _IMPERVA_RESOURCE_ATTR_RE.search(markup_tags(body_lower)) is not None
+            "_incapsula_resource" in loaded_resources(body_lower)
             or "_incapsula_resource" in executable_scripts(body_lower)
         )
         if small_loader or _imperva_hooks_run(body_lower):

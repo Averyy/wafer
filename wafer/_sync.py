@@ -811,7 +811,13 @@ class SyncSession(BaseSession):
             return False
         if challenge == ChallengeType.AMAZON:
             # The homepage itself asks to "Continue shopping" first.
-            if not self._try_inline_solve(challenge, body, homepage, deadline):
+            if not self._try_inline_solve(
+                challenge,
+                body,
+                homepage,
+                deadline,
+                **({"drop_credentials": True} if drop_credentials else {}),
+            ):
                 return False
         elif challenge == ChallengeType.AWSWAF and self._browser_solver is not None:
             if not self._try_browser_solve(
@@ -1450,6 +1456,7 @@ class SyncSession(BaseSession):
         start_time: float,
         state,
         max_size: int | None = None,
+        drop_credentials: bool = False,
     ) -> WaferResponse | None:
         """Replay a request over system OpenSSL (urllib), off the wreq path.
 
@@ -1463,7 +1470,11 @@ class SyncSession(BaseSession):
             timeout = deadline - time.monotonic()
             if timeout <= 0:
                 return None
-        headers, body = self._native_prepare(extra_headers, kwargs)
+        headers, body = self._native_prepare(
+            extra_headers, kwargs, drop_credentials=drop_credentials
+        )
+        # wreq's query= replaces the URL's query; this transport never saw it.
+        url = self._url_with_query(url, kwargs.get("query"))
         transport = self._native_transport()
         try:
             # *rest keeps older 4-tuple transports (test fakes) working;
@@ -1474,7 +1485,9 @@ class SyncSession(BaseSession):
                     next(
                         (
                             v
-                            for k, v in self._session_per_request_headers(False).items()
+                            for k, v in self._session_per_request_headers(
+                                drop_credentials
+                            ).items()
                             if k.lower() == "cookie"
                         ),
                         None,
@@ -2074,6 +2087,7 @@ class SyncSession(BaseSession):
                 **_credential_kwarg_headers(kwargs),
                 **(extra_headers or {}),
             }
+            url = self._url_with_query(url, kwargs.get("query"))
             domain = extract_domain(url) or url
             if self._rate_limiter:
                 self._rate_limiter.wait_sync(
@@ -2230,6 +2244,7 @@ class SyncSession(BaseSession):
                     start_time,
                     state,
                     max_response_size,
+                    drop_credentials=credentials_dropped,
                 )
                 if native_resp is not None:
                     native_resp.history = history
@@ -3190,6 +3205,7 @@ class SyncSession(BaseSession):
                         start_time,
                         state,
                         max_response_size,
+                        drop_credentials=credentials_dropped,
                     )
                     if native_resp is not None:
                         native_resp.history = history
@@ -3546,8 +3562,7 @@ class SyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
-            if self._shows_a_page(status):
-                self._record_url(current_url, content_type)
+            self._record_page(current_url, status, content_type)
             # Mark host 200-capable (non-empty 2xx body) so a later empty 200
             # is treated as an identity-hot signal worth a rotation.
             if 200 <= status < 300 and body and body.strip():

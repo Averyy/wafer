@@ -61,7 +61,12 @@ from wafer._challenge import (
 from wafer._cookies import browser_cookie_matches_host, registrable_domain
 from wafer._errors import ResponseTooLarge, TooManyRedirects
 from wafer._fingerprint import chrome_full_version
-from wafer._markup import executable_scripts, markup_tags
+from wafer._markup import (
+    executable_scripts,
+    loaded_resources,
+    markup_tags,
+    script_identifiers,
+)
 from wafer._solvers import (
     amazon_session_url,
     is_cookie_gate,
@@ -419,8 +424,6 @@ def _page_snapshot(page) -> tuple[str, str, frozenset] | None:
     return url, dom, cookies
 
 
-# The URL a tag loads (script/frame src, stylesheet href).
-_RESOURCE_URL_RE = re.compile(r"""\s(?:src|href)\s*=\s*["']?([^"'\s>]+)""")
 _TITLE_RE = re.compile(r"<title[^<>]*>([^<]*)</title", re.IGNORECASE)
 # PerimeterX's captcha mount, as an element id.
 _PX_CAPTCHA_ID_RE = re.compile(r"""\sid\s*=\s*["']?px-captcha\b""")
@@ -437,14 +440,14 @@ def _is_passthrough_challenge_html(html: str) -> bool:
     """
 
     head = html[:10000].lower()
-    markup = executable_scripts(head) + " " + " ".join(
-        _RESOURCE_URL_RE.findall(markup_tags(head))
-    )
+    markup = script_identifiers(head) + " " + loaded_resources(head)
     title = _TITLE_RE.search(head)
     return (
         "kpsdk" in markup
         or "captcha-delivery" in markup
-        or ("akamai" in markup and "_abck" in markup)
+        or (
+            "akamai" in executable_scripts(head) and "_abck" in executable_scripts(head)
+        )
         or "perimeterx" in markup
         or "px-captcha" in markup
         or _PX_CAPTCHA_ID_RE.search(markup_tags(head)) is not None

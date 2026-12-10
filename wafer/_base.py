@@ -1135,7 +1135,9 @@ def _canonicalize_url_host(url: str) -> str:
 _WHATWG_STRIPPED = str.maketrans("", "", "\t\n\r")
 # scheme://, then an authority with no slash, no percent-escape and no
 # backslash before the path.
-_PLAIN_AUTHORITY_RE = re.compile(r"\s*https?://[^/\\%?#\s]+(?:[/?#]|\Z)", re.IGNORECASE)
+_PLAIN_AUTHORITY_RE = re.compile(
+    r"\s*https?://(?:[^/\\?#\s@]*@)?[^/\\%?#\s@]+(?:[/?#]|\Z)", re.IGNORECASE
+)
 
 
 def _whatwg_url(url: str) -> str:
@@ -2780,13 +2782,22 @@ class BaseSession:
             return False
         return status == 304 or not 300 <= status < 400
 
+    def _record_page(self, url: str, status: int, content_type: str) -> None:
+        """Record *url* as the next Referer if its response shows a page. A
+        304 carries no content type of its own, so it counts only when one
+        says HTML: a revalidated API read is no page."""
+        if not self._shows_a_page(status):
+            return
+        if status == 304 and not _is_page_content_type(content_type or "x/none"):
+            return
+        self._record_url(url, content_type)
+
     def _record_response_url(self, url: str, response) -> None:
         """``_record_url`` for a response wafer returns (a browser's page, a
         native-TLS read): its final URL, if it is a page."""
-        if not self._shows_a_page(response.status_code):
-            return
-        self._record_url(
+        self._record_page(
             getattr(response, "url", None) or url,
+            response.status_code,
             (response.headers or {}).get("content-type", ""),
         )
 
@@ -3126,6 +3137,16 @@ class BaseSession:
         return url + sep + urlencode(params)
 
     @staticmethod
+    def _url_with_query(url: str, query) -> str:
+        """*url* with wreq's ``query=`` applied (it replaces the URL's own
+        query), for the transports that are not wreq."""
+        if not query:
+            return url
+        parts = urlsplit(url)
+        items = query.items() if isinstance(query, dict) else query
+        return parts._replace(query=urlencode(list(items))).geturl()
+
+    @staticmethod
     def _is_cross_origin(old_url: str, new_url: str) -> bool:
         """True if redirect crosses origin (different host)."""
         old_host = urlparse(old_url).hostname or ""
@@ -3175,6 +3196,10 @@ class BaseSession:
         if not original:
             return ""
         ref, new = urlparse(original), urlparse(new_url)
+        if ref.scheme.lower() not in ("http", "https") or not ref.hostname:
+            # Not a URL a browser could have set (a caller's own string): it
+            # goes as given, as on the first request.
+            return original
         if ref.scheme.lower() == "https" and new.scheme.lower() == "http":
             return ""
 
@@ -4318,6 +4343,7 @@ class BaseSession:
         self,
         extra_headers: dict[str, str] | None,
         kwargs: dict,
+        drop_credentials: bool = False,
     ) -> tuple[dict[str, str], bytes | None]:
         """Build the sanitized header set and request body for the native path.
 
@@ -4336,8 +4362,8 @@ class BaseSession:
             "Accept": "*/*",
         }
         credentials = {
-            k: v
-            for k, v in self._session_per_request_headers(False).items()
+            "Authorization": v
+            for k, v in self._session_per_request_headers(drop_credentials).items()
             if k.lower() == "authorization"
         }
         credentials.update(_credential_kwarg_headers(kwargs))

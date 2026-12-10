@@ -248,3 +248,79 @@ def test_wafers_own_challenge_answer_follows_the_credential_rule(redirect):
     # redirect left their origin, not even wafer's answer to the page sends
     # them.
     assert ("authorization" in posts[0]) is (not redirect)
+
+
+def test_a_native_tls_host_after_a_redirect_gets_no_session_credentials(origins):
+    # The native transport added the session's credentials whatever the
+    # redirect had decided.
+    url, received = origins
+    session = SyncSession(
+        max_retries=0,
+        headers={"Authorization": "Bearer session-token", "Cookie": "s=session-cookie"},
+    )
+    session._native_tls_domains.add("localhost")
+    resp = session.get(url)
+    assert resp.status_code == 200
+    _assert_no_credentials(received)
+
+
+def test_amazons_captcha_answer_after_a_redirect_gets_no_session_credentials():
+    # A redirect to Amazon, its error page, the homepage's "Continue shopping"
+    # captcha: the captcha answer is wafer's own request and must follow the
+    # chain's decision too.
+    seen: dict[str, str | None] = {}
+    error = (
+        b"<!doctype html><html><head><title>Amazon.ca Something Went Wrong</title>"
+        b'</head><body><img src="https://m.media-amazon.com/images/G/15/error/'
+        b'500-title._TTD_.png"></body></html>'
+    )
+    captcha = (
+        b'<html><body><form method="get" action="/errors/validateCaptcha">'
+        b'<input type="hidden" name="amzn" value="abc">'
+        b"<button>Continue shopping</button></form></body></html>"
+    )
+
+    class Amazon(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen[self.path.split("?")[0]] = self.headers.get("Authorization")
+            if self.path.startswith("/s"):
+                status, body = 503, error
+            elif self.path == "/":
+                status, body = 200, captcha
+            else:
+                status, body = 200, b"<html><body>ok</body></html>"
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    amazon = _serve(Amazon)
+    target = f"http://www.amazon.ca:{amazon.server_address[1]}/s?k=x"
+
+    class Start(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    start = _serve(Start)
+    try:
+        session = SyncSession(
+            max_retries=0,
+            resolve={"www.amazon.ca": ["127.0.0.1"], "127.0.0.1": ["127.0.0.1"]},
+            headers={"Authorization": "Bearer session-token"},
+        )
+        session.get(f"http://127.0.0.1:{start.server_address[1]}/go")
+    finally:
+        start.shutdown()
+        amazon.shutdown()
+    assert "/errors/validateCaptcha" in seen
+    assert all(value is None for value in seen.values())
