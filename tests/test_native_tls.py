@@ -469,6 +469,18 @@ def test_sync_sticky_skips_wreq():
     assert len(session._native_tls.calls) == 1
 
 
+def test_native_sends_the_callers_query_as_wreq_would():
+    # The native transport was handed the bare URL, so a query= caller got
+    # the wrong resource from every native-pinned host.
+    session, client = make_sync_session([], max_rotations=0)
+    session._native_tls_domains.add("api2.realtor.ca")
+    session._native_tls = FakeNativeTransport([JSON_OK])
+
+    session.get(URL + "?old=1", headers=HDRS, query={"id": "a b", "flag": True})
+
+    assert session._native_tls.calls[0]["url"].endswith("?id=a+b&flag=true")
+
+
 def test_sync_native_threads_max_size_into_transport():
     """FIX 1: the session's max_response_size reaches the native transport."""
     session, _ = make_sync_session(

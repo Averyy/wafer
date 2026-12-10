@@ -213,11 +213,15 @@ def markup_tags(body: str) -> str:
     return " ".join(_TAG_RE.findall("".join(outside))).lower()
 
 
-# What a tag makes the browser fetch: a script, frame, image or embed src, and
-# a stylesheet's or preload's href. An <a href> or a canonical link is where a
-# page points, not something it loads, and a write-up links its subject.
-_LOADING_TAG_RE = re.compile(r"<(script|iframe|frame|img|embed|link)\b([^<>]*)>")
+# What a tag makes the browser fetch: a script, frame, image or embed src, an
+# object's data, and a stylesheet's or preload's href. An <a href> or a
+# canonical link is where a page points, not something it loads, and a
+# write-up links its subject.
+_LOADING_TAG_RE = re.compile(
+    r"<(script|iframe|frame|img|embed|object|link)\b([^<>]*)>"
+)
 _SRC_ATTR_RE = re.compile(r"""\ssrc\s*=\s*["']?([^"'\s>]+)""")
+_DATA_ATTR_RE = re.compile(r"""\sdata\s*=\s*["']?([^"'\s>]+)""")
 _HREF_ATTR_RE = re.compile(r"""\shref\s*=\s*["']?([^"'\s>]+)""")
 _REL_LOADS_RE = re.compile(
     r"""\srel\s*=\s*["']?[^"'>]*\b(?:stylesheet|preload|modulepreload)\b"""
@@ -233,6 +237,8 @@ def loaded_resources(body: str) -> str:
         if name == "link":
             if _REL_LOADS_RE.search(attributes):
                 urls.extend(_HREF_ATTR_RE.findall(attributes))
+        elif name == "object":
+            urls.extend(_DATA_ATTR_RE.findall(attributes))
         else:
             urls.extend(_SRC_ATTR_RE.findall(attributes))
     return " ".join(urls)

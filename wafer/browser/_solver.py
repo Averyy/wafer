@@ -425,6 +425,7 @@ def _page_snapshot(page) -> tuple[str, str, frozenset] | None:
 
 
 _TITLE_RE = re.compile(r"<title[^<>]*>([^<]*)</title", re.IGNORECASE)
+_DATADOME_HOST_RE = re.compile(r"['\"](?:https?:)?(?://)?[a-z]+\.captcha-delivery\.com\b")
 # PerimeterX's captcha mount, as an element id.
 _PX_CAPTCHA_ID_RE = re.compile(r"""\sid\s*=\s*["']?px-captcha\b""")
 
@@ -445,6 +446,9 @@ def _is_passthrough_challenge_html(html: str) -> bool:
     return (
         "kpsdk" in markup
         or "captcha-delivery" in markup
+        # DataDome's config object names its host in an unspaced string, which
+        # the string-free scan drops; a dotted host is no slug or prose.
+        or _DATADOME_HOST_RE.search(executable_scripts(head)) is not None
         or (
             "akamai" in executable_scripts(head) and "_abck" in executable_scripts(head)
         )

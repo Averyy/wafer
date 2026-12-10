@@ -3144,7 +3144,11 @@ class BaseSession:
             return url
         parts = urlsplit(url)
         items = query.items() if isinstance(query, dict) else query
-        return parts._replace(query=urlencode(list(items))).geturl()
+        # As wreq writes them: booleans in lowercase.
+        pairs = [
+            (k, str(v).lower() if isinstance(v, bool) else v) for k, v in items
+        ]
+        return parts._replace(query=urlencode(pairs)).geturl()
 
     @staticmethod
     def _is_cross_origin(old_url: str, new_url: str) -> bool:
