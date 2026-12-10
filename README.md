@@ -366,7 +366,7 @@ and handles them automatically. The "Handled by" column shows how: `inline`
 | Akamai | `_abck` cookie patterns, sensor script references, a refusal page setting `bm_so`, the bm-verify interstitial (`/_sec/verify?provider=interstitial`) | browser; the interstitial inline |
 | Akamai access denial (`akamai_denied`) | HTTP 403 from the Akamai edge (`x-reference-error`) with Mouser's denial title, no PerimeterX cookie or markup | browser, one attempt; a persistent denial is raised without rotating |
 | DataDome | `datadome` cookie, challenge page markers | browser |
-| PerimeterX / HUMAN | `_px` cookies, captcha div, press-and-hold | browser |
+| PerimeterX / HUMAN | `_px` cookies, captcha div, press-and-hold, a 3xx to the `/blocked` or `/are-you-human` block page | browser |
 | Imperva / Incapsula | `reese84`/`___utmvc` cookie, `_Incapsula_Resource` script, 200 "Pardon Our Interruption" interstitial | inline (native-TLS) + browser under load |
 | Kasada | `429` with Kasada script markers; a signed API's bare 403/429 with `x-kpsdk-*` headers, whatever its content type | browser (a signed API call is made from the site's page) |
 | F5 Shape | `istlWasHere` interstitial page with no text of its own | browser |

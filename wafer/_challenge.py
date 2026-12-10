@@ -9,11 +9,13 @@ Detection order is intentional:
 3. Generic JS fallback last
 """
 
+import base64
+import binascii
 import enum
 import json
 import logging
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from wafer._brave import is_brave_challenge
 from wafer._markup import executable_scripts, visible_text_length
@@ -237,6 +239,44 @@ def is_radware_challenge_redirect(location: str) -> bool:
     )
 
 
+# PerimeterX's block hop on the Walmart platform: a 3xx to /blocked
+# (www.walmart.ca, 2026-12-09) or /are-you-human (www.samsclub.com,
+# 2026-12-06), carrying the refused path base64-encoded in url=, plus uuid= and
+# g=. The page behind it is the captcha. Only a follow_redirects=False caller
+# sees the hop; with redirects on, the captcha page itself is classified.
+_PX_BLOCK_PATHS = ("/blocked", "/are-you-human")
+
+
+def is_px_block_redirect(location: str) -> bool:
+    """True for the 3xx that sends a refused client to PerimeterX's block page.
+
+    Structural: the path alone is too common, so the hop must also carry the
+    ``uuid`` and ``g`` parameters and a ``url`` that decodes to a path.
+    """
+    if not location:
+        return False
+    try:
+        parsed = urlparse(location)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("", "http", "https"):
+        return False
+    if parsed.path.rstrip("/") not in _PX_BLOCK_PATHS:
+        return False
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if not {"url", "uuid", "g"} <= query.keys():
+        return False
+    # parse_qs reads a "+" of standard base64 as a space.
+    encoded = query["url"][0].replace(" ", "+")
+    encoded += "=" * (-len(encoded) % 4)
+    altchars = b"-_" if "-" in encoded or "_" in encoded else None
+    try:
+        refused = base64.b64decode(encoded, altchars=altchars, validate=True)
+        return refused.decode("ascii").startswith("/")
+    except (binascii.Error, ValueError):
+        return False
+
+
 _GEETEST_MARKERS = ("initgeetest4", "gcaptcha4.geetest.com", "gt4.js")
 _ARKOSE_MARKERS = ("arkoselabs.com", "funcaptcha")
 
@@ -458,6 +498,8 @@ def _header_fast_path(
         headers.get("location", "")
     ):
         return ChallengeType.RADWARE
+    if 300 <= status_code < 400 and is_px_block_redirect(headers.get("location", "")):
+        return ChallengeType.PERIMETERX
 
     # Cloudflare explicit challenge header
     if headers.get("cf-mitigated") == "challenge":

@@ -187,6 +187,18 @@ from the rewound HTTP retry or from the browser solve, since the run's log
 showed only the detection line before the page arrived; and whether
 `/are-you-human` itself is ever solvable.
 
+## The block hop itself (www.walmart.ca, 2026-12-09)
+
+A caller with `follow_redirects=False` never reaches the captcha page: it gets
+the 3xx. walmart.ca answered a category page's second request with
+`307 Location: /blocked?url=<base64 path>&uuid=<uuid>&vid=&g=b` and the body
+"blocked - redirecting", and wafer returned it unflagged, so a session with a
+browser solver never solved it. `is_px_block_redirect` now flags a 3xx whose
+Location path is `/blocked` or `/are-you-human` (the samsclub.com hop above)
+and that carries `uuid`, `g` and a `url` decoding to a path; the solve goes to
+the original URL, as for the 200 captcha. Not re-triggered live: fetchaller's
+check stopped the site at its first refusal (`tests/test_px_captcha_page.py`).
+
 ## Solve time in a Linux container (www.samsclub.com, 2026-12-08)
 
 One captcha each, first attempt both times: macOS 23.6 s, fetchaller's linux/amd64 image
