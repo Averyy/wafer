@@ -63,15 +63,20 @@ def export_cls(checkpoint_path: Path, size: str, deliver_dir: Path | None):
     model.eval()
 
     onnx_path = checkpoint_path.parent / f"wafer_cls_{size}.onnx"
-    dummy = torch.randn(1, 3, 224, 224)
+    # torch's default exporter (dynamo, since torch 2.9) implements opset 18
+    # and up: asked for 17, it exported 18 anyway after a failed down-convert
+    # (training.yml on torch 2.15.0, 2026-12-10). It takes dynamic_shapes in
+    # place of dynamic_axes. The example batch is 2 because torch.export
+    # specializes a dimension of size 1 to a constant.
+    dummy = torch.randn(2, 3, 224, 224)
     torch.onnx.export(
         model,
-        dummy,
+        (dummy,),
         str(onnx_path),
-        opset_version=17,
+        opset_version=18,
         input_names=["input"],
         output_names=["output"],
-        dynamic_axes={"input": {0: "batch"}, "output": {0: "batch"}},
+        dynamic_shapes=({0: torch.export.Dim("batch")},),
     )
     print(f"  -> {onnx_path} ({onnx_path.stat().st_size / 1024:.0f} KB)")
 
