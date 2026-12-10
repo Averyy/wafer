@@ -11,9 +11,9 @@ over the transport, the rest go to the browser (`wafer/browser/_akamai.py`,
 
 | Shape | Seen on | Detection | Solving |
 |---|---|---|---|
-| bm-verify interstitial: 200, about 2.2 KB, posts a token and a proof of work | www.amazon.co.uk | `is_akamai_interstitial` (body, any status) | **Inline**, no browser (`parse_akamai_interstitial`) |
+| bm-verify interstitial: 200, about 2.2 KB, posts a token and a proof of work | www.amazon.co.uk | `is_akamai_interstitial` (body, any status; the arithmetic must be a running script's code) | **Inline**, no browser (`parse_akamai_interstitial`) |
 | Script refusal: small 403/429 "Error Page" that sets `bm_s`/`bm_so` and loads `/<random>?v=<uuid>` | www.ebay.ca, homedepot.com | Set-Cookie `bm_so`/`sbsd_o` on a 403/429 (header fast path) | Browser: one retried navigation after the script posts |
-| Behavioral challenge (`sec-if-cpt`, `behavioral-content`) | homedepot.com, chewy.com | Body markers, with or without `_abck` | Browser |
+| Behavioral challenge (`sec-if-cpt`, `behavioral-content`) | homedepot.com, chewy.com | The markers as element ids/classes in the page's tags (not text), with or without `_abck` | Browser |
 | Explicit 403 denial | www.mouser.com | AkamaiGHost, a nonempty `x-reference-error`, the English denial title, and no PerimeterX cookie or markup (PerimeterX's block page has the same title) | A configured browser can return a subsequent real document. A persistent denial is reported to the caller. |
 | Sensor challenge (`_abck` + `bmSz` / `sensor_data`) | various | Set-Cookie + body markers on a non-200 | Browser |
 | API refusal: 206 JSON, `Server: AkamaiGHost`, `data.GenericError` and `error` list | homedepot.com federation gateway | `is_akamai_api_refusal`, before accepting JSON | Browser on caller's page, then cookie replay; no rotations |

@@ -76,8 +76,11 @@ Both halves can still be quoted together: GitHub's rendering of this document
 carries every marker in its text and in a `<script type="application/json">`
 data block (2026-12-09, issue #4). So the sensor marker must be in a script
 the page runs (`executable_scripts` in `wafer/_markup.py`); in the captured
-captcha it is in a `<script type="text/javascript">`. The template markers may
-be anywhere, since the stylesheet link and the title are not scripts.
+captcha it is in a `<script type="text/javascript">`. The template marker must
+be part of the page too: in its tags (the stylesheet link carries
+`captcha.perfdrive.com` and `shieldsquare`) or a running script
+(`SSJSInternal`), not visible text. An ordinary page on a Radware site runs the
+sensor, and its cookie table can name "ShieldSquare" (2026-12-09 review).
 
 Detection runs on any status code and is ordered ahead of the 403/429 block in
 `detect_challenge`, so a deployment that serves the interstitial as 403 is not

@@ -529,7 +529,7 @@ class TestACWSolverIntegration:
         # Body has both markers so detect_challenge returns ACW,
         # but arg1 is not in var arg1='...' format so solver returns None
         bad_acw_body = (
-            "<html>acw_sc__v2 arg1 present but malformed</html>"
+            "<html><script>var arg1=bogus;</script>acw_sc__v2 malformed</html>"
         )
         responses = [
             MockResponse(200, {}, bad_acw_body),

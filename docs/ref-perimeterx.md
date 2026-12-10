@@ -196,7 +196,10 @@ the 3xx. walmart.ca answered a category page's second request with
 browser solver never solved it. `is_px_block_redirect` now flags a 3xx whose
 Location path is `/blocked` or `/are-you-human` (the samsclub.com hop above)
 and that carries `uuid`, `g` and a `url` decoding to a path; the solve goes to
-the original URL, as for the 200 captcha. Not re-triggered live: fetchaller's
+the original URL, as for the 200 captcha. The session judges the hop by its
+Location before the content-type gate, so a `text/plain` hop is flagged too.
+`is_px_captcha_page` now also needs the app id and the captcha loader in the
+page's running scripts and the mount element in its tags. Not re-triggered live: fetchaller's
 check stopped the site at its first refusal (`tests/test_px_captcha_page.py`).
 
 ## Solve time in a Linux container (www.samsclub.com, 2026-12-08)

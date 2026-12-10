@@ -16,6 +16,12 @@ computes any part of a cookie is not this gate. Prose that quotes the script has
 no script element around it, and a real document fails the size cap. This file
 is a negative control in `tests/test_challenge.py`.
 
+Only a script the page runs counts (`running_scripts` in `wafer/_markup.py`):
+not one inside a comment, `<template>` or `<noscript>`, nor a data block. A
+script Cloudflare Rocket Loader has renamed (`type="<hex>-text/javascript"`)
+does count, since its loader runs it. The `location.reload()` must be code,
+not words inside one of the script's strings (issue #4, 2026-12-09).
+
 **Solving**: inline, in `solve_cookie_gate`. No browser.
 
 | Case | Status | How |

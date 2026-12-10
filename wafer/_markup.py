@@ -41,51 +41,167 @@ JS_SCRIPT_TYPES = frozenset({
 # HTML whitespace, which the type attribute is stripped of.
 _HTML_WS = " \t\n\f\r"
 
-# A <script> element: its opening tag's attributes, then its code up to the
-# closing tag (or the end of the body if it never closes). The attributes stop
-# at the next "<" as well as ">", so a run of unclosed "<script" stays linear.
-_SCRIPT_ELEMENT_RE = re.compile(
-    r"<script\b([^<>]*)>(.*?)(?:</script\s*>|\Z)", re.IGNORECASE | re.DOTALL
+# Blocks whose content a browser never runs as markup, matched left to right so
+# a "<!--" inside a script stays code and a "<script>" inside a comment stays
+# text: comments, raw-text and inert elements, and <script> itself (opening
+# tag attributes, then code up to its end tag or the end of the body). An
+# element name must end at whitespace, "/" or ">", so a custom element such as
+# <script-loader> or <style-provider> is not taken for one. Attributes stop at
+# the next "<" as well as ">", so a run of unclosed tags stays linear.
+_HTML_BLOCK_RE = re.compile(
+    r"<!--.*?(?:-->|\Z)"
+    r"|<(textarea|template|title|noscript|style|xmp)(?=[\s/>])[^<>]*>.*?(?:</\1\s*>|\Z)"
+    r"|<script(?=[\s/>])([^<>]*)>(.*?)(?:</script\s*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
 )
 _TYPE_ATTR_RE = re.compile(
     r"""(?:^|[\s/])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]*))""", re.IGNORECASE
 )
+# Types a page's own loader runs later in place of the browser: Cloudflare
+# Rocket Loader ("<hex>-text/javascript"), WP Rocket and LiteSpeed's delay.
+_DEFERRED_SCRIPT_TYPE_RE = re.compile(r"[0-9a-f]{8,}-text/javascript\Z")
+_DEFERRED_SCRIPT_TYPES = frozenset({
+    "text/rocketscript",
+    "rocketlazyloadscript",
+    "litespeed/javascript",
+})
 
 # What a reader sees: the text left once comments, scripts, styles, noscript
-# blocks and tags are removed. An unclosed block runs to the end of the body,
-# and a tag stops at the next "<" as well as ">", so neither pattern rescans.
+# and template blocks and tags are removed. An unclosed block runs to the end
+# of the body, and a tag stops at the next "<" as well as ">", so neither
+# pattern rescans.
 _INVISIBLE_BLOCK_RE = re.compile(
-    r"<!--.*?(?:-->|\Z)|<(script|style|noscript)\b.*?(?:</\1\s*>|\Z)",
+    r"<!--.*?(?:-->|\Z)"
+    r"|<(script|style|noscript|template)(?=[\s/>]).*?(?:</\1\s*>|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
 _TAG_RE = re.compile(r"<[^<>]*>")
 
+# A string literal in running code is kept when it is short and has no
+# whitespace: a vendor URL, a global's name ('istlWasHere'), a hex token.
+# Prose is neither: a page whose text rides in a hydration payload
+# (self.__next_f.push, window.__INITIAL_STATE__) quotes markers in long,
+# spaced strings, and those are emptied before any marker is looked for.
+_KEEP_STRING_MAX = 64
+_SPACED_RE = re.compile(r"\s|\\[nrtfv]|\\u0020|\\x20")
+
 
 def script_runs(attributes: str) -> bool:
-    """Whether a <script> with these opening-tag attributes is run by a browser."""
+    """Whether a <script> with these opening-tag attributes is run by a browser
+    (or by the page's own script loader, for a deferred type)."""
     found = _TYPE_ATTR_RE.search(attributes)
     if found is None:
         return True
     value = next(g for g in found.groups() if g is not None)
-    return value.strip(_HTML_WS).lower() in JS_SCRIPT_TYPES
+    value = value.strip(_HTML_WS).lower()
+    return (
+        value in JS_SCRIPT_TYPES
+        or value in _DEFERRED_SCRIPT_TYPES
+        or _DEFERRED_SCRIPT_TYPE_RE.match(value) is not None
+    )
 
 
-def executable_scripts(body: str) -> str:
-    """The attributes and code of the <script> elements a browser runs, lowercased.
+def running_scripts(body: str):
+    """``(attributes, code)`` of each <script> a browser runs, in order.
+
+    A script inside a comment, <template>, <textarea>, <noscript> or another
+    inert block is not one, nor is a data block such as
+    ``<script type="application/json">``.
+    """
+    for match in _HTML_BLOCK_RE.finditer(body):
+        attributes = match.group(2)
+        if attributes is not None and script_runs(attributes):
+            yield attributes, match.group(3)
+
+
+def code_without_quoted_text(code: str) -> str:
+    """*code* with comments dropped and each long or spaced string emptied."""
+    from wafer._tmd import (
+        _JS_CLOSERS,
+        _JS_EOL_RE,
+        _JS_REGEX_RE,
+        _JS_TOKEN_RE,
+        _VALUE,
+        _regex_can_start,
+    )
+
+    out: list[str] = []
+    pos = 0
+    prev = ""
+    regex_from = 0
+    search = _JS_TOKEN_RE.search
+    while (match := search(code, pos)) is not None:
+        start = match.start()
+        if start > pos:
+            chunk = code[pos:start]
+            out.append(chunk)
+            tail = chunk.rstrip()
+            if tail:
+                prev = tail[-16:]
+        token = match.group()
+        first = token[0]
+        pos = match.end()
+        closer = _JS_CLOSERS.get(first)
+        if closer is not None:
+            value = token[1:-1] if match.group(closer) is not None else token[1:]
+            if len(value) > _KEEP_STRING_MAX or _SPACED_RE.search(value):
+                out.append(first * 2)
+            else:
+                out.append(token)
+            prev = _VALUE
+        elif len(token) > 1:
+            out.append(" ")
+        else:
+            if start >= regex_from and _regex_can_start(prev):
+                regex = _JS_REGEX_RE.match(code, start)
+                if regex is not None:
+                    out.append(regex.group())
+                    prev = _VALUE
+                    pos = regex.end()
+                    continue
+                eol = _JS_EOL_RE.search(code, start)
+                regex_from = len(code) if eol is None else eol.start()
+            out.append("/")
+            prev = "/"
+    out.append(code[pos:])
+    return "".join(out)
+
+
+def executable_scripts(body: str, lowercase: bool = True) -> str:
+    """The attributes and code of the <script> elements a browser runs.
 
     A vendor's challenge loads its code here: a ``src`` on the vendor's host
     or path, or inline code naming its globals. A page that only writes about
-    the vendor has the same words in its text, in links, or in a data block
-    such as ``<script type="application/json">``, which is never run (GitHub
-    embeds each rendered document's raw text in one, 2026-12-09). Markers
-    found only there are quotes.
+    the vendor has the same words in its text, in links, in a data block such
+    as ``<script type="application/json">`` (GitHub embeds each rendered
+    document's raw text in one, 2026-12-09), or in long string literals of a
+    hydration payload, which are emptied here (``code_without_quoted_text``).
+    Markers found only there are quotes. Lowercased unless asked otherwise.
     """
     parts = []
-    for match in _SCRIPT_ELEMENT_RE.finditer(body):
-        if script_runs(match.group(1)):
-            parts.append(match.group(1))
-            parts.append(match.group(2))
-    return "\n".join(parts).lower()
+    for attributes, code in running_scripts(body):
+        parts.append(attributes)
+        parts.append(code_without_quoted_text(code))
+    joined = "\n".join(parts)
+    return joined.lower() if lowercase else joined
+
+
+def markup_tags(body: str) -> str:
+    """Every tag outside comments and raw-text blocks, lowercased, joined.
+
+    Attributes are markup a page is built from (a stylesheet's href, an
+    element's id); text naming the same words is not. A <script>'s own
+    opening tag counts, its code does not.
+    """
+    outside: list[str] = []
+    pos = 0
+    for match in _HTML_BLOCK_RE.finditer(body):
+        outside.append(body[pos : match.start()])
+        if match.group(2) is not None:
+            outside.append(f"<script{match.group(2)}>")
+        pos = match.end()
+    outside.append(body[pos:])
+    return " ".join(_TAG_RE.findall("".join(outside))).lower()
 
 
 def visible_text_length(body: str) -> int:

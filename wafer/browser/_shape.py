@@ -16,8 +16,9 @@ def wait_for_shape(solver, page, timeout_ms: int) -> bool:
     ``istlWasHere`` marker. After JS VM execution (~2-5s), the page
     navigates away from the interstitial, or replaces it in place
     (nordstrom.com, 2026-12-09), and sets deployment-specific cookies. We
-    poll until the marker is gone, or is only quoted by a page with text of
-    its own (see ``is_shape_interstitial``).
+    poll until the page is no longer the interstitial, judged exactly as
+    detection judges it (``is_shape_interstitial``): a page past it that
+    quotes a marker is content.
     """
     state = solver._start_browse(
         page,
@@ -29,9 +30,7 @@ def wait_for_shape(solver, page, timeout_ms: int) -> bool:
     while time.monotonic() < deadline:
         try:
             content = page.content()
-            if "istlwashere" not in content.lower() or not is_shape_interstitial(
-                content
-            ):
+            if not is_shape_interstitial(content):
                 solver._replay_browse_chunk(page, state, 1)
                 # Verify we landed on real content, not a block page.
                 # F5 Shape redirects blocked clients to a soft-block

@@ -17,8 +17,9 @@ import logging
 import re
 from urllib.parse import parse_qs, urlparse
 
+from wafer import _solvers
 from wafer._brave import is_brave_challenge
-from wafer._markup import executable_scripts, visible_text_length
+from wafer._markup import executable_scripts, markup_tags, visible_text_length
 from wafer._solvers import (
     is_akamai_interstitial,
     is_cookie_gate,
@@ -166,12 +167,27 @@ def _imperva_hooks_run(body_lower: str) -> bool:
     support.lutron.com's interstitial sets three in inline scripts (and names
     the resource only in a CSS url, 2026-12-09), while a page quoting a hook
     (GitHub's rendering of docs/site-list.md) has it only in text and a JSON
-    data block.
+    data block. The ``id="interstitial-inprogress"`` hook is an element's id,
+    so it counts as one, in the page's own tags.
     """
     if not any(hook in body_lower for hook in IMPERVA_INTERSTITIAL_HOOKS):
         return False
     scripts = executable_scripts(body_lower)
-    return any(hook in scripts for hook in IMPERVA_INTERSTITIAL_HOOKS)
+    if any(hook in scripts for hook in IMPERVA_INTERSTITIAL_HOOKS):
+        return True
+    return _IMPERVA_ID_HOOK_RE.search(markup_tags(body_lower)) is not None
+
+
+# The interstitial's progress element, as an id attribute of a real tag. A page
+# quoting it inside an attribute value has its quotes escaped (&quot;).
+_IMPERVA_ID_HOOK_RE = re.compile(
+    r"""<[a-z][^<>]*\sid\s*=\s*["']?interstitial-inprogress\b"""
+)
+# The Imperva resource loaded by the page: a src/href naming it, as the classic
+# interstitial's script and iframe do.
+_IMPERVA_RESOURCE_ATTR_RE = re.compile(
+    r"""\s(?:src|href|data)\s*=\s*["']?[^"'\s>]*_incapsula_resource"""
+)
 
 
 # Radware Bot Manager (the vendor formerly shipped as ShieldSquare) splits
@@ -277,6 +293,32 @@ def is_px_block_redirect(location: str) -> bool:
         return False
 
 
+# Amazon's captcha form posts to /errors/validateCaptcha.
+_AMAZON_CAPTCHA_FORM_RE = re.compile(
+    r"""<form\b[^<>]*\saction\s*=\s*["']?[^"'\s>]*/errors/validatecaptcha"""
+)
+
+
+def _akamai_behavioral_markup(body: str, both: bool) -> bool:
+    """The behavioral page's markers as its own element ids and classes
+    (sec-if-cpt-container, behavioral-content), not words in its text: the
+    docs describing the page name both (issue #4's class)."""
+    tags = markup_tags(body)
+    found = ("sec-if-cpt" in tags, "behavioral-content" in tags)
+    return all(found) if both else any(found)
+
+
+# The page's ``var arg1='<hex>'``, which the solver reads.
+_ACW_ARG1_RE = re.compile(r"\bvar\s+arg1\s*=")
+
+
+def _is_acw_page(body: str) -> bool:
+    """Alibaba Cloud WAF's page: ``var arg1=...`` assigned in code the page
+    runs. A write-up about the cookie quotes it in text, a code sample, a data
+    block or a hydration payload's strings (issue #4's class)."""
+    return _ACW_ARG1_RE.search(executable_scripts(body)) is not None
+
+
 _GEETEST_MARKERS = ("initgeetest4", "gcaptcha4.geetest.com", "gt4.js")
 _ARKOSE_MARKERS = ("arkoselabs.com", "funcaptcha")
 
@@ -303,7 +345,13 @@ def _matches_radware_markers(body_lower: str) -> bool:
     if not any(m in body_lower for m in RADWARE_SENSOR_MARKERS):
         return False
     scripts = executable_scripts(body_lower)
-    return any(m in scripts for m in RADWARE_SENSOR_MARKERS)
+    if not any(m in scripts for m in RADWARE_SENSOR_MARKERS):
+        return False
+    # The sensor rides on ordinary pages too; the template half must be part
+    # of the page (its stylesheet link, its script), not text naming the
+    # vendor, such as a cookie table listing "ShieldSquare".
+    markup = markup_tags(body_lower)
+    return any(m in markup or m in scripts for m in RADWARE_CHALLENGE_MARKERS)
 
 
 def is_radware_challenge(body: str) -> bool:
@@ -424,7 +472,13 @@ def is_ebay_splash_challenge(body: str) -> bool:
     payload's quotes (``&quot;serviceName&quot;``).
     """
     lower = body[:60_000].lower()
-    return "splashui" in lower and "/rs/c/challenge-" in lower
+    if "splashui" not in lower or "/rs/c/challenge-" not in lower:
+        return False
+    # Both are the page's own markup: the payload attribute of its logger
+    # script and its challenge bundle's src/href. A page quoting them (a
+    # README on PyPI) has them in text (issue #4's class).
+    tags = markup_tags(lower)
+    return "splashui" in tags and "/rs/c/challenge-" in tags
 
 
 def is_kasada_api_refusal(
@@ -653,7 +707,14 @@ def is_shape_interstitial(body: str, body_lower: str | None = None) -> bool:
         body_lower = body.lower()
     if "istlwashere" not in body_lower and "_imp_apg_r_" not in body:
         return False
-    return visible_text_length(body) < _SHAPE_MAX_VISIBLE_CHARS
+    if visible_text_length(body) >= _SHAPE_MAX_VISIBLE_CHARS:
+        return False
+    # Both real forms are running code: the interstitial's first statement,
+    # window['istlWasHere'] = true, and a script loaded from /_imp_apg_r_/.
+    # A short page or an app shell quoting the marker has it in text, a meta
+    # tag or a data block.
+    scripts = executable_scripts(body)
+    return "istlwashere" in scripts or "_imp_apg_r_" in scripts
 
 
 # Google's "unusual traffic" page (/sorry/index): a reCAPTCHA form posting
@@ -743,11 +804,13 @@ def is_px_captcha_page(body: str) -> bool:
         return False
     if "px-captcha" not in body or "_pxAppId" not in body:
         return False
-    return bool(
-        _PX_CAPTCHA_ELEMENT.search(body)
-        and _PX_APP_ID.search(body)
-        and _PX_CAPTCHA_LOADER.search(body)
-    )
+    if not _PX_CAPTCHA_ELEMENT.search(body):
+        return False
+    # The app id and the captcha loader are the page's running code (the
+    # loader may be a script src); a doc quoting the page has them in text or
+    # a code sample (issue #4's class).
+    scripts = executable_scripts(body, lowercase=False)
+    return bool(_PX_APP_ID.search(scripts) and _PX_CAPTCHA_LOADER.search(scripts))
 
 
 def is_akamai_denial(status_code: int, headers: dict[str, str], body: str) -> bool:
@@ -811,7 +874,7 @@ def detect_challenge(
     # --- Inline-solvable challenges (cheapest first) ---
 
     # ACW (Alibaba Cloud WAF) — acw_sc__v2 marker in body
-    if "acw_sc__v2" in body and "arg1" in body:
+    if "acw_sc__v2" in body and "arg1" in body and _is_acw_page(body):
         logger.info("Challenge detected: acw")
         return ChallengeType.ACW
 
@@ -883,14 +946,18 @@ def detect_challenge(
             logger.info("Challenge detected: recaptcha (reddit gate)")
             return ChallengeType.RECAPTCHA
 
-    # Amazon rate-limit captcha — status 200, small body, "Continue shopping"
+    # Amazon rate-limit captcha — status 200, small body, "Continue shopping".
+    # On an Amazon host, or carrying Amazon's own captcha form: a store's cart
+    # page with an Amazon Pay button, or wafer's CHANGELOG quoting the page,
+    # says the same words (issue #4). Without a URL (a direct call) the words
+    # alone still decide, as before.
     if status_code == 200 and len(body) < 50_000:
         body_lower = body.lower()
         if "continue shopping" in body_lower:
-            if (
-                "amazon" in body_lower
-                or "amzn" in body_lower
-                or "/errors/validatecaptcha" in body_lower
+            names_amazon = "amazon" in body_lower or "amzn" in body_lower
+            captcha_form = _AMAZON_CAPTCHA_FORM_RE.search(markup_tags(body_lower))
+            if captcha_form is not None or (
+                names_amazon and (url is None or _solvers._is_amazon_domain(url))
             ):
                 logger.info("Challenge detected: amazon")
                 return ChallengeType.AMAZON
@@ -937,7 +1004,9 @@ def detect_challenge(
             return ChallengeType.AKAMAI
         # Akamai behavioral challenge — tiny challenge page
         if status_code in _AKAMAI_BEHAVIORAL_STATUSES and len(body) < 10_000:
-            if "sec-if-cpt" in body or "behavioral-content" in body:
+            if ("sec-if-cpt" in body or "behavioral-content" in body) and (
+                _akamai_behavioral_markup(body, both=False)
+            ):
                 logger.info("Challenge detected (body): akamai behavioral")
                 return ChallengeType.AKAMAI
 
@@ -952,6 +1021,7 @@ def detect_challenge(
         and len(body) < 10_000
         and "sec-if-cpt" in body
         and "behavioral-content" in body
+        and _akamai_behavioral_markup(body, both=True)
     ):
         logger.info("Challenge detected (body): akamai behavioral")
         return ChallengeType.AKAMAI
@@ -1099,7 +1169,11 @@ def detect_challenge(
     #      never appear on real content pages, so they hold at any size, as
     #      long as one is in a script the page runs (see _imperva_hooks_run).
     if status_code == 200 and "_incapsula_resource" in body_lower:
-        if len(body) < 5_000 or _imperva_hooks_run(body_lower):
+        small_loader = len(body) < 5_000 and (
+            _IMPERVA_RESOURCE_ATTR_RE.search(markup_tags(body_lower)) is not None
+            or "_incapsula_resource" in executable_scripts(body_lower)
+        )
+        if small_loader or _imperva_hooks_run(body_lower):
             logger.info("Challenge detected (body): imperva interstitial")
             return ChallengeType.IMPERVA
 

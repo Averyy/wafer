@@ -6171,20 +6171,36 @@ class BrowserSolver:
                                     # (2026-12-09) left the page showing the
                                     # real site while the only document the
                                     # server sent was the 257 KB interstitial,
-                                    # and that went back as content. The page
-                                    # itself is what the solve earned.
-                                    if (
-                                        detect_challenge(
-                                            landed_status or 200,
-                                            {
-                                                **headers,
-                                                "set-cookie": "\n".join(set_cookie),
-                                            },
-                                            body.decode("utf-8", errors="replace"),
-                                            url=page.url,
-                                        )
-                                        is not None
+                                    # and that went back as content. When the
+                                    # document is the challenge being solved,
+                                    # the page itself is what the solve earned,
+                                    # once it is no longer that challenge too.
+                                    # Another verdict (a login page's own
+                                    # GeeTest) leaves the network bytes as is.
+                                    network_verdict = detect_challenge(
+                                        landed_status or 200,
+                                        {
+                                            **headers,
+                                            "set-cookie": "\n".join(set_cookie),
+                                        },
+                                        body.decode("utf-8", errors="replace"),
+                                        url=page.url,
+                                    )
+                                    if network_verdict is not None and (
+                                        network_verdict.value
+                                        in (challenge_type, dispatch_type)
                                     ):
+                                        if (
+                                            detect_challenge(
+                                                landed_status or 200,
+                                                {"content-type": "text/html"},
+                                                html,
+                                                url=page.url,
+                                            )
+                                            is not None
+                                        ):
+                                            idle(1)
+                                            continue
                                         body = None
                                         set_cookie = []
                                         used_network = False

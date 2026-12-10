@@ -27,6 +27,10 @@ each differently. Detection is shared; the solve path is not.
   the loader itself cannot be required in a script. A page that quotes a hook,
   such as GitHub's rendering of `docs/site-list.md`, has it only in text and in
   a `<script type="application/json">` data block, and is content (issue #4).
+  `id="interstitial-inprogress"` counts as an element's id in the page's own
+  tags. The under-5 KB branch needs `_Incapsula_Resource` in a `src`/`href` or
+  a running script, not in text. Long or spaced strings inside running
+  scripts (hydration payloads) are emptied before any hook is looked for.
 
 ## Two solve paths
 

@@ -358,13 +358,16 @@ class TestAkamai:
 
 class TestShape:
     def test_istlwashere_body_200(self):
-        """Shape interstitial: 200 + istlWasHere in body."""
-        body = '<html><head></head><body>istlWasHere</body></html>'
+        """Shape interstitial: 200 + istlWasHere as its script's first statement."""
+        body = (
+            "<html><head><title></title></head><body>"
+            "<script>window['istlWasHere'] = true;</script></body></html>"
+        )
         assert detect_challenge(200, {}, body) == ChallengeType.SHAPE
 
     def test_istlwashere_case_insensitive(self):
         """istlWasHere detection is case-insensitive."""
-        body = '<html><body>IstlWasHere</body></html>'
+        body = "<html><body><script>window['IstlWasHere']=true;</script></body></html>"
         assert detect_challenge(200, {}, body) == ChallengeType.SHAPE
 
     def test_imp_apg_r_body(self):
@@ -411,17 +414,117 @@ class TestShape:
         verdicts = {}
         for doc in docs:
             text = doc.read_text()
+            escaped = json.dumps(text).replace("<", "\\u003c")
             data = json.dumps({"rawLines": text.splitlines()}).replace("<", "\\u003c")
-            page = (
-                f"<!DOCTYPE html><html><head><title>{doc.name}</title></head><body>"
-                f"<article><pre>{html.escape(text)}</pre></article>"
-                f'<script type="application/json" data-target="react-app.embeddedData">'
-                f"{data}</script></body></html>"
-            )
-            verdict = detect_challenge(200, {"content-type": "text/html"}, page)
-            if verdict is not None:
-                verdicts[doc.name] = verdict
+            pages = {
+                # A code host: escaped text and a JSON data block.
+                "code host": (
+                    f"<!DOCTYPE html><html><head><title>{doc.name}</title></head>"
+                    f"<body><article><pre>{html.escape(text)}</pre></article>"
+                    '<script type="application/json" '
+                    f'data-target="react-app.embeddedData">{data}</script></body></html>'
+                ),
+                # A Next.js App Router page: the text rides in a running script.
+                "hydration": (
+                    f"<html><body><article><p>{html.escape(text[:2000])}</p></article>"
+                    f"<script>self.__next_f.push([1,{escaped}])</script></body></html>"
+                ),
+                # A client-rendered shell: nothing visible, the text in state.
+                "app state": (
+                    '<html><body><div id="app"></div><script>'
+                    f"window.__INITIAL_STATE__ = {{\"doc\": {escaped}}};"
+                    "</script></body></html>"
+                ),
+            }
+            for shape, page in pages.items():
+                verdict = detect_challenge(
+                    200,
+                    {"content-type": "text/html"},
+                    page,
+                    url=f"https://docs.example/{doc.name}",
+                )
+                if verdict is not None:
+                    verdicts[(doc.name, shape)] = verdict
         assert verdicts == {}
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            # A social post's app shell: the text only in meta and noscript.
+            '<html><head><meta property="og:description" content="returns SHAPE'
+            ' for any body containing istlWasHere"></head><body><div id="app">'
+            "<noscript>Enable JavaScript</noscript></div></body></html>",
+            "<html><body><p>Shape marks its page with istlWasHere.</p></body></html>",
+            # A write-up whose code sample sits in a data block.
+            "<html><body><article><p>acw_sc__v2 is computed from arg1</p></article>"
+            '<script type="application/json">{"rawLines":["var arg1='
+            "'3F7E4A1B0123456789abcdef0123456789abcdef';\"]}</script></body></html>",
+            # A blog post quoting Akamai's interstitial, quotes unescaped.
+            '<html><body><pre><code>var i = 1793762341; var j = i + Number("1251"'
+            ' + "02029");\nxhr.open("POST", "/_sec/verify?provider=interstitial",'
+            ' false);\n{"bm-verify": "AAQAAAAOAAAA"}</code></pre></body></html>',
+            "<html><body><p>The page has a sec-if-cpt container and a "
+            "behavioral-content div.</p></body></html>",
+            "<html><body><p>splashui loads https://ir.ebaystatic.com/rs/c/"
+            "challenge-abc.js</p></body></html>",
+            "<html><body><p>The loader is /_Incapsula_Resource?SWJIYLWA=1</p>"
+            "</body></html>",
+            # A Radware-protected page whose cookie table names the vendor.
+            '<html><head><script>var __uzdbm_1="x"; w["SSJSConnectorObj"]={};'
+            "</script></head><body><table><tr><td>ShieldSquare (Radware Bot "
+            "Manager)</td></tr></table></body></html>",
+            # Vendor includes that never run: commented out, or in a template.
+            '<html><body><!-- <script src="https://static.geetest.com/v4/gt4.js">'
+            "</script> --><p>hi</p></body></html>",
+            '<html><body><template><script src="https://client-api.arkoselabs.com/'
+            'v2/KEY/api.js"></script></template></body></html>',
+            # A custom element is not <style>, so the article stays visible.
+            "<html><body><style-provider><article><p>"
+            + "Shape's interstitial explained. " * 60
+            + "</p><code>istlWasHere</code></article></style-provider></body></html>",
+        ],
+    )
+    def test_a_page_quoting_markers_is_content(self, page):
+        assert detect_challenge(200, {"content-type": "text/html"}, page) is None
+
+    def test_a_cart_page_with_amazon_pay_is_not_amazons_captcha(self):
+        page = (
+            '<html><head><script src="https://static-na.payments-amazon.com/'
+            'checkout.js"></script></head><body><a href="/collections/all">'
+            "Continue shopping</a></body></html>"
+        )
+        verdict = detect_challenge(200, {}, page, url="https://shop.example/cart")
+        assert verdict is None
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            # Cloudflare Rocket Loader renames scripts and runs them itself.
+            (
+                "<html><body><button>Continue</button><script type="
+                '"4a0f6c1d5d3e0b2c1b8a9f7e-text/javascript">document.cookie='
+                '"fcc_continue=1; Path=/";location.reload();</script>'
+                '<script src="/cdn-cgi/scripts/7d0fa10a/cloudflare-static/'
+                'rocket-loader.min.js" defer></script></body></html>',
+                ChallengeType.COOKIE_GATE,
+            ),
+            # Imperva's interstitial with only its progress element as a hook.
+            (
+                '<html><head><script src="/_Incapsula_Resource?SWJIYLWA=719d34d3">'
+                '</script></head><body><div id="interstitial-inprogress" '
+                'style="display: none"></div><!-- ' + "x" * 6000 + " --></body></html>",
+                ChallengeType.IMPERVA,
+            ),
+            (
+                '<html><body><form method="get" action="/errors/validateCaptcha">'
+                "<button>Continue shopping</button></form></body></html>",
+                ChallengeType.AMAZON,
+            ),
+        ],
+    )
+    def test_real_pages_in_other_shapes_still_detect(self, page, expected):
+        verdict = detect_challenge(200, {}, page, url="https://www.example.com/x")
+        assert verdict == expected
 
     def test_200_without_shape_markers_not_challenge(self):
         """Normal 200 page is not Shape."""

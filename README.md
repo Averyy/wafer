@@ -366,17 +366,17 @@ and handles them automatically. The "Handled by" column shows how: `inline`
 | Akamai | `_abck` cookie patterns, sensor script references, a refusal page setting `bm_so`, the bm-verify interstitial (`/_sec/verify?provider=interstitial`) | browser; the interstitial inline |
 | Akamai access denial (`akamai_denied`) | HTTP 403 from the Akamai edge (`x-reference-error`) with Mouser's denial title, no PerimeterX cookie or markup | browser, one attempt; a persistent denial is raised without rotating |
 | DataDome | `datadome` cookie, challenge page markers | browser |
-| PerimeterX / HUMAN | `_px` cookies, captcha div, press-and-hold, a 3xx to the `/blocked` or `/are-you-human` block page | browser |
+| PerimeterX / HUMAN | `_px` cookies, captcha page (mount element plus app id and loader in its scripts), press-and-hold, a 3xx to the `/blocked` or `/are-you-human` block page | browser |
 | Imperva / Incapsula | `reese84`/`___utmvc` cookie, `_Incapsula_Resource` script, 200 "Pardon Our Interruption" interstitial | inline (native-TLS) + browser under load |
 | Kasada | `429` with Kasada script markers; a signed API's bare 403/429 with `x-kpsdk-*` headers, whatever its content type | browser (a signed API call is made from the site's page) |
 | F5 Shape | `istlWasHere` interstitial page with no text of its own | browser |
 | Radware Bot Manager | Radware sensor in a script the page runs, plus a captcha-template marker (`captcha.perfdrive.com`, `SSJSInternal`); served as a plain 200 | inline (clearance replay) |
 | AWS WAF | `aws-waf-token` cookie, `AwsWafIntegration` script | browser |
-| ACW (Alibaba) | `acw_sc__v2` challenge script | inline |
+| ACW (Alibaba) | `acw_sc__v2` with `var arg1=` in a script the page runs | inline |
 | Proof-of-work gate | `POW_CHALLENGE_DATA` script, served as a plain HTTP 202 (redflagdeals.com) | inline (SHA-256 solve) |
 | Cookie gate | small page whose inline script writes a fixed `document.cookie` and reloads, e.g. a "Continue" button (fccid.io, fcc.report) | inline (writes the cookie) |
 | TMD | TMD session validation pattern | inline (+ browser slider) |
-| Amazon | CAPTCHA page with `amzn` markers | inline |
+| Amazon | "Continue shopping" CAPTCHA page on an Amazon host, or with its `validateCaptcha` form | inline |
 | Reddit | cold-session JSON block, 200 HTML verification, or "Prove your humanity" reCAPTCHA page (JSON reads skip them via the app API) | inline first; optional browser cookie recovery; a reCAPTCHA that survives is `recaptcha` |
 | Brave Search PoW | First-party Svelte `/captcha` work set or hydrated captcha wrapper on `search.brave.com` | browser (Argon2id + complete blind-token protocol) |
 | Google SearchGuard | Google `/search` JS shell with SearchGuard protocol markers | inline QuickJS-NG (experimental) |

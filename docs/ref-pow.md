@@ -22,6 +22,9 @@ one). Nothing else about the script's text is assumed, so an obfuscation pass
 cannot silently turn the gate back into content. A page that only quotes the
 object (a bug report, this file, an HTML-rendered doc with escaped tags) is
 not detected, and a real document that embeds all of it fails the size cap.
+Since 2026-12-09 the assignment must be code a running script executes, outside
+any long or spaced string: a code host's JSON data block and a hydration
+payload (`self.__next_f.push(...)`) quote it inside strings (issue #4).
 `tests/test_challenge.py` feeds this very file to the detector as a negative
 control.
 

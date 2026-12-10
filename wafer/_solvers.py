@@ -18,7 +18,7 @@ from urllib.parse import urlencode, urljoin, urlparse
 
 from wafer._bytes import as_text
 from wafer._cookies import cookie_domain_matches, registrable_domain
-from wafer._markup import script_runs
+from wafer._markup import code_without_quoted_text, executable_scripts, running_scripts
 
 logger = logging.getLogger("wafer")
 
@@ -93,19 +93,11 @@ _POW_DEADLINE_STRIDE = 4096
 # ``POW_CHALLENGE_DATA={`` costs one short scan per occurrence, not one scan
 # to end-of-body each (the naive ``(.*?)\}`` form is quadratic).
 _POW_DATA_RE = re.compile(r"POW_CHALLENGE_DATA\s*=\s*\{([^{}]*)\}")
-# Detection form: the object must open inside a <script> element, with nothing
-# but script text between the tag and the assignment. Prose that quotes the
-# object, and an HTML-rendered doc whose tags are escaped, both fail this;
-# the real page is exactly ``<script>\n window.POW_CHALLENGE_DATA={``.
-# A data block (``<script type="application/json">``, as a code host embeds a
-# document's raw text) is never run, so the script must be one a browser runs.
-# The attribute scan is bounded (``{0,512}``) so a body stuffed with ``<script``
-# and no ``>`` costs at most 512 chars per occurrence instead of a scan to
-# end-of-body each; with that, and ``[^<]*`` / ``[^{}]*`` unable to cross
-# their delimiters, every start position does bounded work.
-_POW_SCRIPT_RE = re.compile(
-    r"<script([^>]{0,512})>[^<]*POW_CHALLENGE_DATA\s*=\s*\{[^{}]*\}", re.IGNORECASE
-)
+# Detection form: the object is assigned in the code of a script the page
+# runs, outside any string. Prose quoting it, an HTML-rendered doc whose tags
+# are escaped, a data block (``<script type="application/json">``, as a code
+# host embeds a document's raw text) and a hydration payload's long strings
+# all fail this; the real page is exactly ``<script>\n window.POW_CHALLENGE_DATA={``.
 _POW_FIELD_RE = re.compile(r"(\w+)\s*:\s*'([^']*)'")
 # Real values: nonce 32 hex, hmac 24 hex. Bounded so a page cannot hand back
 # a megabyte cookie, bloat the cache file, or stretch the hash preimage until
@@ -145,7 +137,11 @@ def is_pow_challenge(body: str) -> bool:
         return False
     if "POW_CHALLENGE_DATA" not in body or POW_COOKIE_NAME not in body:
         return False
-    return any(script_runs(m.group(1)) for m in _POW_SCRIPT_RE.finditer(body))
+    return any(
+        _POW_DATA_RE.search(code_without_quoted_text(code)) is not None
+        for _, code in running_scripts(body)
+        if "POW_CHALLENGE_DATA" in code
+    )
 
 
 @dataclass(frozen=True)
@@ -313,7 +309,6 @@ COOKIE_GATE_MAX_PAGE_BYTES = 20_000
 # as it is in the browser.
 _COOKIE_GATE_MAX_MAX_AGE = 86_400
 
-_SCRIPT_OPEN_RE = re.compile(r"<script\b([^>]{0,512})>", re.IGNORECASE)
 # Any write to document.cookie, and the subset that writes a string literal
 # with nothing appended (``"a=" + x`` fails the lookahead).
 _COOKIE_WRITE_RE = re.compile(r"document\.cookie\s*=(?!=)")
@@ -338,13 +333,14 @@ def _gate_cookie_writes(body: str) -> list[str] | None:
     """
     if len(body) > COOKIE_GATE_MAX_PAGE_BYTES or "document.cookie" not in body:
         return None
-    for match in _SCRIPT_OPEN_RE.finditer(body):
-        if "src=" in match.group(1).lower() or not script_runs(match.group(1)):
+    for attributes, script in running_scripts(body):
+        if "src=" in attributes.lower():
             continue
-        end = body.find("</script", match.end())
-        script = body[match.end() : end if end != -1 else len(body)]
         reload = _RELOAD_RE.search(script)
+        # The reload must be code, not words inside a string of the script.
         if reload is None:
+            continue
+        if _RELOAD_RE.search(code_without_quoted_text(script)) is None:
             continue
         before = script[: reload.start()]
         literals = list(_COOKIE_LITERAL_RE.finditer(before))
@@ -466,7 +462,10 @@ def is_akamai_interstitial(body: str) -> bool:
         return False
     if _AKAMAI_VERIFY_PATH not in body or "bm-verify" not in body:
         return False
-    return _AKAMAI_POW_RE.search(body) is not None
+    # The arithmetic is code the page runs; a post quoting it has it in text
+    # or a code sample, where wafer would otherwise POST to the post's own
+    # site (issue #4's class).
+    return _AKAMAI_POW_RE.search(executable_scripts(body, lowercase=False)) is not None
 
 
 def parse_akamai_interstitial(body: str, url: str) -> dict | None:
