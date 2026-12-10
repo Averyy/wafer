@@ -12,6 +12,7 @@ import wreq.exceptions
 from wreq import Method
 
 from wafer._base import (
+    _REDIRECT_CREDENTIAL_KWARGS,
     _RENDER_CHALLENGE_BUDGET,
     _TURNSTILE_PAGE_CHECK_BYTES,
     _TURNSTILE_PAGE_CHECK_SECONDS,
@@ -1908,6 +1909,10 @@ class AsyncSession(BaseSession):
             time.monotonic() + timeout_secs,
             max_size=effective_max_size,
             use_solve_origin=False,
+            # A solve whose page passes through has still imported its
+            # state; without this it reported False with 23 cookies earned
+            # (shoppersdrugmart.ca's Akamai, 2026-12-09).
+            state_only=True,
         )
         return result is True
 
@@ -2468,7 +2473,7 @@ class AsyncSession(BaseSession):
         original_method = method
         original_body_kwargs = {
             key: kwargs[key]
-            for key in ("body", "form", "json")
+            for key in ("body", "form", "json", *_REDIRECT_CREDENTIAL_KWARGS)
             if key in kwargs
         }
         original_extra_headers = extra_headers
@@ -2499,6 +2504,10 @@ class AsyncSession(BaseSession):
         native_retries = 0
         redirects_followed = 0
         history: list[HistoryEntry] = []
+        # The first request's Referer, kept across its redirects as a browser
+        # keeps it (see _redirect_referer); None until a redirect is followed.
+        first_referer: str | None = None
+        redirect_referer: str | None = None
 
         logger.debug("%s host=%s", method, extract_domain(url) or "unknown")
 
@@ -2537,7 +2546,9 @@ class AsyncSession(BaseSession):
                     if self._rate_limiter:
                         self._rate_limiter.record(domain)
                     self._record_success(domain)
-                    self._record_url(current_url)
+                    self._record_url(
+                        current_url, native_resp.headers.get("content-type", "")
+                    )
                     return native_resp
                 # Transport error or a transient (rate-based) reese84 page.
                 # OpenSSL is the only path that works for this pinned host, so
@@ -2605,8 +2616,15 @@ class AsyncSession(BaseSession):
                         self._rebuild_client()
 
             # Rebuild merged headers each iteration (fingerprint may rotate)
+            hop_headers = extra_headers
+            if (
+                redirect_referer is not None
+                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
+                and not any(k.lower() == "referer" for k in (extra_headers or {}))
+            ):
+                hop_headers = {**(extra_headers or {}), "Referer": redirect_referer}
             kwargs["headers"] = self._build_headers(
-                current_url, extra_headers, method=method
+                current_url, hop_headers, method=method
             )
 
             # Clamp per-attempt timeout to remaining deadline so a
@@ -2850,8 +2868,18 @@ class AsyncSession(BaseSession):
                         current_url,
                         new_url,
                     )
-                    # Track referer from pre-redirect URL
-                    self._record_url(current_url)
+                    # A browser keeps the first request's Referer across
+                    # redirects; the redirecting URL never becomes one.
+                    if first_referer is None:
+                        first_referer = next(
+                            (
+                                v
+                                for k, v in kwargs["headers"].items()
+                                if k.lower() == "referer"
+                            ),
+                            "",
+                        )
+                    redirect_referer = self._redirect_referer(first_referer, new_url)
                     cross_origin = self._is_cross_origin(current_url, new_url)
                     drop_credentials = self._redirect_drops_credentials(
                         current_url, new_url
@@ -3313,6 +3341,8 @@ class AsyncSession(BaseSession):
                     domain = extract_domain(url) or url
                     redirects_followed = 0
                     history = []
+                    first_referer = None
+                    redirect_referer = None
                     m = original_m
                     method = original_method
                     kwargs.update(original_body_kwargs)
@@ -3323,6 +3353,8 @@ class AsyncSession(BaseSession):
                     domain = extract_domain(url) or url
                     redirects_followed = 0
                     history = []
+                    first_referer = None
+                    redirect_referer = None
                     m = original_m
                     method = original_method
                     kwargs.update(original_body_kwargs)
@@ -3456,7 +3488,9 @@ class AsyncSession(BaseSession):
                         if self._rate_limiter:
                             self._rate_limiter.record(domain)
                         self._record_success(domain)
-                        self._record_url(current_url)
+                        self._record_url(
+                            current_url, native_resp.headers.get("content-type", "")
+                        )
                         logger.info(
                             "Imperva bypassed via native-TLS (host pinned)",
                         )
@@ -3807,7 +3841,7 @@ class AsyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
-            self._record_url(current_url)
+            self._record_url(current_url, content_type)
             # Mark host 200-capable (non-empty 2xx body) so a later empty 200
             # is treated as an identity-hot signal worth a rotation.
             if 200 <= status < 300 and body and body.strip():

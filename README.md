@@ -216,7 +216,7 @@ session = SyncSession(emulation=Emulation.Chrome154)
 
 The `sec-ch-ua` header is auto-generated to match the emulated Chrome version using the same GREASE algorithm as Chromium source. As in Chrome, the low-entropy hints go on every request and the high-entropy ones only to an origin that asked with `Accept-CH` (a `Critical-CH` response is resent once); only a POST-style navigation (a form submission) carries `Cache-Control: max-age=0`.
 
-Referer is set automatically from the last URL fetched on the same host, with the `Sec-Fetch-Site` it implies (`same-origin`, like a link click).
+Referer is set automatically from the last HTML page fetched on the same host, with the `Sec-Fetch-Site` it implies (`same-origin`, like a link click). An API or other non-HTML response never becomes a Referer, and a redirect hop keeps the first request's Referer (only its origin when the hop leaves the origin), as browsers do.
 
 ### Non-Chrome family profiles (Firefox / Edge)
 

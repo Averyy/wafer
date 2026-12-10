@@ -647,10 +647,13 @@ Recipe and request format: `docs/ref-google-research.md`; verified document IDs:
 
 ## What Wafer Handles (do not reimplement)
 
-- **Redirects** - followed (POST becomes GET on 301/302/303); `Authorization`
-  stripped cross-origin; body headers dropped with the body
-- **Referer** - the last URL fetched on that host, with matching
-  `Sec-Fetch-Site`; yours wins
+- **Redirects** - followed (POST becomes GET on 301/302/303); credentials
+  (`Authorization`, `Cookie`, `auth=`, `cookies=`) dropped to another host or
+  from https to http; body headers dropped with the body. Each hop keeps the
+  first request's Referer (origin only to another origin), as browsers do
+- **Referer** - the last HTML page fetched on that host (an API or other
+  non-HTML response never becomes one), with matching `Sec-Fetch-Site`; yours
+  wins
 - **Cookies**, **decompression** (gzip/br/zstd), **charset decoding**
 - **WAF challenges** - detected, solved, retried
 - **Rate limiting** when `rate_limit` is set

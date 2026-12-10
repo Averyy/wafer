@@ -137,6 +137,12 @@ _BROWSER_OUTCOMES = ("refused", "cleared", "failed")
 _REDIRECT_CREDENTIAL_KWARGS = ("auth", "bearer_auth", "basic_auth", "cookies")
 
 
+def _is_page_content_type(content_type: str) -> bool:
+    """Whether a response's Content-Type is a page a browser would show."""
+    media = content_type.split(";", 1)[0].strip().lower()
+    return media in ("", "text/html", "application/xhtml+xml")
+
+
 def _solver_report_outcome(report: dict, reported: bool) -> str | None:
     """The outcome of a solve that returned None, from the report the solver
     filled in (``BrowserSolver.solve(report=...)``), or None when the solver
@@ -2279,6 +2285,7 @@ class BaseSession:
 
         # Full merged headers (same logic as before)
         merged = dict(client_headers)
+        auto_referer: str | None = None
 
         parsed = urlparse(url)
         domain = parsed.hostname or ""
@@ -2344,8 +2351,7 @@ class BaseSession:
         else:
             # Normal referer chain: auto-set from last URL on same hostname
             if "Referer" not in merged and domain in self._last_url:
-                merged["Referer"] = self._last_url[domain]
-                logger.debug("Auto-Referer: %s", self._last_url[domain])
+                merged["Referer"] = auto_referer = self._last_url[domain]
             if self._is_chromium_navigation():
                 # High-entropy hints only to an origin that asked for them
                 # with Accept-CH, as Chrome does.
@@ -2380,6 +2386,21 @@ class BaseSession:
                     if existing != key:
                         del merged[existing]
                 merged[key] = value
+
+        if auto_referer is not None:
+            # Logged after the overrides, so the line says what is sent: a
+            # caller's Referer (or "" to suppress) replaces the automatic one.
+            sent = next(
+                (v for k, v in merged.items() if k.lower() == "referer"), ""
+            )
+            if sent == auto_referer:
+                logger.debug("Auto-Referer: %s", auto_referer)
+            else:
+                logger.debug(
+                    "Referer: %s (caller's; auto would have been %s)",
+                    sent or "(suppressed)",
+                    auto_referer,
+                )
 
         if not self._embed:
             self._align_sec_fetch_site(merged, url, extra)
@@ -2560,8 +2581,20 @@ class BaseSession:
             or repr(current).endswith("16_5")
         )
 
-    def _record_url(self, url: str) -> None:
-        """Record the URL for referer chain tracking."""
+    def _record_url(self, url: str, content_type: str | None = None) -> None:
+        """Record a page as the Referer of the session's next request to its host.
+
+        Only a document a browser shows becomes a Referer: a navigation's is
+        the page the user is on, and a fetch's is the page that issued it,
+        never an earlier fetch. So a response that is not HTML (JSON, a
+        GraphQL answer, a paged API read) is not recorded; before this, its
+        URL, query string and any API key in it went out as the next page's
+        Referer (fetchaller's live grocery logs, 2026-12-09). ``content_type``
+        None means the caller knows the URL is a page (a rendered document, a
+        homepage visited on purpose); an empty one is taken as a page too.
+        """
+        if content_type is not None and not _is_page_content_type(content_type):
+            return
         domain = urlparse(url).hostname
         if domain:
             self._last_url[domain] = url
@@ -2883,6 +2916,35 @@ class BaseSession:
         old_host = urlparse(old_url).hostname or ""
         new_host = urlparse(new_url).hostname or ""
         return old_host != new_host
+
+    @staticmethod
+    def _redirect_referer(original: str, new_url: str) -> str:
+        """The Referer a redirect hop sends, given the first request's.
+
+        A browser keeps a request's referrer across its redirects and applies
+        the default policy (strict-origin-when-cross-origin) to each hop: the
+        full URL to the same origin, the origin alone to another, nothing
+        from https down to http. wafer used to send the redirecting URL
+        instead, which no browser does. "" means none.
+        """
+        if not original:
+            return ""
+        ref, new = urlparse(original), urlparse(new_url)
+        if ref.scheme.lower() == "https" and new.scheme.lower() == "http":
+            return ""
+
+        def origin(parts) -> tuple[str, str, int | None]:
+            scheme = parts.scheme.lower()
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            default = 443 if scheme == "https" else 80 if scheme == "http" else None
+            return scheme, (parts.hostname or "").lower(), port or default
+
+        if origin(ref) == origin(new):
+            return original
+        return f"{ref.scheme}://{ref.netloc.rsplit('@', 1)[-1]}/"
 
     @staticmethod
     def _redirect_drops_credentials(old_url: str, new_url: str) -> bool:

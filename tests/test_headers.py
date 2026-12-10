@@ -102,6 +102,57 @@ class TestRefererChain:
         assert headers.get("Referer") == "https://google.com"
 
     @patch("time.sleep")
+    def test_an_api_response_never_becomes_a_referer(self, mock_sleep):
+        # fetchaller's grocery logs, 2026-12-09: a GraphQL / JSON call's URL,
+        # query and API key went out as the next page's Referer.
+        html = {"content-type": "text/html; charset=utf-8"}
+        session, mock = make_sync_session([
+            MockResponse(200, headers=html, body="page"),
+            MockResponse(200, headers={"content-type": "application/json"}, body="{}"),
+            MockResponse(200, headers=html, body="next page"),
+        ])
+        session.get("https://example.com/page")
+        session.get("https://example.com/api?key=secret")
+        session.get("https://example.com/next")
+        referers = [kw["headers"].get("Referer") for _, _, kw in mock.request_log]
+        assert referers == [None, "https://example.com/page", "https://example.com/page"]
+
+    @patch("time.sleep")
+    def test_a_redirect_hop_keeps_the_first_requests_referer(self, mock_sleep):
+        # A browser keeps the referrer across redirects, cut to the origin
+        # for another host; the redirecting URL is never the Referer.
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session([
+            MockResponse(200, headers=html, body="page"),
+            MockResponse(302, headers={"location": "https://example.com/final"}),
+            MockResponse(302, headers={"location": "https://other.example/landed"}),
+            MockResponse(200, headers=html, body="landed"),
+        ])
+        session.get("https://example.com/page")
+        session.get("https://example.com/go")
+        referers = [kw["headers"].get("Referer") for _, _, kw in mock.request_log]
+        assert referers == [
+            None,
+            "https://example.com/page",
+            "https://example.com/page",
+            "https://example.com/",
+        ]
+
+    @patch("time.sleep")
+    def test_the_log_names_the_referer_actually_sent(self, mock_sleep, caplog):
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session([
+            MockResponse(200, headers=html, body="page"),
+            MockResponse(200, headers=html, body="other"),
+        ])
+        session.get("https://example.com/page?key=secret")
+        with caplog.at_level(logging.DEBUG, logger="wafer"):
+            session.get("https://example.com/other", headers={"Referer": ""})
+        assert "Referer" not in mock.last_kwargs["headers"]
+        assert "Auto-Referer: https://example.com/page?key=secret" not in caplog.text
+        assert "Referer: (suppressed) (caller's; auto would have been" in caplog.text
+
+    @patch("time.sleep")
     def test_referer_chain_is_a_same_origin_link_click(self, mock_sleep):
         """A navigation with a Referer came from that page: Chrome never
         sends Sec-Fetch-Site: none beside a Referer."""
@@ -190,6 +241,18 @@ class TestRefererChain:
 
         headers = mock.last_kwargs.get("headers", {})
         assert headers.get("Referer") == "https://example.com/a"
+
+    async def test_async_redirect_hop_keeps_the_first_requests_referer(self):
+        html = {"content-type": "text/html"}
+        session, mock = make_async_session([
+            MockResponse(200, headers=html, body="page"),
+            MockResponse(302, headers={"location": "https://other.example/landed"}),
+            MockResponse(200, headers=html, body="landed"),
+        ])
+        await session.get("https://example.com/page")
+        await session.get("https://example.com/go")
+        referers = [kw["headers"].get("Referer") for _, _, kw in mock.request_log]
+        assert referers == [None, "https://example.com/page", "https://example.com/"]
 
 
 # ---------------------------------------------------------------------------
