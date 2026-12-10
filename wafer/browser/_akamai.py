@@ -27,8 +27,12 @@ def _document_head(page) -> tuple[int, str]:
     try:
         length, head = json.loads(_quiet_read(page, _DOCUMENT_HEAD))
         return int(length), str(head)
-    except Exception:
-        logger.debug("Akamai document read failed", exc_info=True)
+    except Exception as exc:
+        # Expected while the behavioral page replaces itself with the real
+        # document; the next poll reads the landed page. One line with the
+        # reason, not a traceback (3 of 4 shoppersdrugmart.ca solves logged
+        # one, 2026-12-09).
+        logger.debug("Akamai document read failed: %s", exc)
         return 0, ""
 
 

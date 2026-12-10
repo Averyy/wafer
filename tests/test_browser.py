@@ -1105,6 +1105,37 @@ class TestSyncBrowserSolveIntegration:
         assert mock_solver.solve_calls == [(issued, "tmd")]
         assert mock_solver.solve_kwargs[0]["embedder"] is None
 
+    def test_browser_solve_challenge_is_true_when_the_page_passed_through(self):
+        # shoppersdrugmart.ca, 2026-12-09: the Akamai solve imported 23 cookies
+        # and the browser handed back the page itself; the call said False.
+        mock_solver = MockBrowserSolver(
+            result=SolveResult(
+                cookies=[
+                    {
+                        "name": "_abck",
+                        "value": "solved",
+                        "domain": ".example.com",
+                        "path": "/",
+                        "expires": time.time() + 3600,
+                    }
+                ],
+                user_agent="Chrome/145.0.0.0",
+                response=CapturedResponse(
+                    url="https://www.example.com/category",
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    body=b"<html><body>" + b"real page " * 200 + b"</body></html>",
+                ),
+            )
+        )
+        session, _ = make_sync_session(
+            [MockResponse(200)], browser_solver=mock_solver, use_cookie_jar=True
+        )
+
+        assert session.browser_solve_challenge(
+            "https://www.example.com/category", "akamai", timeout=5
+        )
+
     def test_browser_solve_challenge_rejects_unknown_type(self):
         session, _ = make_sync_session(
             [MockResponse(200)], browser_solver=MockBrowserSolver()

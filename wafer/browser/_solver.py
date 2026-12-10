@@ -3186,10 +3186,13 @@ def _quiet_read(page, expression: str):
             "userGesture": False,
         },
     )
-    if reply.get("exceptionDetails"):
-        raise RuntimeError(
-            f"Page read failed: {reply['exceptionDetails'].get('text')}"
-        )
+    details = reply.get("exceptionDetails")
+    if details:
+        # "text" is CDP's generic "Uncaught"; the thrown value's description
+        # says what failed (a TypeError on a document mid-replacement, ...).
+        thrown = (details.get("exception") or {}).get("description") or ""
+        reason = thrown.splitlines()[0] if thrown else details.get("text")
+        raise RuntimeError(f"Page read failed: {reason}")
     return (reply.get("result") or {}).get("value")
 
 
