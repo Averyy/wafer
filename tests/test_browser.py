@@ -423,6 +423,73 @@ class TestBrowserSolverInit:
         finally:
             solver.close()
 
+    @pytest.mark.parametrize(
+        "build, headless, overridden",
+        [
+            # Headed Google Chrome already reports what the override would set,
+            # and the override moves User-Agent up in a worker script's request.
+            ("Google Chrome 159.0.8154.59 ", False, False),
+            ("Google Chrome 159.0.8154.59 ", True, True),
+            # These report a brand of their own.
+            ("Google Chrome for Testing 154.0.8037.98", False, True),
+            ("Chromium 159.0.8154.59 built on Debian", False, True),
+        ],
+    )
+    def test_headed_google_chrome_keeps_its_own_identity(
+        self, tmp_path, build, headless, overridden
+    ):
+        chrome = tmp_path / "chrome"
+        chrome.write_text(f"#!/bin/sh\necho '{build}'\n")
+        chrome.chmod(0o755)
+        solver = BrowserSolver(headless=headless, executable_path=str(chrome))
+        solver._browser_ua = "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36"
+        solver._browser_version = "159.0.8154.59"
+        page = MagicMock()
+        page._wafer_headless_patched = False
+        cdp = page.context.new_cdp_session.return_value
+        try:
+            solver._ensure_browser_installed()
+            with patch("wafer.browser._solver._harden_child_targets") as harden:
+                solver._setup_headless_patches(page)
+            sent = [call.args[0] for call in cdp.send.call_args_list]
+            assert ("Emulation.setUserAgentOverride" in sent) is overridden
+            worker = [method for method, _ in harden.call_args.args[1]("worker", 1)]
+            assert ("Network.setUserAgentOverride" in worker) is overridden
+        finally:
+            solver.close()
+
+    def test_a_chrome_updated_under_a_headed_solver_keeps_the_published_identity(
+        self, tmp_path
+    ):
+        # An idle relaunch keeps the identity sessions are pinned to, and the
+        # updated Chrome has to present it: its own user agent is the new one.
+        chrome = tmp_path / "chrome"
+        chrome.write_text("#!/bin/sh\necho 'Google Chrome 160.0.8200.40 '\n")
+        chrome.chmod(0o755)
+        solver = BrowserSolver(headless=False, executable_path=str(chrome))
+        solver._browser_ua = "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36"
+        solver._browser_version = "159.0.8154.59"
+        page = MagicMock()
+        page._wafer_headless_patched = False
+        cdp = page.context.new_cdp_session.return_value
+        playwright = MagicMock()
+        playwright.chromium.launch.return_value.version = "160.0.8200.40"
+        try:
+            with (
+                patch("patchright.sync_api.sync_playwright") as sync_playwright,
+                patch("wafer.browser._solver._harden_child_targets"),
+            ):
+                sync_playwright.return_value.start.return_value = playwright
+                solver._ensure_browser()
+                solver._setup_headless_patches(page)
+            sent = {call.args[0]: call.args[1:] for call in cdp.send.call_args_list}
+            (override,) = sent["Emulation.setUserAgentOverride"]
+            assert (override["userAgent"], solver.browser_identity) == (
+                solver._browser_ua, (solver._browser_ua, "159.0.8154.59"),
+            )
+        finally:
+            solver.close()
+
     @pytest.mark.parametrize("needs_patch", [False, True])
     def test_iframes_get_the_screenxy_script_only_for_a_proven_bug(self, needs_patch):
         # Cross-origin iframes get it through auto-attach on the page's CDP

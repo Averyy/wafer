@@ -241,6 +241,141 @@ class TestRefusalDocument:
         assert not _run_refusal(page, documents)
 
     def test_the_behavioral_stub_is_not_a_refusal(self):
-        page = _page([_STUB, _STUB, _REAL])
-        assert wait_for_akamai(_solver(), page, 5_000, documents=[("u", 403)])
-        page.reload.assert_not_called()
+        site = _Site([(403, _STUB), (200, _REAL)])
+        assert site.solve() is True
+        site.page.reload.assert_not_called()
+
+
+# What shoppersdrugmart.ca's behavioral page turned into once its sensor had run
+# in a Linux container (2026-12-12), 1.4-1.7s after it loaded; references redacted.
+_ACCESS_DENIED = (
+    "<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n"
+    "<H1>Access Denied</H1>\n \nYou don't have permission to access "
+    "\"http&#58;&#47;&#47;www&#46;shoppersdrugmart&#46;ca&#47;\" on this server.<P>\n"
+    "Reference&#32;&#35;18&#46;0&#46;0&#46;0\n"
+    '<script type="text/javascript"  src="/GT7aI4lgi/lHOUMbflR6AQ?v=0" defer>'
+    "</script></BODY>\n</HTML>\n"
+)
+
+
+class _Site:
+    """A site answering the solve's navigations in turn, on a fake clock.
+
+    *answers* are ``(status, html)``: the first is on screen, the second
+    replaces it at 2s, and the reload gets the third. *later* is the same at
+    a given time after the reload.
+    """
+
+    def __init__(self, answers, later=None, posts_after=None):
+        self.clock = _Clock()
+        self.documents = []
+        self.answers = list(answers)
+        self.later = later
+        self.posts_after = posts_after
+        self.reloaded_at = None
+        self.refused_at = None
+        self.listeners = []
+        self.page = MagicMock()
+        self.page.on.side_effect = lambda event, call: self.listeners.append(call)
+        self.page.evaluate.side_effect = lambda expression: (
+            "complete"
+            if expression == "document.readyState"
+            else json.dumps([len(self.html), self.html[:10000]])
+        )
+        self.page.context.cookies.side_effect = lambda: []
+        self.page.reload.side_effect = self._reload
+        self._show(self.answers.pop(0))
+
+    def _show(self, answer):
+        status, self.html = answer
+        self.documents.append(("u", status))
+
+    def _reload(self, **kwargs):
+        self.reloaded_at = self.clock.now
+        self._show(self.answers.pop(0))
+
+    def monotonic(self):
+        now = self.clock.monotonic()
+        if self.refused_at is None and now >= 2.0:
+            self.refused_at = now
+            self._show(self.answers.pop(0))
+            # The refusal's script posts before the handler next looks.
+            if self.posts_after is not None:
+                post = SimpleNamespace(request=SimpleNamespace(method="POST"))
+                for call in self.listeners:
+                    call(post)
+        if self.later and self.reloaded_at is not None:
+            after, answer = self.later
+            if now >= self.reloaded_at + after:
+                self.later = None
+                self._show(answer)
+        return now
+
+    def solve(self, timeout_ms=90_000):
+        with patch.object(_akamai, "time", SimpleNamespace(monotonic=self.monotonic)):
+            return wait_for_akamai(
+                _solver(), self.page, timeout_ms, documents=self.documents
+            )
+
+
+class TestBehavioralPageThenRefusal:
+    """The sensor ran, and Akamai's next answer to the page was a 403."""
+
+    def test_the_navigation_is_retried_once_and_can_go_through(self):
+        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (200, _REAL)])
+        assert site.solve() is True
+        assert site.page.reload.call_count == 1
+
+    def test_a_refusal_that_survives_the_retry_ends_quickly(self):
+        # It polled the denial for the rest of an 81s budget.
+        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (403, _ACCESS_DENIED)])
+        assert site.solve() is False
+        assert site.page.reload.call_count == 1
+        assert site.clock.now < (
+            _akamai._DENY_SENSOR_WAIT + _akamai._DENY_RETRY_GRACE + 10
+        )
+
+    def test_the_retry_follows_a_script_post_made_between_polls(self):
+        # The POST was missed, so the retry waited out _DENY_SENSOR_WAIT: with
+        # less budget than that left, it was never made.
+        site = _Site(
+            [(200, _STUB), (403, _ACCESS_DENIED), (200, _REAL)], posts_after=0
+        )
+        assert site.solve(timeout_ms=8_000) is True
+
+    def test_a_denial_with_nothing_to_run_is_not_waited_on(self):
+        # Another Akamai rule's denial can be the bare page: no script, so
+        # nothing posts and nothing moves it.
+        bare = _ACCESS_DENIED[: _ACCESS_DENIED.index("<script")] + "</BODY></HTML>"
+        site = _Site([(200, _STUB), (403, bare), (403, bare)])
+        assert site.solve() is False
+        assert site.page.reload.call_count == 1
+        assert site.clock.now < _akamai._DENY_SENSOR_WAIT
+
+    def test_a_small_answer_to_the_retry_is_clearance(self):
+        # An API URL opened in the browser answers with its JSON.
+        answer = '<html><body><pre>{"price": 4.99}</pre></body></html>'
+        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (200, answer)])
+        assert site.solve() is True
+
+    def test_a_behavioral_page_drawn_by_the_retry_is_not_polled_forever(self):
+        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (403, _STUB)])
+        assert site.solve() is False
+        assert site.clock.now < (
+            _akamai._DENY_SENSOR_WAIT + 2 * _akamai._BEHAVIORAL_GRACE + 10
+        )
+
+    def test_an_unanswered_navigation_is_not_read(self):
+        # The read waits for the navigation to commit, past the deadline.
+        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (403, _ACCESS_DENIED)])
+        with patch("wafer.browser._solver._navigation_pending", return_value=True):
+            site.solve(timeout_ms=30_000)
+        assert site.page.evaluate.call_count <= 1
+
+    def test_a_behavioral_page_drawn_by_the_retry_gets_to_run(self):
+        site = _Site(
+            [(200, _STUB), (403, _ACCESS_DENIED), (403, _STUB)],
+            later=(_akamai._DENY_RETRY_GRACE + 5, (200, _REAL)),
+        )
+        assert site.solve() is True
+        assert site.page.reload.call_count == 1

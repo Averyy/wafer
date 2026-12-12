@@ -441,7 +441,9 @@ callers driving their own Playwright. This table and that function must agree;
 the function returns. The per-page half is the same arrangement:
 `_page_hardening_commands` and `_child_target_commands` feed both the public
 `harden_page` and the solver's `_setup_headless_patches`, and
-`tests/test_harden_page.py` asserts the two send the same commands.
+`tests/test_harden_page.py` asserts the two send the same commands. Headed
+Google Chrome is the exception: the solver sends it no user-agent override
+(see `Emulation.setUserAgentOverride` below).
 
 ### Removed
 
@@ -566,7 +568,9 @@ All patched getters are hardened:
 
 ### `Emulation.setUserAgentOverride` with `userAgentMetadata`
 
-Applied in both headed and headless, to the page and, through auto-attach on the page's CDP session, to every iframe, dedicated worker and service worker it starts (`Network.setUserAgentOverride` too, for workers), and to shared workers from a browser session. Without `userAgentMetadata`, the CDP call strips `sec-ch-ua` HTTP headers entirely.
+Applied in headless, and in headed Chrome for Testing and Chromium, which report brands of their own. Headed Google Chrome gets none from `BrowserSolver` (since 2026-12-12): its own values are exactly the ones the override sets (macOS and the linux/arm64 image, Chrome 159), and any override at all moves `User-Agent` from after `Referer` to right after `Accept` in a worker script's request, an order stock Chrome never sends. Headless needs the override and keeps that order. `BrowserSolver` knows the build from the executable's `--version`; `harden_page` cannot read it over CDP, so it overrides headed pages too. A Chrome that updated while a solver was running gets the override after all: a relaunch keeps the identity sessions are pinned to, and the new Chrome's own values are no longer that. The driver preload applies the override from a file the process shares, keyed by user agent, so a headed Google Chrome's driver starts without that file: with it, it took the one a headless solver had published.
+
+Where it applies, it goes to the page and, through auto-attach on the page's CDP session, to every iframe, dedicated worker and service worker it starts (`Network.setUserAgentOverride` too, for workers), and to shared workers from a browser session. Without `userAgentMetadata`, the CDP call strips `sec-ch-ua` HTTP headers entirely.
 
 | Field | Value | Purpose |
 |---|---|---|
@@ -613,7 +617,7 @@ Chrome's UA Reduction changes the UA string to `MAJOR.0.0.0`, but `getHighEntrop
 - **outerHeight formula** - Must be `innerHeight + 80` (title + tab + toolbar). An earlier `innerHeight - 62` produced `outerHeight < innerHeight` - impossible in real Chrome.
 - **Playwright IIFE gotcha** - JS starting with `() =>` or `function` gets auto-wrapped. Use `(function(){...})()`.
 - **Never use `networkidle`** with PX iframes - persistent connections, always times out.
-- **Check a Linux refusal natively, in plain Chrome, before calling it wafer's** - load the page in stock Google Chrome with no automation in that same environment, natively and more than once. An amd64 image emulated on Apple Silicon is no evidence either way: it refused DataDome's Ahold sites and shoppersdrugmart.ca's Akamai in plain Chrome too, which a native linux/arm64 container was served (`ref-datadome.md`, `ref-akamai.md`). And a native Linux refusal can be the site's verdict on any Chrome there: www.homedepot.com refused stock Chrome in a native Linux container (`ref-akamai.md`).
+- **Check a Linux refusal natively, in plain Chrome, before calling it wafer's or the environment's** - load the page in stock Google Chrome with no automation in that same environment, natively, and navigate to it **twice in one profile** some 12 s apart: an Akamai refusal can clear on a second navigation, and single-load controls got www.homedepot.com recorded as refusing every Linux container (`ref-akamai.md`). Then vary the claimed platform on a plain wafer request from both hosts (in a throwaway script, set `platform.system` before importing wafer, as it has no option for this), which separates what the request says from where it comes from. An amd64 image emulated on Apple Silicon is weak evidence: DataDome's Ahold sites refused it on and off in plain Chrome too while a native linux/arm64 container was served (`ref-datadome.md`).
 
 ## Research log (failed approaches)
 

@@ -192,6 +192,10 @@ _CHROME_VERSION_RE = re.compile(
     r"(\d+\.\d+\.\d+\.\d+)(?:\s|$)"
 )
 
+# Executables (real paths) whose --version named Google's own Chrome, not
+# Chrome for Testing or Chromium, which report other brands to pages.
+_GOOGLE_CHROME_BUILDS: set[str] = set()
+
 
 def _browser_executable_version(path: str, timeout: float | None = None) -> str:
     """Return Chrome's exact version, rejecting unusable binaries."""
@@ -212,6 +216,8 @@ def _browser_executable_version(path: str, timeout: float | None = None) -> str:
     match = _CHROME_VERSION_RE.search(output)
     if result.returncode != 0 or match is None:
         raise RuntimeError("Browser executable did not report a Chrome version")
+    if match.group().startswith("Google Chrome ") and "Testing" not in match.group():
+        _GOOGLE_CHROME_BUILDS.add(os.path.realpath(path))
     return match.group(1)
 
 
@@ -2126,14 +2132,28 @@ def hardened_driver_env():
     changes nothing but a Playwright driver's shared-worker auto-attach and
     its empty per-page user-agent override).
     """
+    with _driver_env(_ua_params_file()):
+        yield
+
+
+@contextlib.contextmanager
+def _driver_env(params_file: str | None):
+    """:func:`hardened_driver_env`, with no override file for ``None``.
+
+    The file is keyed by user agent and shared by the process, so a headed
+    Google Chrome, which gets no override, would otherwise take the one a
+    headless solver published for the same user agent.
+    """
     escaped = _DRIVER_PRELOAD.replace("\\", "\\\\").replace('"', '\\"')
     option = f'--require "{escaped}"'
-    params_file = _ua_params_file()
     with _DRIVER_ENV_LOCK:
         previous = os.environ.get("NODE_OPTIONS")
         previous_params = os.environ.get("WAFER_UA_PARAMS")
         os.environ["NODE_OPTIONS"] = f"{previous} {option}" if previous else option
-        os.environ["WAFER_UA_PARAMS"] = params_file
+        if params_file is None:
+            os.environ.pop("WAFER_UA_PARAMS", None)
+        else:
+            os.environ["WAFER_UA_PARAMS"] = params_file
         try:
             yield
         finally:
@@ -3929,7 +3949,9 @@ def harden_page(page, *, headless: bool, user_agent: str | None = None) -> None:
     - in headless mode on macOS, the window and screen patch with one
       geometry for the page and all its iframes, and ``color-gamut``.
 
-    This is the same per-page setup :class:`BrowserSolver` applies.
+    This is the same per-page setup :class:`BrowserSolver` applies, except that
+    the solver leaves headed Google Chrome's own user agent alone, which this
+    cannot tell from Chromium over CDP.
 
     Call it on a new page before its first navigation, with the same
     ``headless`` the browser was launched with, and do not pass
@@ -4448,6 +4470,27 @@ class BrowserSolver:
             )
         return chrome
 
+    def _overrides_user_agent(self) -> bool:
+        """Whether this browser's pages need the user-agent override.
+
+        All but headed Google Chrome's do: headless says HeadlessChrome, and
+        Chrome for Testing and Chromium report brands of their own. One that
+        updated under a running solver does too: a relaunch keeps the identity
+        sessions are pinned to (see ``_ensure_browser``), not the new Chrome's.
+        """
+
+        if self._headless:
+            return True
+        if self._browser is not None and (
+            self._browser.version != self._browser_version
+        ):
+            return True
+        try:
+            path = self._browser_executable()
+        except RuntimeError:
+            return True
+        return os.path.realpath(path) not in _GOOGLE_CHROME_BUILDS
+
     def _ensure_browser_installed(self, deadline: float | None = None) -> None:
         """Validate the exact Chrome version before Patchright launches it."""
 
@@ -4591,7 +4634,9 @@ class BrowserSolver:
 
         try:
             logger.debug("Starting playwright driver...")
-            with hardened_driver_env():
+            with _driver_env(
+                _ua_params_file() if self._overrides_user_agent() else None
+            ):
                 self._playwright = sync_playwright().start()
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Playwright startup exceeded solve timeout")
@@ -5231,7 +5276,10 @@ class BrowserSolver:
         - ``Emulation.setUserAgentOverride`` with ``userAgentMetadata`` (the
           languages come from the launch's ``--accept-lang``), so ``sec-ch-ua``,
           ``navigator.userAgentData``
-          and ``navigator.languages`` agree with the user agent.
+          and ``navigator.languages`` agree with the user agent. Not on headed
+          Google Chrome (see ``_overrides_user_agent``), whose own values are
+          the ones it would set: any override moves User-Agent up in a worker
+          script's request, an order stock Chrome never sends.
         - The screenX/screenY fix for the CDP mouse event bug
           (Chromium #40280325), when the real-input probe proved it.
 
@@ -5303,7 +5351,9 @@ class BrowserSolver:
                 raise RuntimeError("Headless solver page has no user agent")
         else:
             ua = self._browser_ua or page.evaluate("navigator.userAgent")
-        ua_params = _ua_override_params(ua, self._browser_version) if ua else None
+        ua_params = None
+        if ua and self._overrides_user_agent():
+            ua_params = _ua_override_params(ua, self._browser_version)
         # The pages the driver sets up itself, popups included, start with it.
         _publish_ua_override(ua, ua_params)
 
@@ -8022,7 +8072,7 @@ class BrowserSolver:
         if not wait_for_kasada_sdk(page, overall_deadline):
             logger.warning(
                 "Kasada SDK never became ready on %s; cannot sign the request",
-                embedder,
+                _url_for_log(embedder),
             )
             return None
         remaining_ms = int((overall_deadline - time.monotonic()) * 1000)
@@ -8034,7 +8084,7 @@ class BrowserSolver:
         self._last_used = time.monotonic()
         logger.info(
             "Kasada signed request from %s (HTTP %d, %d bytes)",
-            embedder,
+            _url_for_log(embedder),
             res["status"],
             len(res["body"]),
         )

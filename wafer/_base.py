@@ -6313,8 +6313,10 @@ class BaseSession:
 
         Imperva's API hosts (see ``_imperva_embedder``), Kasada's signed
         APIs (see ``_kasada_embedder``) and an API call Akamai's edge refused
-        (*api_refusal*, see ``is_akamai_api_refusal``) all have to be reached
-        from a page on the site. A request Discourse's hosting refused for
+        (*api_refusal*, see ``is_akamai_api_refusal``, or its "Access Denied"
+        page in answer to an ``_is_api_call``) all have to be reached from a
+        page on the site. Akamai's other pages run on *url*, whose document
+        the solve can then return. A request Discourse's hosting refused for
         want of its clearance (*api_refusal*, see
         ``is_discourse_clearance_refusal``) is cleared on the caller's page
         when that page is on *url*'s origin; every other challenge is solved
@@ -6334,15 +6336,19 @@ class BaseSession:
         # comes from, and the call itself is then retried over wreq with the
         # cookies the page earned; the API URL is not a page a browser can
         # load. Nothing is remade in the page, so any body qualifies.
-        from wafer._challenge import ChallengeType
+        from wafer._challenge import ChallengeType, is_akamai_access_denied_page
 
         if (
             embedder is None
-            and api_refusal
             and challenge == ChallengeType.AKAMAI
             and self._browser_solver is not None
         ):
-            embedder = self._caller_page(extra_headers)
+            if api_refusal:
+                embedder = self._caller_page(extra_headers)
+            elif is_akamai_access_denied_page(body or "") and self._is_api_call(
+                method, extra_headers, kwargs
+            ):
+                embedder = self._caller_page(extra_headers, on_site_of=url)
         # Discourse's clearance is a __Host- cookie, sent only to the host
         # that set it: a caller's page on another host would earn one the
         # resent request never carries, so such a page is passed over for the
@@ -6357,11 +6363,46 @@ class BaseSession:
             embedder = self._caller_page(extra_headers, on_origin_of=url)
         return embedder
 
-    def _caller_page(self, extra_headers, on_origin_of: str | None = None):
+    def _is_api_call(self, method, extra_headers, kwargs) -> bool:
+        """Whether the caller asks for an API's answer, not a page: an XHR
+        embed session, or a request no page navigation makes (its own
+        non-navigation ``Sec-Fetch-Mode``, a JSON body, an ``Accept`` naming
+        JSON and not HTML, ``X-Requested-With``, an ``Origin`` on a GET or
+        HEAD, or a method other than those and POST)."""
+        method = str(method).upper()
+        if (
+            self._embed in ("xhr", "xhr-jquery")
+            or kwargs.get("json") is not None
+            or method not in ("GET", "HEAD", "POST")
+        ):
+            return True
+        headers = {
+            str(k).lower(): str(v).lower()
+            for k, v in self._caller_headers(extra_headers).items()
+        }
+        # "" suppresses a header, so it says nothing.
+        if headers.get("sec-fetch-mode") not in (None, "", "navigate"):
+            return True
+        accept = headers.get("accept", "")
+        if "json" in accept and "text/html" not in accept:
+            return True
+        if "json" in headers.get("content-type", "") or headers.get("x-requested-with"):
+            return True
+        return method != "POST" and bool(headers.get("origin"))
+
+    def _caller_page(
+        self,
+        extra_headers,
+        on_origin_of: str | None = None,
+        on_site_of: str | None = None,
+    ):
         """The page the caller says a request comes from, or None: its
         ``Referer``, else its ``Origin``, else the session's ``embed_origin``.
         With *on_origin_of*, only a page on that URL's origin counts: one on
-        another is passed over for the next.
+        another is passed over for the next. With *on_site_of*, only one that
+        passes ``_turnstile_page_target`` for that URL: on its site, where the
+        cookies it earns reach the URL, with its scheme and port, and pinned
+        when ``resolve=`` is set.
         """
         headers = {
             str(k).lower(): str(v)
@@ -6380,6 +6421,11 @@ class BaseSession:
             # the next candidate.
             if not valid_browser_url(candidate):
                 continue
+            if on_site_of is not None:
+                page = self._turnstile_page_target(candidate, on_site_of)
+                if page is None:
+                    continue
+                return page
             if on_origin_of is not None and self._url_origin(
                 candidate
             ) != self._url_origin(on_origin_of):
@@ -6454,8 +6500,9 @@ class BaseSession:
 
     def _turnstile_page_target(self, target: str, url: str) -> str | None:
         """The URL wafer may send its own request to, for *target* (the
-        recovery page, or a redirect from it) on behalf of a request to
-        *url*, or None.
+        recovery page, a redirect from it, or the page an Akamai denial is
+        cleared on, see ``_caller_page``) on behalf of a request to *url*, or
+        None.
 
         The page check and the browser solve are requests the caller did not
         make, to a host the caller's ``Referer``/``Origin`` named, so they stay

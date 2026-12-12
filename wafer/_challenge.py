@@ -13,6 +13,7 @@ import base64
 import binascii
 import bisect
 import enum
+import html
 import json
 import logging
 import re
@@ -1248,6 +1249,43 @@ def is_akamai_denial(status_code: int, headers: dict[str, str], body: str) -> bo
     return not _px_block_markup(body, body.lower())
 
 
+_AKAMAI_ACCESS_DENIED_TITLE = re.compile(
+    r"<title[^>]*>\s*Access Denied\s*</title>", re.IGNORECASE
+)
+
+
+def is_akamai_access_denied_page(body: str) -> bool:
+    """Whether *body* is the page itself: its title and its
+    errors.edgesuite.net reference link."""
+    return (
+        len(body) < 4096
+        and _AKAMAI_ACCESS_DENIED_TITLE.search(body) is not None
+        and "errors.edgesuite.net" in html.unescape(body)
+    )
+
+
+def is_akamai_access_denied(
+    status_code: int, headers: dict[str, str], body: str
+) -> bool:
+    """Akamai's own "Access Denied" page, from an edge running Bot Manager.
+
+    To a session that already has Akamai's cookies it sets ``bm_s`` alone
+    (api.shoppersdrugmart.ca from Linux, 2026-12-10), and went unflagged; the
+    same page to a cold call sets ``bm_so`` too, which the header fast path
+    catches. Keyed on the page as well as the edge's server name and the
+    cookie: Bot Manager refreshes ``bm_s`` on the site's own answers too, and
+    the edge can serve a 403 page of the site's. It cannot tell a Bot Manager
+    denial from another Akamai rule's on a host Bot Manager covers: the page is
+    the same.
+    """
+    return (
+        status_code == 403
+        and headers.get("server", "").lower() == "akamaighost"
+        and _has_cookie(headers.get("set-cookie", ""), "bm_s")
+        and is_akamai_access_denied_page(body)
+    )
+
+
 def detect_challenge(
     status_code: int, headers: dict[str, str], body: str, url: str | None = None
 ) -> ChallengeType | None:
@@ -1268,7 +1306,7 @@ def detect_challenge(
     # A branded denial can set ordinary edge cookies and load scripts.
     # Identify the actual document before those generic signals.
     if is_akamai_denial(status_code, headers, body):
-        logger.info("Access denied by Akamai (HTTP 403)")
+        logger.info("Challenge detected (body): akamai_denied (HTTP 403)")
         return ChallengeType.AKAMAI_DENIED
 
     if url is not None and is_google_searchguard(body, url):
@@ -1280,6 +1318,10 @@ def detect_challenge(
     if result is not None:
         logger.info("Challenge detected (header): %s", result.value)
         return result
+
+    if is_akamai_access_denied(status_code, headers, body):
+        logger.info("Challenge detected (body): akamai (Access Denied page)")
+        return ChallengeType.AKAMAI
 
     if url is not None and is_brave_challenge(body, url):
         logger.info("Challenge detected: brave")

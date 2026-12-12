@@ -162,6 +162,9 @@ def valid_browser_url(value) -> bool:
     return (
         parsed.scheme in {"http", "https"}
         and bool(parsed.hostname)
+        # A browser ends the host at a backslash and urllib does not:
+        # http://127.0.0.1\.example.com/ is two different hosts.
+        and "\\" not in parsed.netloc
         and parsed.username is None
         and parsed.password is None
         and port != 0

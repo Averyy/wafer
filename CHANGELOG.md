@@ -4,6 +4,37 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.1 - 2026-12-12
+
+### Changed
+
+- Akamai's "Access Denied" 403 to a session that already has Akamai's cookies
+  (it sets only `bm_s`) is now an `akamai` challenge. It came back as an
+  ordinary 403; now it gets a browser solve if there is a solver, and if that
+  does not clear it `get()` raises `ChallengeDetected`. `max_rotations=0` still
+  returns it, with `challenge_type` set. A page the site really forbids can
+  look the same.
+
+### Fixed
+
+- An API call refused with that page is cleared in the browser on the page the
+  call comes from (`Referer`, `Origin` or `embed_origin`, on the same site), not
+  by opening the API URL.
+- A browser solve that Akamai challenges and then refuses with a 403 reloads the
+  page once and gives up about 15 s later. It used to wait out the whole solve
+  budget (81 s in one case). A short answer to that reload, such as an API's
+  JSON, now counts as cleared.
+- `BrowserSolver` no longer overrides the user agent of headed Google Chrome. It
+  set the values Chrome already had, and put `User-Agent` in a place Chrome does
+  not in a worker script's request. Headless, Chrome for Testing and Chromium
+  keep the override, as does a Chrome that updated while the solver was running.
+  `harden_page` still sends it.
+- A `Referer` or `Origin` with a backslash in its host is never opened in the
+  browser: Chrome reads another host in it than Python does.
+- Two IPv4 addresses that share their last two numbers no longer count as one
+  site.
+- Kasada's log lines leave out the calling page's query string.
+
 ## 0.8.0 - 2026-12-11
 
 Behaviour changes callers can see; check the Changed list before upgrading.

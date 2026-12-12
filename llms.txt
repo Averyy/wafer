@@ -638,7 +638,8 @@ browser; **browser** = needs a `BrowserSolver`.
 "cloudflare"       browser  managed challenge / Turnstile
 "cloudflare_block" terminal WAF block page; see RequestBlocked
 "akamai"           browser  (its bm-verify interstitial is inline)
-"akamai_denied"    browser  explicit edge 403; one attempt, no rotation
+"akamai_denied"    browser  403 titled "Access to this page has been denied";
+                            one attempt, no rotation ("Access Denied": akamai)
 "datadome"         browser  non-interactive check only; captchas not solved
 "perimeterx"       browser  also its 200 captcha page after a redirect, the 3xx
                             to /blocked or /are-you-human (follow_redirects=
@@ -895,6 +896,8 @@ page = context.new_page()
 harden_page(page, headless=True)     # before the first navigation
 # async: await harden_page_async(page, headless=True). Headed:
 # hardened_launch_config(headless=False), harden_page(page, headless=False)
+# (Google Chrome's own identity is already right: BrowserSolver skips the
+# user-agent override there, harden_page cannot tell and sends it)
 
 hardened_launch_config(*, headless,       # required
     proxied=False,    # True only behind a proxy
@@ -1007,6 +1010,20 @@ they raise at once (or return under `max_rotations=0`).
   are dropped, no cookies enter the jar or `cache_dir`, `multipart=` cannot
   be signed (use `body=`, `json=`, `form=`), and with
   `follow_redirects=False` a redirected call fails.
+
+Akamai's HTML 403 "Access Denied" page is also `akamai`, but follows the
+ordinary order: rotations, then the browser. A page or region the site really
+forbids can get the same page, which no solve clears. The browser opens
+`solve_origin` if set. Else, for an API call (XHR embed, `json=` or a JSON
+`Content-Type`, an `Accept` naming JSON and not HTML, `X-Requested-With`, a
+non-navigation `Sec-Fetch-Mode`, an `Origin` on a GET/HEAD, a method other than
+GET/HEAD/POST), it opens the first of `Referer`, `Origin`, `embed_origin` on the
+request's site, scheme and port (and pinned, with `resolve=`). Else it opens the
+request URL.
+
+For the Akamai JSON refusals and Kasada the calling page may be on any site: do
+not forward a `Referer` or `Origin` you do not trust on a session with a
+`browser_solver`.
 
 ## reCAPTCHA v3 token minting
 

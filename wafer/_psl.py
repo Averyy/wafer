@@ -89,8 +89,9 @@ def registrable_domain(host: str) -> str:
     ``www.example.co.uk`` -> ``example.co.uk``; ``api.example.com`` ->
     ``example.com``; ``alice.github.io`` -> ``alice.github.io``. A bare
     public suffix (``co.uk``) or a host that *is* a single label returns
-    unchanged - there is no registrable label above it. Empty host returns
-    empty. Never raises.
+    unchanged - there is no registrable label above it, and so does an IPv4
+    address, whose last octets name no site. Empty host returns empty. Never
+    raises.
 
     Backed by a CURATED-SUBSET PSL (``_MULTI_LABEL_SUFFIXES``), NOT the full
     Mozilla PSL. For a multi-label public suffix NOT in the subset, this
@@ -102,6 +103,9 @@ def registrable_domain(host: str) -> str:
     if not host:
         return ""
     h = host.lower().rstrip(".")
+    if h.rpartition(".")[2].isdigit():
+        # Only an IPv4 address ends in a number; no TLD does.
+        return h
     suffix = public_suffix(h)
     if h == suffix:
         # Host is itself a public suffix (e.g. ``co.uk``) - nothing to

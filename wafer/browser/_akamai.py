@@ -62,9 +62,34 @@ _BEHAVIORAL_GRACE = 15.0
 # polling it ran the whole solve budget (142s on homedepot.com). The
 # navigation is retried once, after the script's POST or _DENY_SENSOR_WAIT,
 # and a refusal that survives the retry for _DENY_RETRY_GRACE is final. A
-# second retry was refused again, so there is only one.
+# second retry was refused again, so there is only one. A denial with no
+# script (another Akamai rule's can be the bare page) has nothing to wait for.
 _DENY_SENSOR_WAIT = 8.0
 _DENY_RETRY_GRACE = 15.0
+_DENY_STATIC_WAIT = 1.0
+
+
+def _is_behavioral_stub(length: int, head: str) -> bool:
+    return length < _STUB_SIZE and (
+        "sec-if-cpt" in head or "behavioral-content" in head
+    )
+
+
+def _is_static(length: int, head: str) -> bool:
+    """A small document with nothing in it that could post or navigate."""
+    head = head.lower()
+    return (
+        0 < length < _STUB_SIZE
+        and "<script" not in head
+        and "http-equiv" not in head
+    )
+
+
+def _abck(page) -> str | None:
+    for cookie in page.context.cookies():
+        if cookie["name"] == "_abck":
+            return cookie["value"]
+    return None
 
 
 def _latest_status(documents) -> int | None:
@@ -91,6 +116,26 @@ def _is_real_content(length: int, head: str) -> bool:
     )
 
 
+def _is_small_answer(page, status: int | None, length: int, head: str) -> bool:
+    """A 2xx under the stub's size that has loaded and is no challenge: what
+    an API URL opened in the browser answers once Akamai lets it through."""
+    from wafer._challenge import detect_challenge
+    from wafer.browser._solver import _quiet_read
+
+    if (
+        status is None
+        or not 200 <= status < 300
+        or not 0 < length <= _STUB_SIZE
+        or detect_challenge(status, {}, head) is not None
+    ):
+        return False
+    try:
+        return _quiet_read(page, "document.readyState") == "complete"
+    except Exception as exc:
+        logger.debug("Akamai document state read failed: %s", exc)
+        return False
+
+
 def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
     """Wait for Akamai _abck cookie to be set/updated.
 
@@ -104,24 +149,19 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
     cleared on its size alone: a protected page loads Akamai's sensor and
     real content before ``_abck`` is valid.
     """
+    from wafer.browser._solver import _navigation_pending
+
     state = solver._start_browse(
         page,
         random.uniform(400, 800),
         random.uniform(200, 400),
     )
     deadline = time.monotonic() + timeout_ms / 1000
-    initial_abck = None
-
-    for cookie in page.context.cookies():
-        if cookie["name"] == "_abck":
-            initial_abck = cookie["value"]
-            break
+    initial_abck = _abck(page)
 
     # Check if this is a behavioral challenge page (small JS stub)
     initial_length, initial_head = _document_head(page)
-    is_behavioral = initial_length < _STUB_SIZE and (
-        "sec-if-cpt" in initial_head or "behavioral-content" in initial_head
-    )
+    is_behavioral = _is_behavioral_stub(initial_length, initial_head)
 
     # When _abck changes on a behavioral page, the sensor ran but the
     # server may have rejected the fingerprint. Give the page a grace
@@ -137,39 +177,88 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
     )
     refused_at = time.monotonic()
     retried_at: float | None = None
+    # The first POST answered since the newest main document: the refusal's
+    # script. Listened for from the start, as a refusal that follows the
+    # behavioral page can post before the next look.
     script_posted: dict = {}
-    if refused:
 
-        def _on_post(response) -> None:
-            try:
-                if response.request.method == "POST":
-                    script_posted.setdefault("at", time.monotonic())
-            except Exception:
+    def _on_post(response) -> None:
+        try:
+            if response.request.method != "POST":
                 return
+        except Exception:
+            return
+        document = len(documents or ())
+        if script_posted.get("document") != document:
+            script_posted.update(document=document, at=time.monotonic())
 
-        page.on("response", _on_post)
+    page.on("response", _on_post)
 
     while time.monotonic() < deadline:
+        status = _latest_status(documents)
+        length, head = 0, ""
+        # Not under an unanswered navigation: the read would wait for it, past
+        # the deadline (see _MainNavigation). Nothing read changes nothing.
+        if (
+            is_behavioral
+            or refused
+            or retried_at is not None
+            or status in _CHALLENGE_STATUSES
+            or _challenge_then_document(documents)
+        ) and not _navigation_pending(page):
+            length, head = _document_head(page)
+
+        # What is on screen can change under the handler, and is judged by the
+        # document, not the status alone: the behavioral page itself can be a
+        # 403 or 429, and a response arrives before its document does.
+        stub = _is_behavioral_stub(length, head)
+        if refused and stub:
+            # The behavioral page: let it run, for a bounded time when the one
+            # retry drew it.
+            refused = False
+            is_behavioral = True
+            initial_abck = _abck(page)
+            behavioral_deadline = (
+                None
+                if retried_at is None
+                else min(deadline, retried_at + 2 * _BEHAVIORAL_GRACE)
+            )
+        elif (
+            not refused
+            and not stub
+            and 0 < length < _STUB_SIZE
+            and status in _CHALLENGE_STATUSES
+        ):
+            # The behavioral page's sensor ran and Akamai answered with a
+            # refusal (shoppersdrugmart.ca from a Linux container, 2026-12-12).
+            is_behavioral = False
+            behavioral_deadline = None
+            refused = True
+            refused_at = time.monotonic()
+
         if behavioral_deadline and time.monotonic() >= behavioral_deadline:
             logger.info(
-                "Akamai behavioral: sensor ran but page did not "
-                "navigate within %.0fs, giving up", _BEHAVIORAL_GRACE,
+                "Akamai behavioral: the page did not navigate in time, giving up"
             )
             return False
 
-        status = _latest_status(documents)
         if refused and status in _CHALLENGE_STATUSES:
             # Still on a refusal: an _abck change here is the script's own
             # bookkeeping, not clearance.
             now = time.monotonic()
+            static = _is_static(length, head)
             if retried_at is None:
-                posted = script_posted.get("at")
-                if (
-                    posted is not None and now - posted >= 1.0
-                ) or now - refused_at >= _DENY_SENSOR_WAIT:
+                posted = (
+                    script_posted["at"]
+                    if script_posted.get("document") == len(documents or ())
+                    else None
+                )
+                if (posted is not None and now - posted >= 1.0) or (
+                    now - refused_at
+                    >= (_DENY_STATIC_WAIT if static else _DENY_SENSOR_WAIT)
+                ):
                     logger.info(
-                        "Akamai refused the navigation (HTTP %s); retrying it "
-                        "after its script ran",
+                        "Akamai refused the navigation (HTTP %s); retrying it once",
                         status,
                     )
                     retried_at = now
@@ -184,7 +273,9 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
                             type(exc).__name__,
                         )
                     continue
-            elif now - retried_at >= _DENY_RETRY_GRACE:
+            elif now - retried_at >= (
+                _DENY_STATIC_WAIT if static else _DENY_RETRY_GRACE
+            ):
                 logger.info(
                     "Akamai refused the retried navigation too (HTTP %s); "
                     "giving up",
@@ -194,28 +285,30 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
             solver._replay_browse_chunk(page, state, 0.5)
             continue
 
-        cookies = page.context.cookies()
-        for cookie in cookies:
-            if cookie["name"] == "_abck":
-                if cookie["value"] != initial_abck:
-                    if not is_behavioral and not refused:
-                        solver._replay_browse_chunk(page, state, 1)
-                        return True
-                    if is_behavioral and behavioral_deadline is None:
-                        behavioral_deadline = min(
-                            deadline,
-                            time.monotonic() + _BEHAVIORAL_GRACE,
-                        )
-                break
-
-        if is_behavioral or refused or _challenge_then_document(documents):
-            length, head = _document_head(page)
-            if _is_real_content(length, head):
-                logger.info(
-                    "Akamai %s challenge auto-resolved",
-                    "refusal" if refused else "behavioral",
-                )
+        abck = _abck(page)
+        if abck is not None and abck != initial_abck:
+            if not is_behavioral and not refused:
+                solver._replay_browse_chunk(page, state, 1)
                 return True
+            if is_behavioral:
+                behavioral_deadline = min(
+                    behavioral_deadline or deadline,
+                    time.monotonic() + _BEHAVIORAL_GRACE,
+                )
+
+        # Never on a 403 or 429, however large its page.
+        if status not in _CHALLENGE_STATUSES and (
+            (
+                (is_behavioral or refused or _challenge_then_document(documents))
+                and _is_real_content(length, head)
+            )
+            or (refused and _is_small_answer(page, status, length, head))
+        ):
+            logger.info(
+                "Akamai %s challenge auto-resolved",
+                "refusal" if refused else "behavioral",
+            )
+            return True
 
         solver._replay_browse_chunk(page, state, 0.5)
 

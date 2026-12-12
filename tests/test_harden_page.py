@@ -1214,9 +1214,11 @@ class TestHardenPage:
 class TestSolverUsesTheSameRecipe:
     """BrowserSolver's per-page setup and harden_page must not drift apart.
 
-    The solver decides two things harden_page does not: the screenX/Y script
-    (from its real-input probe) and the Kasada/Akamai exclusion of the window
-    patch. Everything else must match command for command.
+    The solver decides three things harden_page does not: the screenX/Y script
+    (from its real-input probe), the Kasada/Akamai exclusion of the window
+    patch, and leaving headed Google Chrome without a user-agent override,
+    which it knows from the executable (tests/test_browser.py). Everything
+    else must match command for command.
     """
 
     def _solver_commands(self, *, headless, screenxy=False, challenge_type=None):
@@ -1249,6 +1251,8 @@ class TestSolverUsesTheSameRecipe:
     @pytest.mark.parametrize("headless", [True, False])
     def test_same_commands(self, monkeypatch, headless):
         monkeypatch.setattr(sys, "platform", "darwin")
+        # As for any browser not known to be Google Chrome.
+        monkeypatch.setattr(solver_mod, "_GOOGLE_CHROME_BUILDS", set())
         assert self._solver_commands(headless=headless) == self._public_commands(
             headless=headless
         )

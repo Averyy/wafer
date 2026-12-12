@@ -31,6 +31,8 @@ def test_valid_browser_url_accepts_http_urls(url):
         "https://example.com:0/",
         "https://example.com/\ninternal",
         "https:///missing-host",
+        # www.example.com to urllib, 127.0.0.1 to Chrome.
+        "http://127.0.0.1\\.example.com/",
     ],
 )
 def test_valid_browser_url_rejects_non_network_or_ambiguous_urls(url):

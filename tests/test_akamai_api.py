@@ -15,7 +15,7 @@ import pytest
 from tests.conftest import MockResponse, make_async_session, make_sync_session
 from tests.test_browser import MockBrowserSolver
 from wafer import ChallengeDetected
-from wafer._challenge import ChallengeType, is_akamai_api_refusal
+from wafer._challenge import ChallengeType, detect_challenge, is_akamai_api_refusal
 from wafer.browser import SolveResult
 
 API = "https://www.example.com/federation-gateway/graphql?opname=productClientOnlyProduct"
@@ -40,6 +40,34 @@ def _refusal():
 def _product():
     headers = {"server": "envoy", "content-type": "application/json"}
     return MockResponse(200, headers, PRODUCT)
+
+
+# api.shoppersdrugmart.ca's product API to a session that already had Akamai's
+# cookies, from Linux (2026-12-10; references redacted). Returned unflagged: a cold
+# call's copy of the page also sets bm_so, which this one does not.
+DENIAL_BODY = (
+    "<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n"
+    "<H1>Access Denied</H1>\n \nYou don't have permission to access "
+    "\"http&#58;&#47;&#47;api&#46;shoppersdrugmart&#46;ca&#47;beauty&#47;v2&#63;\" "
+    "on this server.<P>\nReference&#32;&#35;18&#46;0&#46;0&#46;0\n"
+    "<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46;net&#47;18&#46;0&#46;0&#46;0</P>\n"
+    "</BODY>\n</HTML>\n"
+)
+DENIAL_HEADERS = {
+    "server": "AkamaiGHost",
+    "content-type": "text/html",
+    "set-cookie": "Origin_Session_Cookie=C; path=/; secure; "
+    "bm_s=YAAQ; Domain=.example.com; Path=/; Secure; HttpOnly",
+}
+RECORD_HEADERS = {
+    "Accept": "application/json",
+    "Origin": "https://www.example.com",
+    "Referer": "https://www.example.com/p/1",
+}
+
+
+def _denied():
+    return MockResponse(403, dict(DENIAL_HEADERS), DENIAL_BODY)
 
 
 def _cleared():
@@ -139,6 +167,21 @@ class TestEmbedder:
     def test_an_akamai_page_challenge_keeps_solving_on_its_url(self):
         session = self._session()
         assert self._embedder(session, CALLER_HEADERS, api_refusal=False) is None
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Referer": "https://www.example.com/"},
+            {"Referer": "https://www.example.com/", "Accept": "text/html,*/*;q=0.8"},
+            # "" removes a header: still a page request.
+            {"Referer": "https://www.example.com/", "Sec-Fetch-Mode": ""},
+        ],
+    )
+    def test_a_page_request_refused_with_the_denial_keeps_its_url(self, headers):
+        assert self._session()._solve_embedder(
+            ChallengeType.AKAMAI, "https://www.example.com/p/1", headers, {},
+            DENIAL_BODY, "GET", "text/html",
+        ) is None
 
     def test_no_browser_or_no_page(self):
         session, _ = make_sync_session([])
@@ -242,3 +285,82 @@ class TestSessionFlow:
         resp = session.post(API, json={"query": "q"}, headers=CALLER_HEADERS)
         assert resp.status_code == 200
         assert resp.challenge_type is None
+
+
+class TestHtmlDenial:
+    """The edge's "Access Denied" page in answer to an API call."""
+
+    def test_bot_managers_denial_is_akamai(self):
+        verdict = detect_challenge(403, DENIAL_HEADERS, DENIAL_BODY)
+        assert verdict is ChallengeType.AKAMAI
+
+    @pytest.mark.parametrize(
+        ("change", "body"),
+        [
+            # The origin's own 403 behind Akamai: Bot Manager refreshes bm_s on it too.
+            ({"server": "istio-envoy"}, DENIAL_BODY),
+            # Akamai's page with no sign of Bot Manager.
+            ({"set-cookie": "Origin_Session_Cookie=C; path=/; secure"}, DENIAL_BODY),
+            # A page of the site's that Akamai's edge serves.
+            ({}, "<html><title>Forbidden</title><h1>Members only</h1></html>"),
+        ],
+    )
+    def test_another_403_is_the_sites_own(self, change, body):
+        assert detect_challenge(403, {**DENIAL_HEADERS, **change}, body) is None
+
+    def _embedder(self, api, headers, method="GET"):
+        session, _ = make_sync_session([], browser_solver=MockBrowserSolver())
+        return session._solve_embedder(
+            ChallengeType.AKAMAI, api, headers, {}, DENIAL_BODY, method, "text/html"
+        )
+
+    @pytest.mark.parametrize(
+        ("api", "referer"),
+        [
+            # Its cookies would never reach the refused host.
+            (API, "https://www.example.org/p/1"),
+            # example.com to Python, 127.0.0.1 to Chrome.
+            (API, "https://127.0.0.1\\.example.com/"),
+            # Two addresses are no site, whatever octets they share.
+            ("https://203.0.0.1/v1", "https://127.0.0.1/"),
+            # A downgrade, and another port.
+            (API, "http://www.example.com/"),
+            (API, "https://www.example.com:8443/"),
+        ],
+    )
+    def test_a_caller_page_off_the_apis_site_is_not_solved_on(self, api, referer):
+        headers = {"Accept": "application/json", "Referer": referer}
+        assert self._embedder(api, headers) is None
+
+    def test_the_next_caller_page_on_the_site_is_used(self):
+        headers = {**RECORD_HEADERS, "Referer": "https://www.example.org/p/1"}
+        assert self._embedder(API, headers) == "https://www.example.com/"
+
+    def test_json_sent_as_a_body_is_an_api_call(self):
+        headers = {
+            "Content-Type": "application/json",
+            "Referer": "https://www.example.com/p/1",
+        }
+        assert self._embedder(API, headers, "POST") == "https://www.example.com/p/1"
+
+    @patch("time.sleep")
+    def test_sync_is_cleared_on_the_callers_page(self, _sleep):
+        # The browser opened the API URL itself, which is not a page.
+        solver = MockBrowserSolver(result=_cleared())
+        session, _ = make_sync_session(
+            [_denied(), _product()], browser_solver=solver, use_cookie_jar=True,
+            max_rotations=0,
+        )
+        assert session.get(API, headers=RECORD_HEADERS).text == PRODUCT
+        assert solver.solve_kwargs[0]["embedder"] == "https://www.example.com/p/1"
+
+    @pytest.mark.asyncio
+    async def test_async_is_cleared_on_the_callers_page(self):
+        solver = MockBrowserSolver(result=_cleared())
+        session, _ = make_async_session(
+            [_denied(), _product()], browser_solver=solver, use_cookie_jar=True,
+            max_rotations=0,
+        )
+        with patch("asyncio.sleep"):
+            assert (await session.get(API, headers=RECORD_HEADERS)).text == PRODUCT
+        assert solver.solve_kwargs[0]["embedder"] == "https://www.example.com/p/1"

@@ -19,6 +19,7 @@ over the transport, the rest go to the browser (`wafer/browser/_akamai.py`,
 | Sensor challenge (`_abck` + `bmSz` / `sensor_data`) | various (no page recorded, see "Sensor challenge markers") | Set-Cookie + `bmSz`, `sensor_data` or `_BomA` in a script the page runs (its opening tag or its code; not text or another tag's attribute), on a non-200, 5xx included | Browser |
 | API refusal: 206 JSON, `Server: AkamaiGHost`, `data.GenericError` and `error` list | homedepot.com federation gateway | `is_akamai_api_refusal`, before accepting JSON | Browser on caller's page, then cookie replay; no rotations |
 | API refusal: 429 JSON, `Server: AkamaiGHost`, `{"cpr_chlge":"true","t":...}` | api.bjs.com (2026-12-07, 2026-12-10) | `is_akamai_api_refusal`, before the 429 is read as a rate limit | Browser on caller's page, then cookie replay; no rotations |
+| Access denial: 403 HTML "Access Denied", `Server: AkamaiGHost`, its `errors.edgesuite.net` reference, sets `bm_s` (and `bm_so` on a cold call) | www and api.shoppersdrugmart.ca | With `bm_so`, the header fast path (any server). With `bm_s` alone, `is_akamai_access_denied`: the page, the edge's server name and the cookie together. It cannot tell a Bot Manager denial from another Akamai rule's on a host Bot Manager covers | Rotations first, as for a page, then the browser: on the caller's page when the request is an API call (`_is_api_call`) and that page is on the same site, scheme and port, else on its URL. Only for this page: a behavioral or script page on an API call still runs on its own URL, whose document the solve can return |
 
 ## Explicit denial (Mouser)
 
@@ -258,35 +259,73 @@ rotation 2 and returns the results in 5.7 s. Only a browser solve's pin, whose
 cookies are bound to the identity, still keeps it.
 
 
-## Linux containers refused where stock Chrome is too (2026-12-07)
+## Linux: the claimed platform is weighed, not the container (2026-12-12)
 
-homedepot.com (and, in the same container, an eBay search) refuses the browser in a Linux
-Docker container, while the Mac on the same network is served. Measured in one window, one
-load each, with the Mac checked before and after:
+This replaces the 2026-12-07 and 2026-12-10 reading that Akamai refuses any browser in a
+Docker container. Cold wafer requests with no browser, one at a time, the platform named in
+the user agent and client hints varied on both hosts (native linux/arm64 container and the
+Mac, same network):
 
-| Browser | Environment | Result |
-|---|---|---|
-| Google Chrome 158, no automation | the Mac | served |
-| wafer's solver | linux/amd64 container (emulated), Xvfb | 403 "Error Page" |
-| Google Chrome 158, no automation | the same container | 403 "Error Page" |
-| Google Chrome 158, no automation, with and without SwiftShader | native linux/arm64 container, Xvfb | 403 "Error Page" |
+| Request | Mac, claims macOS | Container, claims macOS | Mac, claims Linux | Container, claims Linux |
+|---|---|---|---|---|
+| www.homedepot.com product page | 200 sensor page | 200 sensor page | 403 "Error Page" | 403 "Error Page" |
+| api.shoppersdrugmart.ca product API, no cookies | 200 JSON (3 of 3) | 200 JSON | 403 "Access Denied" (5 of 5) | 403 "Access Denied" (5 of 5) |
 
-2026-12-10, stock Google Chrome 159.0.8154.58 in a native linux/arm64 container, one load each:
-403 on the first document with no WebGL, with SwiftShader, and with Mesa llvmpipe
-(`--use-gl=angle --use-angle=gl`), before any page script ran; wafer's solver there too. The
-container and the Mac resolve www.homedepot.com to the same Akamai edge range, and from the Mac
-a plain wreq request claiming Linux gets the same 2.5 KB sensor page as one claiming macOS.
+The verdict follows the claim, not the host. (Docker Desktop re-opens a container's
+connections from macOS, so the SYN is macOS's in every column; a real Linux host was not
+measured.) wafer claims the host's platform and has no option to claim another.
 
-So it is not wafer's browser, CPU emulation or missing WebGL: ordinary Chrome in a Linux
-container is refused. Nothing in wafer's launch can do better than that without claiming
-another operating system, which it does not do. Not measured: a Linux desktop or server with
-a real GPU and display. How to check a Linux refusal: `ref-headless.md`, Gotchas.
+**A Linux refusal can be a first answer, not the last.**
+- **homedepot.com recovers.** In the native container, fetchaller's product read got the
+  gateway's 206, the solve on the product page got 403, and the one retried navigation went
+  301 then 200. 16 cookies were imported and the POST answered 200 (2 of 2, 8.1 s and 12.3 s).
+  In its emulated amd64 image the gateway answered the cold POST directly (1 of 1).
+- **The earlier stock Chrome controls show less than was read into them.** Those of 2026-12-07
+  and 2026-12-10 (homedepot.com, eBay) loaded the page once each. On homedepot.com and eBay a second navigation, after the refusal's script has
+  posted, can go through, so a control has to navigate twice. It does not always help:
+  www.shoppersdrugmart.ca refused the second one too.
+- **The claimed version counts from Linux here too.** www.shoppersdrugmart.ca, same
+  container and window, identical TLS and HTTP/2: claiming Chrome 158 (wafer 0.7.22) 403,
+  2 of 2; claiming 159, the sensor page, 2 of 2. eBay did the same (see "Script refusal and
+  the claimed version").
+- **The verdict moves with time.** www.shoppersdrugmart.ca gave Linux-claiming page requests
+  the sensor page 6 of 6 over ten minutes, then refused them from three minutes later on. Some
+  30 requests had been sent by then. The Mac's browser was refused once in that stretch, and
+  served again 16 minutes later; within a minute of that, Linux was still refused, wafer's
+  browser and stock Chrome 159 alike, the latter on two navigations 12 s apart. Whether the
+  volume caused it is not known.
 
-shoppersdrugmart.ca is different: in fetchaller's amd64 image under emulation, stock Chrome
-159 was refused ("Access Denied" after the sensor ran, 2026-12-10 13:34 UTC), while in a native
-linux/arm64 container the same product page was served to plain Chrome and wafer's solver
-passed it through (579,913 bytes, 18:58 UTC). There it is the emulation, as with DataDome
-(`ref-datadome.md`).
+- **The same Chrome, sending the same request, is passed and refused.** www.shoppersdrugmart.ca
+  in the native container, 2026-12-12 UTC. Stock Chrome 159 with a fresh profile and no
+  automation was refused on one load (01:24) and on two loads 12 s apart (01:45), and passed on
+  every load at 03:46. NetLog shows the first page request header for header the same each time
+  (the edge answers Chrome over HTTP/1.1), and the same as wafer's browser's at 05:46, which was
+  refused. wafer's browser was refused 9 of 9 that night: 4 on the first request, before any
+  script ran, and 5 after the sensor page. 0.7.22's browser had passed there on 2026-12-10, and
+  offline the two versions' fingerprints are the same (145 values). Past the sensor page stock
+  passed 1 of 1, too few to say wafer's browser does worse. Repeat the stock control before
+  reading anything into a single result here.
+- **Ruled out for that site.** wafer's browser with WebGL off was refused after the sensor page.
+  It was also refused with WebGL, the user-agent override and the mouse replay all off, and again
+  like that with no plain request before it (both on the first request, so they say less).
+  Against stock Chrome in that container its ClientHello (trust anchor bytes included), HTTP/2
+  settings and headers match.
+
+**A behavioral page can turn into a refusal.** On www.shoppersdrugmart.ca the page was 200
+with `sec-if-cpt`, and 1.4-1.7 s later, its sensor having run, the main document was a 403
+"Access Denied". The handler decided what it was facing once, at the start, so it polled the
+denial for the rest of the budget (81 s). It now treats the new document as a refusal: one
+retried navigation, then an end after `_DENY_RETRY_GRACE` (24.7 s live). That one live retry
+was refused again, so a retry clearing this page has not been seen. A denial with no script in
+it can neither post nor move, so it gets the retry after `_DENY_STATIC_WAIT` and no grace. A
+behavioral page drawn by the retry runs for at most twice `_BEHAVIORAL_GRACE` after it.
+
+**Shoppers' product API without a browser.** A plain page request that gets the unsolved
+sensor page (200) is enough for the API call after it, claiming Linux: 200 JSON in 4 of 4
+sessions that called within 27 s of it, three of them after wafer's browser had been refused on
+the page. 84 s after one it was refused (1 of 1), as it was after a page request that was itself
+refused (403). Whether the site's home page, which a caller's `Referer` may name, is enough was
+not measured.
 
 ## A passthrough that answered another URL (www.bjs.com, 2026-12-10)
 

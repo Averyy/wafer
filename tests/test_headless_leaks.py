@@ -137,7 +137,11 @@ def _server():
             url = urlparse(self.path)
             port = self.server.server_address[1]
             record.requests.append(
-                {"path": url.path, **{h: self.headers.get(h) for h in _HEADERS}}
+                {
+                    "path": url.path,
+                    "order": [name.lower() for name in self.headers],
+                    **{h: self.headers.get(h) for h in _HEADERS},
+                }
             )
             ctype, extra = "text/html", {}
             frame = (
@@ -502,6 +506,15 @@ def test_browser_solver(site, truth, headless):
     finally:
         solver.close()
     _assert_indistinguishable(observed, truth)
+    if not headless:
+        # A user-agent override moves User-Agent up in a worker's request.
+        # Headless needs the override, so it keeps that order; its solver ran
+        # first here, and must not hand its override to this one's driver.
+        orders = [
+            {r["path"]: r["order"] for r in seen["requests"]}["/worker.js"]
+            for seen in (observed, truth)
+        ]
+        assert orders[0] == orders[1]
 
 
 def test_solver_sleeps_release_late_iframes(site):

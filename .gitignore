@@ -20,6 +20,7 @@ venv/
 .idea/
 .claude/
 .codex-dobby/
+.dobby/
 
 # OS
 .DS_Store
