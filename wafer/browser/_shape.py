@@ -5,6 +5,7 @@ import random
 import time
 
 from wafer._challenge import is_shape_interstitial
+from wafer._urls import url_for_log
 
 logger = logging.getLogger("wafer")
 
@@ -40,7 +41,7 @@ def wait_for_shape(solver, page, timeout_ms: int) -> bool:
                 if "invitation" in url or "siteclosed" in url:
                     logger.warning(
                         "Shape redirected to block page: %s",
-                        page.url,
+                        url_for_log(page.url),
                     )
                     return False
                 return True

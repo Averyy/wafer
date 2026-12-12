@@ -27,7 +27,6 @@ issuing root did not already delegate. Anything that fails a check is
 dropped and the original handshake failure stands.
 """
 
-import base64
 import contextlib
 import http.client
 import ipaddress
@@ -39,7 +38,7 @@ import time
 import urllib.error
 import urllib.request
 import warnings
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding
@@ -48,6 +47,8 @@ from cryptography.x509.oid import (
     ExtendedKeyUsageOID,
     ExtensionOID,
 )
+
+from wafer._urls import ascii_host
 
 logger = logging.getLogger("wafer")
 
@@ -142,7 +143,7 @@ def _load_roots(pem_stack: bytes) -> list[x509.Certificate]:
     return roots
 
 
-def proxy_supports_chasing(proxy_url: str | None) -> bool:
+def proxy_supports_chasing(proxy_url) -> bool:
     """Report whether chasing can run without leaving the configured proxy.
 
     A session with a proxy has an egress path the operator chose, and every
@@ -150,11 +151,14 @@ def proxy_supports_chasing(proxy_url: str | None) -> bool:
     address to the origin and sidestep the egress policy entirely. Plain
     HTTP proxies can be tunnelled through with CONNECT; socks and https
     proxies cannot, here or on the native-TLS path, so chasing is skipped
-    rather than quietly bypassing them.
+    rather than quietly bypassing them. A route wafer cannot name
+    (``wafer._proxy.UNKNOWN``) is skipped the same way.
     """
 
-    if not proxy_url:
+    if proxy_url is None or proxy_url == "":
         return True
+    if not isinstance(proxy_url, str):
+        return False
     try:
         scheme = urlparse(proxy_url).scheme
     except ValueError:
@@ -200,9 +204,15 @@ def _tls_connection(
 
     Returns a connected object with ``.sock`` (the SSLSocket) and ``.close()``.
     http.client sets SNI from the tunnel target, so the certificate presented
-    is the origin's and not the proxy's.
+    is the origin's and not the proxy's. An IDN host goes as wreq names it
+    (``ascii_host``): http.client's own IDNA 2003 would make straße.test
+    strasse.test, another host.
     """
 
+    try:
+        host = ascii_host(host)
+    except (UnicodeError, ValueError):
+        pass
     if proxy_url:
         # Through a proxy the socket goes to the proxy, which resolves the
         # target itself -- the same place the wreq path's pin also stops
@@ -253,14 +263,13 @@ def _connect_or_close(conn) -> None:
 
 
 def _proxy_auth_headers(parsed) -> dict:
-    """Build the Proxy-Authorization header for a credentialed proxy URL."""
+    """Build the Proxy-Authorization header for a credentialed proxy URL,
+    from the credentials wreq sends that proxy (``proxy_authorization``)."""
 
-    if not parsed.username:
-        return {}
-    user = unquote(parsed.username)
-    password = unquote(parsed.password or "")
-    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
-    return {"Proxy-Authorization": f"Basic {token}"}
+    from wafer._proxy import proxy_authorization
+
+    credentials = proxy_authorization(parsed.geturl())
+    return {"Proxy-Authorization": credentials} if credentials else {}
 
 
 def _probe_chain(
@@ -537,13 +546,20 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
     network wafer runs in.
     """
 
-    def __init__(self, proxy_url: str | None = None):
+    def __init__(self, proxy_url: str | None = None, proxy_for=None):
         super().__init__()
         self._proxy_url = proxy_url
+        self._proxy_for = proxy_for
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _is_fetchable_url(newurl, proxied=bool(self._proxy_url)):
             logger.debug("AIA redirect to %s refused by the URL guard", newurl)
+            return None
+        if self._proxy_for is not None and self._proxy_for(newurl) != self._proxy_url:
+            # The opener carries one route. A hop wreq would send another way
+            # (across a NO_PROXY boundary, or between different HTTP and
+            # HTTPS proxies) would leave by the wrong one, possibly direct.
+            logger.debug("AIA redirect to %s would change the route; refused", newurl)
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -552,6 +568,8 @@ def _fetch_certificate(
     url: str,
     timeout: float,
     proxy_url: str | None = None,
+    *,
+    proxy_for=None,
 ) -> x509.Certificate | None:
     """Fetch one certificate from an AIA URL, DER or PEM.
 
@@ -559,23 +577,29 @@ def _fetch_certificate(
     enough to be worth accepting. The response is capped: a certificate is
     a few KB and the size limit is what stops a hostile endpoint from
     streaming without end.
+
+    ``proxy_url`` carries the fetch. ``proxy_for``, when given, is the
+    route rule it came from (see ``resolve_missing_intermediates``): a
+    redirect whose route differs is refused.
     """
 
     request = urllib.request.Request(
         url,
         headers={"User-Agent": "wafer", "Accept": "*/*"},
     )
-    handlers = [_GuardedRedirectHandler(proxy_url)]
+    handlers = [_GuardedRedirectHandler(proxy_url, proxy_for)]
     if proxy_url:
         # Same rule as the probe: the fetch is wafer traffic and must leave
         # by the operator's egress path, not around it. The proxy resolves
-        # and enforces policy from there, so wafer does not also pin.
+        # and enforces policy from there, so wafer does not also pin, and the
+        # address guard checks names only on direct fetches: an environment
+        # proxy read by urllib once made it check the proxy's address.
         # Always the proxy: urllib's own handler goes direct for a host
         # NO_PROXY lists, which skips both the proxy and the address check.
-        from wafer._opera_mini import _SessionProxyHandler
+        from wafer._proxy import SessionProxyHandler
 
         handlers.append(
-            _SessionProxyHandler({"http": proxy_url, "https": proxy_url})
+            SessionProxyHandler({"http": proxy_url, "https": proxy_url})
         )
     else:
         # Validate and dial in one step, so the address that was checked is
@@ -826,11 +850,11 @@ def certificate_names(cert: x509.Certificate) -> list[str]:
 
 
 def _normalize_host(host: str) -> str:
-    host = host.strip().rstrip(".").lower()
+    host = host.strip().rstrip(".")
     try:
-        return host.encode("idna").decode("ascii")
-    except UnicodeError:
-        return host
+        return ascii_host(host)
+    except (UnicodeError, ValueError):
+        return host.lower()
 
 
 def certificate_covers_host(cert: x509.Certificate, host: str) -> bool:
@@ -918,6 +942,7 @@ def resolve_missing_intermediates(
     *,
     timeout: float | None = None,
     proxy_url: str | None = None,
+    proxy_for=None,
     resolve: dict[str, list[str]] | None = None,
     diagnosis: dict | None = None,
 ) -> list[bytes]:
@@ -927,6 +952,12 @@ def resolve_missing_intermediates(
     the caller can use to explain a failure: ``host_mismatch`` is set to the
     names the leaf does cover when it is not valid for the host. It never
     changes the result.
+
+    ``proxy_url`` carries every connection. ``proxy_for(url)`` instead names
+    the route for each (a proxy URL, None for direct, or
+    ``wafer._proxy.UNKNOWN``): the probe and the confirmation take the
+    origin's, each issuer fetch its own URL's, and an issuer whose route
+    cannot be followed is not fetched.
 
     Every returned certificate has been proven to be signed by a root in
     ``trust_store_pems``. An empty list means the chain could not be
@@ -942,6 +973,15 @@ def resolve_missing_intermediates(
     roots = _load_roots(trust_store_pems)
     if not roots:
         raise ChaseInconclusive("no roots parsed from the trust store")
+    route = proxy_for if proxy_for is not None else (lambda _url: proxy_url)
+    # Only a per-URL rule needs redirects checked against it; one proxy for
+    # everything carries every hop the same way.
+    fetch_rule = {"proxy_for": proxy_for} if proxy_for is not None else {}
+    origin_proxy = route(url)
+    if not proxy_supports_chasing(origin_proxy):
+        # The caller checks this before claiming the origin; nothing about
+        # the chain was learned either way.
+        raise ChaseInconclusive("cannot reach the origin through its proxy")
 
     if timeout is None:
         budget = _PROBE_TIMEOUT + _FETCH_TIMEOUT
@@ -957,7 +997,7 @@ def resolve_missing_intermediates(
     probe_timeout = remaining(_PROBE_TIMEOUT)
     if probe_timeout <= 0:
         raise ChaseInconclusive("no budget left to probe")
-    chain = _probe_chain(host, port, probe_timeout, proxy_url, resolve)
+    chain = _probe_chain(host, port, probe_timeout, origin_proxy, resolve)
     if not chain:
         # Never saw the certificate, so nothing was concluded about it. The
         # caller must not record this as a settled verdict.
@@ -1021,12 +1061,23 @@ def resolve_missing_intermediates(
                 return []
             anchored = True
             break
-        urls = _ca_issuer_urls(cert, proxied=bool(proxy_url))
+        # The scheme and literal-address checks first; a name is resolved and
+        # checked only for a fetch that goes direct (see _is_fetchable_url).
+        urls = []
+        for candidate_url in _ca_issuer_urls(cert, proxied=True):
+            candidate_proxy = route(candidate_url)
+            if not proxy_supports_chasing(candidate_proxy):
+                logger.debug(
+                    "AIA issuer %s skipped: cannot follow its proxy", candidate_url
+                )
+                continue
+            if candidate_proxy or _is_fetchable_url(candidate_url):
+                urls.append((candidate_url, candidate_proxy))
         if not urls:
             break
         issuer = None
         transport_failed = False
-        for candidate_url in urls:
+        for candidate_url, candidate_proxy in urls:
             fetch_timeout = remaining(_FETCH_TIMEOUT)
             if fetch_timeout <= 0:
                 # Same condition as the pre-probe check: out of budget is not
@@ -1036,7 +1087,7 @@ def resolve_missing_intermediates(
                 raise ChaseInconclusive("budget exhausted mid-chase")
             try:
                 candidate = _fetch_certificate(
-                    candidate_url, fetch_timeout, proxy_url
+                    candidate_url, fetch_timeout, candidate_proxy, **fetch_rule
                 )
             except FetchFailed:
                 transport_failed = True
@@ -1141,7 +1192,7 @@ def resolve_missing_intermediates(
         trust_store_pems,
         collected,
         verify_timeout,
-        proxy_url,
+        origin_proxy,
         resolve,
     ):
         return []

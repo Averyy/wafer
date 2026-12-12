@@ -400,6 +400,86 @@ pass the strict same-family parser; arbitrary non-punishment ACS URLs remain
 invalid. The one exception is the callback-less AliExpress MTop punishment
 above, whose retry target is the endpoint its own path names on its own host.
 
+##### `FAIL_SYS_TRAFFIC_LIMIT` after a solved MTop punishment (2026-12-11)
+
+fetchaller's product read of item 1005012376145506 (wafer 0.7.22 with wreq
+0.13.0, and the 0.8.0 candidate with wreq 0.13.1; macOS, headed, Chrome
+159.0.8154.59), 17:27-17:29: a cold signed `pdp.pc.query` drew
+`FAIL_SYS_USER_VALIDATE`, `browser_solve_challenge` cleared the issued
+reCAPTCHA (4 and 9 cookies imported), the token bootstrap answered
+`FAIL_SYS_TOKEN_EMPTY` with a token, and every signed call after it
+(`pdp.pc.query`, `itemdetail.pc.asyncPCDetail`, `itemdetail.msite`) answered
+`FAIL_SYS_TRAFFIC_LIMIT`. From 18:19 the same flow got `SUCCESS` from
+`pdp.pc.query`, as a 17,525-byte stub: `result` holds only `GLOBAL_DATA`,
+whose `globalData` has `bigBossBan: true`, `errorCode: SITEM_BAN_NO_AVAIL_SKU`
+and "Sorry, this item's currently unavailable in your location.", asked in
+US/USD and in CA/CAD alike. `asyncPCDetail` 77 ms later answered
+`FAIL_SYS_TRAFFIC_LIMIT::流量限制`.
+
+Measured with wafer's scratch build (wreq 0.13.1, Patchright 1.64.4, the same
+Chrome headed), each request at least two minutes after the one before:
+
+| Time | Request | Result |
+|---|---|---|
+| 17:44 | wafer bootstrap, empty jar | `FAIL_SYS_USER_VALIDATE` and an issued URL; Set-Cookie `x5secdata` (Max-Age 20, `Domain=aliexpress.com`) and `x5sectag` (Max-Age 60, host-only) |
+| 17:46 | that issued URL, solved 127 s later | expired: the punishment document (`bxpunish: 1`) deleted `x5secdata` and went to `/_____tmd_____/undefined` ("Captcha Interception"), no reCAPTCHA |
+| 17:48 | `render()` of the item, fresh context | the page's own `pdp.pc.query` answered `FAIL_SYS_TOKEN_EMPTY`, then `SUCCESS` (60,781 bytes) with no challenge; eight other `acs` APIs `SUCCESS`; `recom-acs` `recommend` drew `FAIL_SYS_USER_VALIDATE`, solved in place, retry `SUCCESS` |
+| 17:51 | wafer signed `pdp.pc.query`, fetchaller's payload, that render's cookies | `SUCCESS` (its `result` was not recorded) |
+| 17:54 | `render()` of the homepage, fresh context | `_baxia_sec_cookie_` on a request 0.55 s after the document, `cna` 1.86 s after; its MTop calls `SUCCESS`, `recom-acs` punished and solved in place |
+| 18:24 | `render()` of the item, fresh context | the page's own `pdp.pc.query`: `SUCCESS`, 60,781 bytes, `result` with `PRICE`, `SKU`, `SHIPPING`, `PRODUCT_PROP_PC` and 23 more modules |
+| 18:27 | wafer signed `pdp.pc.query`, fetchaller's US payload, that render's cookies | `SUCCESS`, 17,566 bytes: the ban stub |
+| 18:29 | the browser itself, same context: fetchaller's US payload and parameters, signed with its own token | `SUCCESS`, 17,525 bytes: the same ban stub |
+
+What this settles:
+
+- The stub answers the request, not wafer. The browser sending fetchaller's
+  payload with its own token and every cookie it held (x5sec,
+  `_baxia_sec_cookie_`, `cna`, `ali_apache_id`, the `xman_*` set,
+  `aep_usuc_f`) got the same stub as wafer with those cookies, while the
+  page's own call five minutes earlier got the full answer.
+- The page's call differs in its parameters and payload: `type` and
+  `dataType` `originaljsonp` with a `callback`, `timeout=15000`, and `data`
+  with `_lang` `en_CA`, `_currency` `CAD`, `country` `CA`, empty `province`,
+  `city`, `channel`, `pdp_ext_f`, `pdpNPI` and `sourceType`, and more (362
+  characters in all; the probe cut the tail). It is a script load: `Accept:
+  */*`, `Sec-Fetch-Dest: script`, `Sec-Fetch-Mode: no-cors`, `Sec-Fetch-Site:
+  same-site`, Referer `https://www.aliexpress.com/`, no Origin, no `bx-*`
+  header. It carries `ali_apache_id`, `xman_us_f`, `xman_f`, `xman_t`,
+  `acs_usuc_t`, `aep_usuc_f`, `_baxia_sec_cookie_` and the token pair (all
+  `Domain=.aliexpress.com`), and no `cna`, `isg`, `tfstk` or x5sec. Its token
+  comes from its own bootstrap 196 ms earlier, as fetchaller's does.
+- `_lang` decides it (fetchaller, six variant reads, 18:42-18:43): MTop takes
+  the location from `_lang`'s region, not `country`. `_lang: en_CA` with
+  `_currency: CAD` and `country: CA` got the full product; the page's own
+  payload with `_lang: en_US` and `country: CA` got the stub; `ext`, `province`
+  and `city` made no difference. The item is not sold to the US, and the
+  caller always sent `en_US`; item 1005006121923099 is, which is why the same
+  payload was answered in full on 2026-12-10 and at 05:08 on 2026-12-11.
+- Neither page calls `asyncPCDetail` or `msite`, so there is no browser
+  answer to compare theirs with.
+- `FAIL_SYS_TRAFFIC_LIMIT` on `pdp.pc.query` was seen only at 17:27-17:29;
+  imports of the same size (5 and 4, 10 and 9 cookies) got the stub from
+  18:19. What changed in between was not found.
+
+Pacing does not explain the refusals. The four GETs after the 17:27 solve
+(17:27:28.234 to .606) were all the caller's: its token bootstrap, then
+`pdp.pc.query` 232 ms later, then the two fallbacks; `browser_solve_challenge`
+sends no request of its own. The item page signed 15 MTop calls in its first
+0.68 s (12 on `acs`, its own bootstrap then `pdp.pc.query` 194 ms later), the
+homepage 11 in 0.30 s, and all were served but the punished `recom-acs` call.
+fetchaller's bootstrap-then-product pairs were served 239 ms apart
+(2026-12-10) and 161 ms apart (2026-12-11 05:08).
+
+A first change made the solve wait for `_baxia_sec_cookie_` before reading the
+browser's cookies, on the theory that the retry lacked it. It did not: the
+18:19 and 18:20 reads both logged the cookie present at the clearance (the
+punishment page sets it), and the change was reverted.
+
+Also measured: the punishment document deletes `x5secdata` in the browser,
+while the session's jar keeps its copy from the MTop answer until its 20 s
+lapse. The refused retries came both inside and after that window (8 s and
+21 s), and the 2026-12-10 success came inside it, so it is not the cause.
+
 ### Selectors
 
 ```

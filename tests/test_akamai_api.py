@@ -79,6 +79,15 @@ class TestClassification:
         assert not is_akamai_api_refusal(200, REFUSAL_HEADERS, REFUSAL_BODY)
         assert not is_akamai_api_refusal(403, REFUSAL_HEADERS, REFUSAL_BODY)
 
+    def test_the_content_protector_answer(self):
+        # api.bjs.com, 2026-12-10: a challenge, not a rate limit.
+        body = '{"cpr_chlge":"true","t":"785444687"}'
+        assert is_akamai_api_refusal(429, REFUSAL_HEADERS, body)
+        # The origin's own 429, or the key from another server, is the API.
+        assert not is_akamai_api_refusal(429, REFUSAL_HEADERS, '{"error":"slow down"}')
+        assert not is_akamai_api_refusal(429, {"server": "envoy"}, body)
+        assert not is_akamai_api_refusal(429, REFUSAL_HEADERS, '{"cpr_chlge":"false"}')
+
     def test_needs_the_structure(self):
         # A GraphQL error, or the message alone, is the API answering.
         for body in (

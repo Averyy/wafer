@@ -65,25 +65,23 @@ resp.retries        # int -normal retries used (5xx, connection errors)
 resp.rotations      # int -fingerprint rotations used (403/challenge)
 resp.inline_solves  # int -inline challenge solves used (ACW, PoW, Amazon, TMD, Reddit)
 resp.challenge_type # str | None -WAF challenge type if detected
-resp.needs_render   # bool -body is HTML that ships script but under 1000 chars
-                    #   of visible text, i.e. a client-rendered shell. A hint
-                    #   for deciding to call session.render(url)
+resp.browser_outcome # str | None -set with challenge_type: how the browser
+                    #   attempt at the URL ended, as ChallengeDetected's
+resp.needs_render   # bool -HTML that ships script but under 1000 chars of
+                    #   visible text (a client-rendered shell): a hint to
+                    #   call session.render(url)
 resp.emulation      # str | None -the identity that served this response, for
                     #   diagnosing a 403 (e.g. "Profile.Chrome154", "safari",
                     #   "reddit_app" for a Reddit JSON read via the app API)
 ```
 
-To read the session's *accumulated* cookie state (not just one response's
-Set-Cookie headers), use `session.get_cookie(name, url)`:
+To read the session's *accumulated* cookie state (not just one response's Set-Cookie headers), use `session.get_cookie(name, url)`:
 
 ```python
-# Scoped to url by RFC 6265 rules. A Domain cookie (Set-Cookie carried
-# Domain=.example.com) is returned for www.example.com; a host-only cookie
-# (Set-Cookie omitted Domain) only on the exact host it was set on, so one set
-# on www.example.com is not visible at api.example.com. Path must match too,
-# and the longest matching path wins. Covers every transport the session uses.
-# Secure cookies are only returned for https:// URLs. None if absent; never
-# raises.
+# Scoped to url by RFC 6265: a Domain cookie applies to subdomains, a host-only
+# one only to the host that set it; the longest matching Path wins; Secure
+# cookies only for https:// URLs. Covers every transport. None if absent;
+# never raises.
 cf = session.get_cookie("cf_clearance", "https://example.com")
 
 # Value-free jar inspection for diagnosing a protected flow (no cookie values):
@@ -106,51 +104,39 @@ session = SyncSession(
     headers=None,    # optional complete replacement for DEFAULT_HEADERS
 
     # Timeouts (float seconds or timedelta)
-    timeout=30,                                    # float/int seconds. The TOTAL
-                                                   # budget for the whole call (all
-                                                   # retries, rotations, backoff/
-                                                   # rate-limit/Retry-After waits,
-                                                   # browser solves), session or
-                                                   # per-request. attempt_timeout=
-                                                   # bounds each individual try.
-    connect_timeout=datetime.timedelta(seconds=10),  # or timedelta
-    attempt_timeout=None,  # default None (no per-attempt cap). Caps each individual
-                           # attempt so retries/rotations can fire while a server
-                           # hangs. Overridable per-request.
+    timeout=30,      # TOTAL budget for the whole call: all retries, rotations,
+                     # waits and browser solves. Overridable per request
+    connect_timeout=datetime.timedelta(seconds=10),
+    attempt_timeout=None,  # cap on each attempt, so retries/rotations can fire
+                           # while a server hangs. Overridable per request
 
     # Retry behavior
     max_retries=3,       # retries on 5xx / connection errors / empty 200
     max_rotations=2,     # fingerprint rotations on 403/challenge (cross-family ladder)
-
-    # Cookies (disk cache for browser/inline solver cookies)
-    cache_dir=None,  # default: in-memory only; set a path to persist solver cookies
-
-    # Session health
     max_failures=3,      # consecutive failures before session retirement (None to disable)
 
-    # Response-size cap (memory safety)
-    max_response_size=None,  # None = no cap. When set, a body over this many bytes
-                             # raises ResponseTooLarge (Content-Length short-circuit
-                             # before reading, else streamed early-abort). Applies to
-                             # every transport. Overridable per-request.
+    # Response-size cap: a decompressed body over this many bytes raises
+    # ResponseTooLarge, on every transport. Overridable per request
+    max_response_size=None,
 
-    # Fingerprint pool (opt-in; rotate through a fixed list WITHOUT retiring)
-    fingerprint_pool=None,   # list[wreq.Emulation] | None. Overrides the default
-                             # ladder; per-identity backoff; max_failures ignored.
+    # Opt-in: rotate through a fixed list WITHOUT retiring (max_failures ignored)
+    fingerprint_pool=None,   # list[wreq.Emulation] | None
 
-    # Rate limiting
+    cache_dir=None,      # set a path to persist browser/inline solver cookies
+
+    # Rate limiting (default 0.0: off)
     rate_limit=1.0,      # seconds between requests to the same hostname
     rate_jitter=0.5,     # random jitter added to interval
 
-    # TLS rotation
     rotate_every=None,   # rebuild TLS session every N requests (None to disable)
-
-    # Redirects
     follow_redirects=True,
     max_redirects=10,
 
-    # Proxy
-    proxy="socks5://user:pass@host:port",  # HTTP/HTTPS/SOCKS4/SOCKS5
+    # HTTP/HTTPS/SOCKS4/SOCKS5 (socks4a/socks5h resolve at the proxy). Without
+    # it, HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY apply as wreq reads
+    # them, read once when the session is built; OS proxy settings never are.
+    # See "Proxies" below
+    proxy="socks5://user:pass@host:port",
 
     # DNS pinning for non-browser transports. Cannot be combined with proxy=.
     resolve=None,  # dict[str, list[str]] mapping hostnames to validated IPs
@@ -158,7 +144,7 @@ session = SyncSession(
     # Reddit JSON reads through Reddit's Android app API (see Inline Solvers)
     reddit_app=True,     # False sends them through the web path like any URL
 
-    # Embed mode (see below)
+    # Embed mode (see below); embed_origin alone implies embed="xhr"
     embed="xhr",  # or "xhr-jquery" or "iframe"
     embed_origin="https://embedder.example.com",  # ValueError here if it does
                                                   # not parse or has a control char
@@ -166,66 +152,59 @@ session = SyncSession(
 
     # Browser solver (see below)
     browser_solver=None,
-    solve_origin=None,   # origin page the auto-solve navigates to mint the WAF
-                         # token (for JSON/XHR APIs that can't be top-navigated);
-                         # must be a URL the browser will load, or ValueError here
+    solve_origin=None,   # page the auto-solve navigates to mint the WAF token
+                         # (for JSON/XHR APIs that can't be top-navigated);
+                         # must be a URL the browser will load, or ValueError
 )
 ```
 
 `AsyncSession` accepts the same parameters. All are optional.
 
+### Proxies
+
+`proxy=` serves every transport: wreq, Opera Mini, the native-TLS Imperva fallback, certificate-chain fetches and the browser. A proxy URL that is not plain `scheme://[user:password@]host:port` (a backslash, whitespace, a %-encoded host) raises `ValueError`, since the transports would read it as different proxies. With `socks4://` or `socks5://`, wreq resolves targets itself from the hosts file and resolv.conf (no mDNS or VPN split DNS); use `socks4a://`/`socks5h://` to resolve at the proxy.
+
+A per-request `proxy=` (a URL string or a `wreq.Proxy`) also carries wafer's own follow-ups for that request. A `wreq.Proxy` hides its URL, so the certificate-chain fetch and browser solves are skipped for it; a string is browser-solved only when it equals the solver's proxy.
+
+The session's browser takes the session's proxy (or the environment's HTTPS proxy) for every host, NO_PROXY ones too, and with none connects directly. It never loads a URL wreq sends by a route it does not take (an http:// URL with `HTTP_PROXY` alone): that solve is skipped and a render raises `ConnectionFailed`. Details, including a solver no session configured, are under [Browser Solving](#browser-solving) and in `llms.txt`.
+
 ## HTTP Methods
 
-Module-level convenience functions (create a one-shot session per call):
+Module-level functions create a one-shot session per call; sessions reuse connection, cookies and fingerprint:
 
 ```python
-wafer.get(url, **kwargs)
-wafer.post(url, **kwargs)
-wafer.put(url, **kwargs)
-wafer.delete(url, **kwargs)
-wafer.head(url, **kwargs)
-wafer.options(url, **kwargs)
-wafer.patch(url, **kwargs)
-```
-
-Session methods (reuse connection, cookies, fingerprint):
-
-```python
+wafer.get(url, **kwargs)   # also post, put, delete, head, options, patch
 session.get(url, **kwargs)
-session.post(url, **kwargs)
-session.request("PATCH", url, **kwargs)
-# ... all standard HTTP methods (GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH, TRACE)
+session.request("PATCH", url, **kwargs)  # any method
 ```
 
-Per-request kwargs: `headers`, `params`, `json`, `form`, `body`, `multipart`, `timeout`, `attempt_timeout`, `max_response_size`.
+Per-request kwargs: `headers`, `params`, `json`, `form`, `body` (bytes or str; an iterator or async generator is streamed and sent once, never retried), `multipart`, `timeout`, `attempt_timeout`, `max_response_size`, `proxy`, and the other `wreq.Client.request` options (`query`, `cookies`, `auth`, `bearer_auth`, `basic_auth`, `version`, ...). Any other name (`data=` included) raises `TypeError` before anything is sent.
 
 ## TLS Fingerprinting
 
-Wafer uses wreq's `Emulation` profiles for TLS and HTTP/2 fingerprints
-(including JA3, JA4, SETTINGS frames, and header order). It defaults to the
-newest available Chrome profile.
+Wafer uses wreq's `Emulation` profiles for TLS and HTTP/2 fingerprints (including JA3, JA4, SETTINGS frames, and header order). It defaults to the newest available Chrome profile.
 
 ```python
-# Automatic -newest Chrome
-session = SyncSession()
-
-# Specific profile
-from wreq import Emulation
-session = SyncSession(emulation=Emulation.Chrome154)
+session = SyncSession()  # newest Chrome
+session = SyncSession(emulation=Emulation.Chrome154)  # a specific profile
 ```
 
-The `sec-ch-ua` header is auto-generated to match the emulated Chrome version using the same GREASE algorithm as Chromium source. As in Chrome, the low-entropy hints go on every request and the high-entropy ones only to an origin that asked with `Accept-CH` (a `Critical-CH` response is resent once); only a POST-style navigation (a form submission) carries `Cache-Control: max-age=0`.
+The request around that handshake is the browser's too:
 
-Referer is set automatically from the last HTML page fetched on the same host, with the `Sec-Fetch-Site` it implies (`same-origin`, like a link click). An API or other non-HTML response never becomes a Referer, and a redirect hop keeps the first request's Referer (only its origin when the hop leaves the origin), as browsers do.
+- **Client hints.** `sec-ch-ua` is generated for the emulated Chrome version with Chromium's GREASE algorithm. Low-entropy hints go on every request to a secure context; high-entropy ones only to an origin that asked with `Accept-CH` (a `Critical-CH` response is resent once).
+- **Secure contexts.** Client hints and `Sec-Fetch-*` go only to https and loopback URLs. Any other `http://` URL gets neither, with `Accept-Encoding: gzip, deflate`, decided again on every redirect hop, and every `http://` URL (and an https server that answers only HTTP/1.1) gets the browser's HTTP/1.1 request shape.
+- **Path and query** go as the browser writes them: dot segments resolved, non-ASCII percent-encoded as UTF-8 (`/crème?q=é` as `/cr%C3%A8me?q=%C3%A9`). `resp.url` keeps your spelling.
+- **Referer** is set from the last HTML page fetched or rendered on the same host, with the `Sec-Fetch-Site` it implies, trimmed as browsers trim it (only the origin to another port or scheme, nothing from https to http). API responses, empty-body error pages and challenge pages never become one; a redirect hop keeps the first request's Referer.
+- **Origin.** Any method but GET and HEAD, outside embed mode, is a form submission from that page and carries its `Origin` (or `null` where browsers send it), on every redirect hop that keeps the method. A POST a 301 or 302 moved, and any method but GET and HEAD a 303 moved, goes on as a GET with no body, as Fetch has it. A POST with no page before it sends no `Origin`; pass `headers={"Referer": form_page}` or fetch the page first.
+
+Your own header values are sent as given, and a header of your own goes after the browser's, in the order you gave. This covers Chrome, Edge and Firefox emulations and the Safari profiles, embed mode included. Exact header sets and orders, with the captures behind them, are in [docs/ref-sec-fetch.md](docs/ref-sec-fetch.md).
 
 ### Non-Chrome family profiles (Firefox / Edge)
 
-Pass any wreq `Emulation` and wafer applies the matching HTTP header envelope automatically -you do not set headers yourself. The family is derived from the emulation:
+Pass any wreq `Emulation` and wafer applies the matching HTTP header envelope automatically -you do not set headers yourself:
 
 ```python
-from wreq import Emulation
-
-# Edge: Chromium TLS, Chrome-like Accept, but sec-ch-ua brand "Microsoft Edge"
+# Edge: Chromium TLS, Chrome-like Accept, sec-ch-ua brand "Microsoft Edge"
 # (carrying Edge's own build number, distinct from the Chromium build).
 session = SyncSession(emulation=Emulation.Edge148)
 
@@ -234,11 +213,11 @@ session = SyncSession(emulation=Emulation.Edge148)
 session = SyncSession(emulation=Emulation.Firefox152)
 ```
 
-Selecting a non-Chrome `emulation` only sets a coherent starting identity; the same cross-family rotation ladder still applies (see [Retry and Rotation](#retry-and-rotation)).
+A non-Chrome `emulation` only sets the starting identity; the same cross-family rotation ladder still applies (see [Retry and Rotation](#retry-and-rotation)).
 
 ### Mobile profiles
 
-wreq exposes mobile Emulation identities; the mobile TLS shape and mobile UA come from wreq, and wafer applies the family envelope (no sec-ch-ua, family-correct `Accept`):
+wreq's mobile identities (mobile TLS shape and UA from wreq, wafer's family envelope: no sec-ch-ua, family-correct `Accept`):
 
 ```python
 session = SyncSession(emulation=Emulation.SafariIos26_2)    # iPhone Safari
@@ -257,8 +236,6 @@ env = session.fingerprint_envelope()
 #  "sec_ch_ua": ..., "full_version_list": ..., "is_mobile": False, ...}
 
 # Module-level helpers (stable public surface -do NOT reach into wafer._fingerprint):
-import wafer
-from wreq import Emulation
 wafer.sec_ch_ua(147)                          # '"Google Chrome";v="147", ...'
 wafer.sec_ch_ua(147, brand="Microsoft Edge")  # Edge brand
 wafer.full_version(147)                       # "147.0.7727.24"
@@ -268,110 +245,62 @@ wafer.emulation_is_mobile(Emulation.SafariIos26_2)  # True
 wafer.build_fingerprint_envelope(Emulation.Chrome154, user_agent="...")  # full dict
 ```
 
-On a 403 or challenge, wafer rotates across browser families (Chrome ->
-Firefox -> Safari -> Edge), swapping the header envelope to match each TLS
-fingerprint before cycling Chrome versions. See
-[Retry and Rotation](#retry-and-rotation).
-
 ## Opera Mini Profile
 
-`Profile.OPERA_MINI` impersonates Opera Mini in Extreme/Mini data-saving mode. Bypasses wreq entirely -uses Python's stdlib `urllib` with system OpenSSL, producing a server-side proxy TLS fingerprint (OpenSSL, not BoringSSL). HTTP/1.1 only, no `Sec-Ch-Ua` or `Sec-Fetch-*` headers.
+`Profile.OPERA_MINI` impersonates Opera Mini in Extreme/Mini data-saving mode, for server-rendered variants of pages. It bypasses wreq for Python's stdlib HTTP over system OpenSSL, the server-side proxy fingerprint real Opera Mini has. HTTP/1.1 only, no `Sec-Ch-Ua` or `Sec-Fetch-*`, and its own header set: a session's `headers=` is not sent (per-request `headers=` are).
 
-It is a deliberately minimal transport, since real Opera Mini runs no JavaScript: GET only (`ValueError` on other methods), with rate limiting, `follow_redirects`, `max_redirects`, `resolve=` and `http://` proxies (other proxy schemes raise `ValueError`, since urllib cannot reach them), and without challenge detection, rotation, retries or browser solving.
+Real Opera Mini runs no JavaScript, so the transport is minimal: GET only (`ValueError` on other methods and on a per-request option it cannot apply, such as a body, a proxy, a source-address binding or `version=`); rate limiting, `follow_redirects`, `max_redirects`, `resolve=`, `http://` proxies only (other schemes raise `ValueError`; environment proxies are read as wreq reads them) and a URL's `user:password@` as `Authorization: Basic`; no challenge detection, rotation, retries or browser solving.
 
-For browserless Google web results and pagination, use the
-[Docs research HTTP API](docs/ref-google-research.md) (Google no longer serves them to this profile).
-It works with ordinary HTTP clients without impersonation, a browser, or a wafer
-upgrade. The [fetchaller handoff](docs/google-search-fetchaller-handoff.md) covers
-request parsing, pagination, and the verified document pool.
+Google no longer serves search results to this profile. For browserless Google results and pagination use the [Docs research HTTP API](docs/ref-google-research.md), which works with any HTTP client; the [fetchaller handoff](docs/google-search-fetchaller-handoff.md) covers request parsing, pagination and the verified document pool.
 
 ```python
-from wafer import SyncSession, AsyncSession, Profile
-
 with SyncSession(profile=Profile.OPERA_MINI) as session:
     resp = session.get("https://example.com")
-
-async with AsyncSession(profile=Profile.OPERA_MINI) as session:
-    resp = await session.get("https://example.com")
 ```
 
 ## Safari Profile
 
-`Profile.SAFARI` impersonates Safari 26 on macOS (M3/M4 hardware). Uses wreq with custom `TlsOptions` and `Http2Options` instead of Chrome's `Emulation` profiles, producing a TLS+H2 fingerprint matching real Safari 26.2/26.3 M3/M4 exactly.
+`Profile.SAFARI` impersonates Safari 26.6.2 on macOS (Apple silicon) with custom `TlsOptions` and `Http2Options`: the ClientHello and HTTP/2 settings real Safari 26.6.2 sends to public sites. Like Safari, it draws a new TLS extension order for every connection (JA3 changes, JA4 stays put) and resumes the TLS session on later connections to the same server ([fingerprints](docs/ref-wreq.md)). Each kind of https request (typed, from a page, form POST, embed fetch/XHR, frame, and their redirect hops) goes with the headers and order WebKit 26.6.2 sends for it; the few known differences are in [docs/ref-sec-fetch.md](docs/ref-sec-fetch.md) ("WebKit over https"). Given `headers=`, it keeps its User-Agent and Accept-Encoding under yours (so do `Profile.IOS_SAFARI` and `Profile.DART`).
 
-Safari gets all of wafer's features -challenge detection, cookie caching, retry, rate limiting, browser solving, and session rotation.
+Safari gets all of wafer's features: challenge detection, cookie caching, retry, rate limiting and browser solving. A rotation starts a fresh TLS session and cookie jar but keeps the Safari identity. It supplies a non-Chromium TLS/H2 and header identity for sites where changing Chromium versions does not alter challenge behavior.
 
 ```python
-from wafer import SyncSession, AsyncSession, Profile
-
 with SyncSession(profile=Profile.SAFARI) as session:
     resp = session.get("https://example.com")
 
-# Canadian English locale
-with SyncSession(profile=Profile.SAFARI, safari_locale="ca") as session:
+with SyncSession(profile=Profile.SAFARI, safari_locale="ca") as session:  # Canadian English
     resp = session.get("https://example.com")
-
-async with AsyncSession(profile=Profile.SAFARI) as session:
-    resp = await session.get("https://example.com")
 ```
-
-Safari supplies a non-Chromium TLS/H2 and header identity for sites where
-changing Chromium versions does not alter challenge behavior.
 
 ## iOS Safari Profile
 
-`Profile.IOS_SAFARI` impersonates Safari 26.5.2 on a real iPhone. It uses a
-dedicated, wire-verified mobile TLS and HTTP/2 identity rather than wreq's
-built-in `SafariIos*` emulations.
+`Profile.IOS_SAFARI` impersonates Safari 26.5.2 on a real iPhone, with a dedicated, wire-verified mobile TLS and HTTP/2 identity rather than wreq's built-in `SafariIos*` emulations ([measured fingerprint](docs/ref-ios.md)). Its UA deliberately contains both `CPU iPhone OS 18_7` and `Version/26.5.2`: those are the real browser's tokens, not a version-normalization error. `safari_locale="ca"` works as for `Profile.SAFARI`.
+
+Challenge detection, retries, cookies, redirects, proxies, rate limiting and embed headers all work. To keep the identity coherent, this profile takes no browser solver (wafer's is desktop Chromium) and skips the Imperva native-OpenSSL fallback.
 
 ```python
-from wafer import SyncSession, AsyncSession, Profile
-
 with SyncSession(profile=Profile.IOS_SAFARI) as session:
     resp = session.get("https://example.com")
-
-# Canadian English locale
-with SyncSession(
-    profile=Profile.IOS_SAFARI,
-    safari_locale="ca",
-) as session:
-    resp = session.get("https://example.com")
-
-async with AsyncSession(profile=Profile.IOS_SAFARI) as session:
-    resp = await session.get("https://example.com")
 ```
-
-The profile reproduces JA3 `ecdf4f49dd59effc439639da29186671`, JA4
-`t13d2013h2_a09f3c656075_7f0f34a4126d`, and HTTP/2 fingerprint
-`2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p`. Its UA deliberately contains
-both `CPU iPhone OS 18_7` and `Version/26.5.2`; those are the exact tokens
-sent by the real browser, not a version-normalization error.
-
-Challenge detection, retries, cookies, redirects, proxies, rate limiting and
-embed headers all work. To keep the identity coherent, this profile takes no
-browser solver (wafer's is desktop Chromium) and skips the Imperva
-native-OpenSSL fallback. See [docs/ref-ios.md](docs/ref-ios.md) for the
-measured fingerprint.
 
 ## Challenge Detection
 
-Wafer identifies 25 WAF challenge/block types from status, headers, and body,
-and handles them automatically. The "Handled by" column shows how: `inline`
-(over HTTP, no browser), `browser` (with a configured `browser_solver`), or
-`detect-only` (raises `ChallengeDetected` for your code to handle).
+Wafer identifies 28 WAF challenge/block types from status, headers, and body, and handles them automatically. The "Handled by" column shows how: `inline` (over HTTP, no browser), `browser` (with a configured `browser_solver`), or `detect-only` (raises `ChallengeDetected` for your code to handle).
 
 | WAF | Detection | Handled by |
 |-----|-----------|-----------|
-| Cloudflare | `cf-mitigated` header, managed challenge HTML | browser |
-| Akamai | `_abck` cookie patterns, sensor script references, a refusal page setting `bm_so`, the bm-verify interstitial (`/_sec/verify?provider=interstitial`) | browser; the interstitial inline |
+| Cloudflare | `cf-mitigated` header, or at 403/429/503 the challenge page's own script (`window._cf_chl_opt` or `_cf_chl_ctx`) or an element whose id is `challenge-form` | browser |
+| Akamai | `_abck` cookie patterns, sensor names in a script the page runs, a refusal page setting `bm_so`, the bm-verify interstitial (`/_sec/verify?provider=interstitial`); and an API call its edge (`Server: AkamaiGHost`) refuses with its own JSON: HTTP 206 "Generic errors" or HTTP 429 `{"cpr_chlge":"true",...}` | browser; the interstitial inline; an API refusal is cleared on the calling page (`solve_origin`, else your `Referer`, `Origin` or `embed_origin`), then retried once over HTTP, no rotation |
 | Akamai access denial (`akamai_denied`) | HTTP 403 from the Akamai edge (`x-reference-error`) with Mouser's denial title, no PerimeterX cookie or markup | browser, one attempt; a persistent denial is raised without rotating |
 | DataDome | `datadome` cookie, challenge page markers | browser |
-| PerimeterX / HUMAN | `_px` cookies, captcha page (mount element plus app id and loader in its scripts), press-and-hold, a 3xx to the `/blocked` or `/are-you-human` block page | browser |
+| PerimeterX / HUMAN | `_px` cookies, captcha page (mount element plus app id and loader in its scripts), at 403/429 its `px-captcha` mount or its scripts' hosts, a 3xx to the `/blocked` or `/are-you-human` block page | browser |
 | Imperva / Incapsula | `reese84`/`___utmvc` cookie, `_Incapsula_Resource` script, 200 "Pardon Our Interruption" interstitial | inline (native-TLS) + browser under load |
 | Kasada | `429` with Kasada script markers; a signed API's bare 403/429 with `x-kpsdk-*` headers, whatever its content type | browser (a signed API call is made from the site's page) |
 | F5 Shape | `istlWasHere` interstitial page with no text of its own | browser |
 | Radware Bot Manager | Radware sensor in a script the page runs, plus a captcha-template marker (`captcha.perfdrive.com`, `SSJSInternal`); served as a plain 200 | inline (clearance replay) |
 | AWS WAF | `aws-waf-token` cookie, `AwsWafIntegration` script | browser |
+| Fastly Bot Management | "Client Challenge" interstitial: a near-empty page whose running code assigns `/_fs-ch-<id>/script.js` as a string literal to a `.src`; a plain 200 `text/html`, also in place of a file URL | browser (waits for the `_fs_ch_cp_` token); Fastly's CAPTCHA is not handled ([details](docs/ref-fastly.md)) |
+| Discourse hosting (`discourse`) | Its "Checking your browser..." page (403): a near-empty page whose running code calls `searchParams.set("__cdck_challenge", "verify")`; and its refusal of a request without the clearance: 403 `text/plain`, body exactly `Client challenge clearance required`, `Cache-Control: no-store` | browser: the `__Host-cdck-clearance` cookie is earned on the URL (for the refusal, on your calling page on that origin), then the request is resent once, no rotation ([details](docs/ref-discourse.md)) |
 | ACW (Alibaba) | `acw_sc__v2` with `var arg1=` in a script the page runs | inline |
 | Proof-of-work gate | `POW_CHALLENGE_DATA` script, served as a plain HTTP 202 (redflagdeals.com) | inline (SHA-256 solve) |
 | Cookie gate | small page whose inline script writes a fixed `document.cookie` and reloads, e.g. a "Continue" button (fccid.io, fcc.report) | inline (writes the cookie) |
@@ -384,106 +313,42 @@ and handles them automatically. The "Handled by" column shows how: `inline`
 | GeeTest v4 | `initGeetest4`, `gcaptcha4.geetest.com`, `gt4.js` in a script the page runs | browser |
 | hCaptcha | `hcaptcha.com` script, `h-captcha` div | browser |
 | reCAPTCHA | `google.com/recaptcha` script, `g-recaptcha` div | browser for v2 (checkbox + grid); v3 score tokens are minted browser-free via [`session.mint_recaptcha_v3()`](#recaptcha-v3-token-minting) |
+| eBay captcha (`ebay_captcha`) | eBay's `/splashui/captcha` page (200), redirected to or requested directly: the splashui logger in a script the page runs, and its `/rs/c/captcha-` bundle loaded; a same-site 3xx to it (`follow_redirects=False`) | browser: the hCaptcha checkbox or reCAPTCHA v2 it shows ([details](docs/ref-ebay.md)); one solve per request, then no rotation or browser re-read |
 | Vercel | Vercel bot protection challenge | browser (generic JS wait) |
 | Generic JS | Unclassified JavaScript challenges | browser (generic JS wait) |
-| Cloudflare WAF block | Error 1020 / IP-ban page: `cf.errors.css` present, `challenge-platform` absent | **terminal** -raises `RequestBlocked` at once, no retry or rotation |
+| Cloudflare WAF block | Error 1020 / IP-ban page: `cf.errors.css` loaded, `challenge-platform` absent | **terminal** -raises `RequestBlocked` at once, no retry or rotation |
 
 When a challenge is detected, wafer escalates automatically:
-1. Inline solving/warm-up (ACW, PoW, cookie gate, Amazon, Reddit, Radware,
-   and the first TMD warm-up)
-2. For Imperva, a native OpenSSL transport that TLS-fingerprinting sites
-   free-pass (no browser - see [Imperva bypass](#imperva--incapsula-no-browser-bypass))
-3. Browser solver if configured (JS challenges: Cloudflare, DataDome, reCAPTCHA,
-   Brave Search PoW, and Imperva `reese84` under heavy load)
-4. Cross-family fingerprint rotation: fresh current family -> Firefox -> Safari -> Edge
+1. Inline solving/warm-up (ACW, PoW, cookie gate, Amazon, Reddit, Radware, and the first TMD warm-up)
+2. For Imperva, a native OpenSSL transport that TLS-fingerprinting sites free-pass (no browser - see [Imperva bypass](#imperva--incapsula-no-browser-bypass))
+3. For a JS-only challenge (Cloudflare, DataDome, Kasada, AWS WAF, Fastly, Discourse, TMD, Vercel, generic JS, hCaptcha, reCAPTCHA, eBay's captcha, SearchGuard, Akamai's access denial, Brave), the browser solver at once if configured, then rotation if it did not clear the request (some types raise instead; see `llms.txt`). Without a browser solver it raises at once. Imperva (`reese84` under heavy load included) goes to the browser here too, once its native transport has failed
+4. Other challenges: cross-family fingerprint rotation (fresh current family -> Firefox -> Safari -> Edge), then the browser solver once rotations run out (except Reddit, which has its own browser cookie recovery)
 5. Raises `ChallengeDetected` if all attempts fail
 
-When the browser got past the challenge at the URL but the HTTP retry with its
-cookies is still refused, a plain GET is read in the browser once more and that
-page is returned if the browser ended on the request's origin (with
-`follow_redirects=False`, on the URL itself). A solve hands back only cookies
-when the page it reached is under 1 KB, redirects to another site, or loads
-slowly. The read's cookies are not written to `cache_dir`. `ChallengeDetected`
-carries `browser_outcome`: `"refused"` (the browser was refused at this URL, so
-`session.render(url)` would repeat it), `"cleared"` (it got through but neither
-the retry nor the browser read worked), `"other_page"` (it ran on another
-page), `"failed"` (no verdict: busy, no time, crash), or `None` (no attempt).
+A browser solve returns the browser's page itself only when that page is the request's answer: a document at the URL's path, or at the path a redirect the request would follow led to (`follow_redirects=True` and enough `max_redirects` left), on the URL's origin, over 1 KB and not slow to load. The query is not compared there, so a challenge page that reloaded itself with a query of its own, or rewrote its address with `pushState`/`replaceState`, still counts; a page the browser was sent to at another path by script or meta refresh (a sign-in or home page) does not, nor one reached through another origin (`example.com` to `www.example.com`, or Chrome's own HSTS upgrade to https, which wreq does not make). URLs are compared as Chrome writes them, so non-ASCII and IDN URLs work. Otherwise the solve hands back cookies and the request is retried over HTTP. A returned page's redirect hops are added to `resp.history`, and `resp.url` is the URL the server's bytes answered, or for a page serialized from the browser, its address (which its script may have changed).
 
-A terminal block skips all of it. A Cloudflare WAF *block* page is a denial, not
-a challenge: nothing is issued to solve, and no identity answers it differently.
-Wafer raises `RequestBlocked` on the first response, spending no budget.
-Brave also skips rotation: its bounded browser attempt either returns validated
-search content or reports the identified challenge. Ordinary 429s retain their
-rate-limit handling.
+When the browser got past the challenge but the HTTP retry with its cookies is still refused, a plain GET is read in the browser once more (not for Reddit or Brave Search, nor after a browser attempt at eBay's captcha page). That page is returned unless it is a challenge, an HTTP error with an empty body, or not the URL's answer by the rules above (with `follow_redirects=False` its address must be the URL itself, query included); size and load time do not count here. Its cookies join the session either way (unless it ended on a challenge wafer does not answer inline) but are not written to `cache_dir`. The rules and the checks behind them are in [docs/ref-passthrough.md](docs/ref-passthrough.md).
+
+`ChallengeDetected` carries `browser_outcome`: `"refused"` (the browser was refused at this URL, so `session.render(url)` would repeat it), `"cleared"` (it got past the challenge but neither the retry nor the browser read returned the URL's page, also when the browser ended on another page, where a render may end again), `"other_page"` (it ran on another page), `"failed"` (no verdict: busy, no time, crash, or no solve because the browser would not leave through the request's proxy), or `None` (no attempt). Its `e.response`, and a challenge returned under `max_rotations=0`, carry the same value as `resp.browser_outcome`.
+
+A terminal block skips all of it. A Cloudflare WAF *block* page is a denial, not a challenge: nothing is issued to solve, and no identity answers it differently. Wafer raises `RequestBlocked` on the first response, spending no budget. Brave also skips rotation: its bounded browser attempt either returns validated search content or reports the identified challenge. Ordinary 429s retain their rate-limit handling.
 
 ## Inline Solvers
 
-Eight challenge types have an inline path that does not require a browser.
-Reddit can optionally fall back to the configured browser if its strict inline
-bootstrap fails:
+These challenge types have an inline path that needs no browser; Reddit can fall back to the configured browser if its inline bootstrap fails. They run automatically during the retry loop.
 
 - **ACW (Alibaba Cloud WAF)** -Extracts the obfuscated cookie value from the challenge page JavaScript, computes the XOR-shuffle, and sets the `acw_sc__v2` cookie.
-- **Proof-of-work gate** -A home-grown SHA-256 puzzle (redflagdeals.com) served
-  as a clean HTTP 202 whose body is one script. wafer reads the nonce,
-  difficulty and HMAC from the page, runs the same hash loop the script would,
-  sets the `pow_bypass` cookie for the page's `cookie_duration` on its
-  `cookie_domain`, and replays. One solve covers every host of the site for an
-  hour and is persisted to the cookie cache with that expiry.
-- **Cookie gate** -A site's own "Continue" page (fccid.io, fcc.report) whose
-  script writes a fixed cookie and reloads. wafer writes the same cookie and
-  replays, and persists it for the page's `Max-Age` (capped at a day).
-- **Radware Bot Manager** -The redirect that fronts the captcha page already
-  sets the `__uzm*` clearance on the origin, so wafer replays the original URL
-  on the same jar.
+- **Proof-of-work gate** -A home-grown SHA-256 puzzle (redflagdeals.com) served as a clean HTTP 202 whose body is one script. wafer runs the same hash loop the script would, sets the `pow_bypass` cookie for the page's `cookie_duration` on its `cookie_domain`, and replays. One solve covers every host of the site for an hour and is persisted to the cookie cache with that expiry.
+- **Cookie gate** -A site's own "Continue" page (fccid.io, fcc.report) whose script writes a fixed cookie and reloads. wafer writes the same cookie and replays, and persists it for the page's `Max-Age` (capped at a day).
+- **Radware Bot Manager** -The redirect that fronts the captcha page already sets the `__uzm*` clearance on the origin, so wafer replays the original URL on the same jar.
 - **Amazon CAPTCHA** -Parses the captcha form and submits it programmatically.
-- **Amazon cold-visitor error page** -Amazon answers a deep link from a visitor
-  with no session with its 503 "Something went wrong" page. On a GET, wafer
-  visits that marketplace's homepage once (solving its AWS WAF challenge with
-  the browser solver) and sends your request again. Without a solver, or if
-  Amazon is really down, you get the 503 as before.
-- **TMD (Alibaba TMD)** -Detected on an HTTP 200 page that names the
-  `/_____tmd_____/punish` path. On Alibaba, AliExpress, Taobao, Tmall and 1688
-  hosts that is enough. On any other host the page has to load that URL itself
-  (a redirect, a frame, a script that navigates to it), so a page that only
-  quotes one, such as an issue tracker page or a README, is returned as
-  content. First warms the session by fetching the homepage.
-  If the issued punishment flow persists, the configured browser handles its
-  Baxia slider or reCAPTCHA. A new target-scoped `x5sec` is imported for the
-  authoritative native-HTTP replay. If Chrome instead reaches a validated,
-  challenge-free exact GET document without transferable clearance, wafer
-  returns that browser response directly and does not claim later HTTP requests
-  are unlocked. A rejected or still-challenged Baxia document is discarded.
-  When the total request deadline can fund them, wafer tries up to three fresh
-  browser contexts with distinct recorded drags and a fair share of the
-  remaining time, reserving up to 15 seconds for HTTP replay.
-  AliExpress MTop can return `FAIL_SYS_USER_VALIDATE` and an issued punishment
-  URL inside an ordinary JSON response, which is not automatically
-  challenge-checked. `session.browser_prime("https://www.aliexpress.com/")`
-  imports browser state such as `_baxia_sec_cookie_` and `_m_h5_tk`, and can
-  avoid that challenge. Its `True` result means state was imported; validate
-  the signed MTop response separately. `BrowserSolver(timezone=...)` controls
-  the browser clock, but neither priming nor a timezone guarantees acceptance.
-  If challenged, solve the issued URL with
-  `session.browser_solve_challenge(url, "tmd")`, read the signing token again,
-  and retry within the caller's deadline. See `docs/ref-baxia.md`.
-- **Reddit** -JSON reads go through Reddit's Android app API as a logged-out
-  app install, so they meet no web gate (`resp.emulation == "reddit_app"`;
-  `reddit_app=False` turns it off). Everything else (HTML, account requests,
-  reads the app route declines) uses the web path: wafer solves New Reddit's JS
-  verification at `https://www.reddit.com/` inline and replays, which also
-  clears the reCAPTCHA page a cold subreddit gets. If that
-  fails, a configured browser recovers the cookies at the same root. Old
-  Reddit is fetched only when you ask for it. See `docs/ref-reddit.md`.
-
-These run automatically during the retry loop.
+- **Amazon cold-visitor error page** -Amazon answers a deep link from a visitor with no session with its 503 "Something went wrong" page. On a GET, wafer visits that marketplace's homepage once (solving its AWS WAF challenge with the browser solver) and sends your request again. Without a solver, or if Amazon is really down, you get the 503.
+- **TMD (Alibaba TMD)** -Detected on an HTTP 200 page that names the `/_____tmd_____/punish` path: on Alibaba, AliExpress, Taobao, Tmall and 1688 hosts that is enough; elsewhere the page has to load that URL itself (a redirect, a frame, a navigating script), so a page that only quotes one is content. wafer first warms the session with the homepage; if the punishment persists, the browser solves its Baxia slider or reCAPTCHA (up to three fresh browser contexts while the deadline allows) and the new `x5sec` is replayed over HTTP, or a validated challenge-free GET document is returned directly. AliExpress MTop can return `FAIL_SYS_USER_VALIDATE` with a punishment URL inside an ordinary JSON response, which is not challenge-checked: `session.browser_prime("https://www.aliexpress.com/")` can avoid it (no guarantee; `True` means state was imported), and if challenged, solve the URL with `session.browser_solve_challenge(url, "tmd")`, read the signing token again and retry. See [docs/ref-baxia.md](docs/ref-baxia.md).
+- **Reddit** -JSON reads go through Reddit's Android app API as a logged-out app install, so they meet no web gate (`resp.emulation == "reddit_app"`; `reddit_app=False` turns it off). Everything else (HTML, account requests, reads the app route declines) uses the web path: wafer solves New Reddit's JS verification at `https://www.reddit.com/` inline and replays, which also clears the reCAPTCHA page a cold subreddit gets; if that fails, a configured browser recovers the cookies at the same root. Old Reddit is fetched only when you ask for it. See [docs/ref-reddit.md](docs/ref-reddit.md).
 
 ## reCAPTCHA v3 token minting
 
-reCAPTCHA **v3** issues a *score* token rather than a checkbox/grid challenge.
-wafer mints these tokens **browser-free** -no Patchright, no JS execution -via
-the cross-origin anchor + reload flow against Google's endpoints, run under the
-session's own TLS-emulated client (so the token rides a real browser
-fingerprint):
+reCAPTCHA **v3** issues a *score* token rather than a checkbox/grid challenge. wafer mints these tokens **browser-free** (no Patchright, no JS execution) under the session's own TLS-emulated client, so the token rides a real browser fingerprint:
 
 ```python
 token = session.mint_recaptcha_v3(
@@ -491,40 +356,23 @@ token = session.mint_recaptcha_v3(
     action="login",                    # the action name
     origin="https://www.example.com",  # site origin the sitekey is bound to
 )
-# Submit `token` to the site exactly as a browser would (g-recaptcha-response
-# form field, or a JSON body to the site's verify endpoint).
+# Submit `token` as a browser would (g-recaptcha-response form field, or the
+# site's JSON field).
 ```
 
-`v` (the api.js release hash) is auto-scraped and cached on the session;
-`enterprise=True` switches to the Enterprise endpoints. Raises `TokenMintFailed`
-if a token can't be extracted. Embed-mode sessions are handled automatically
-(embed headers are suspended for the Google requests). This is distinct from the
-browser-based **v2** checkbox/grid solver in the table above.
-
-The *score* Google assigns a token depends on request reputation (IP, TLS,
-cookies), and each site sets its own threshold.
+`v` (the api.js release hash) is auto-scraped and cached on the session; `enterprise=True` switches to the Enterprise endpoints. Raises `TokenMintFailed` if a token can't be extracted. Embed-mode sessions are handled automatically. This is distinct from the browser-based **v2** solver. The *score* Google assigns depends on request reputation (IP, TLS, cookies), and each site sets its own threshold.
 
 ## Cookie Cache
 
-Cookies are always enabled in memory. Set `cache_dir` to persist browser and
-inline solver cookies across sessions:
+Cookies are always enabled in memory. Set `cache_dir` to persist browser and inline solver cookies across sessions:
 
 ```python
-# Disk persistence for browser/inline solver cookies
-session = SyncSession(cache_dir="./data/wafer/cookies")
-
-# In-memory only (default)
-session = SyncSession(cache_dir=None)
+session = SyncSession(cache_dir="./data/wafer/cookies")  # disk persistence
+session = SyncSession(cache_dir=None)                     # in-memory only (default)
 ```
 
-Features:
-- Per-domain JSON files with thread-safe atomic writes
-- TTL-based expiration (respects `Expires` / `Max-Age`)
-- LRU eviction (max 50 entries per domain by default)
-- Cookies from browser solving are automatically cached, never rejected ones: a
-  solve's cookies are dropped when its retry is still challenged, and a render
-  that ends on a WAF challenge keeps none, so a rejected solve never poisons
-  other sessions sharing the directory
+- Per-domain JSON files with thread-safe atomic writes, TTL expiry (`Expires` / `Max-Age`) and LRU eviction (max 50 entries per domain by default)
+- Solver cookies are cached only once accepted: a solve's cookies are dropped when its retry is still challenged, and a render that ends on a WAF challenge keeps none, so a rejected solve never poisons other sessions sharing the directory
 
 ## Rate Limiting
 
@@ -537,52 +385,34 @@ session = SyncSession(
 )
 ```
 
-Both sync and async sessions block/await until the rate limit allows the next request. The wait is capped by the call's total `timeout=`, so rate-limit spacing never holds a request past its deadline (the total budget wins; a too-tight `timeout` raises `WaferTimeout` rather than over-waiting).
+Sync and async sessions wait until the limit allows the next request, capped by the call's total `timeout=` (a too-tight `timeout` raises `WaferTimeout` rather than over-waiting). Every HTTP request wafer sends counts, on every transport: redirect hops, retries, the native-TLS Imperva fallback, Opera Mini, and wafer's own follow-ups (inline challenge answers, the Reddit bootstrap, warm-ups). Browser solves and renders are not paced, nor are certificate-chain fetches.
 
 ## Retry and Rotation
 
 Wafer uses separate counters for different failure modes:
 
-- **Retries** (`max_retries=3`): For 5xx server errors, connection failures, and empty 200s. Exponential backoff.
+- **Retries** (`max_retries=3`): For 5xx server errors, connection failures, and empty 200s. Exponential backoff. A challenge served at 5xx is not a server error: it is solved, rotated or raised as at 403.
 - **Rotations** (`max_rotations=2`): For 403/challenge responses. Escalates across browser families before cycling versions (see the ladder below).
 
 After `max_failures` consecutive failures on a domain, the session is retired (full identity reset). Set to `None` to disable.
 
 ### Cross-family rotation ladder
 
-Wafer escalates across browser families before cycling versions within one.
-Each family switch also swaps the HTTP header envelope (Accept,
-Accept-Language, sec-ch-ua) so the headers stay coherent with the new TLS
-fingerprint:
+Each family switch also swaps the HTTP header envelope (Accept, Accept-Language, sec-ch-ua) so the headers stay coherent with the new TLS fingerprint:
 
-1. **Fresh TLS session** (rotation 1) -rebuilds the wreq client (new TLS session, empty cookie jar) on the *same* family. Often enough when the 403 is from a stale session or tainted cookies. A session aligned to a preflighted browser keeps the cookies here, since its identity has not changed (see Browser Solving).
+1. **Fresh TLS session** (rotation 1) -rebuilds the wreq client (new TLS session, empty cookie jar) on the *same* family. Often enough when the 403 is from a stale session or tainted cookies. A session aligned to a preflighted browser keeps the cookies here, since its identity has not changed.
 2. **Firefox** (rotation 2) -`Emulation.Firefox152`: Gecko TLS/H2, no sec-ch-ua.
-3. **Safari** (rotation 3) -wafer's wire-verified Safari 26 (custom TlsOptions/Http2Options).
+3. **Safari** (rotation 3) -wafer's Safari 26.6.2 identity. A session's own `headers=` go over Safari's headers there.
 4. **Edge** (rotation 4) -`Emulation.Edge148`: Chromium TLS, "Microsoft Edge" brand.
 5. **Chrome version cycling** (rotation 5+) -returns to the newest Chrome, then steps to each older version in turn (154, 153, 152, ...).
 
-The rung you reach is bounded by `max_rotations`: the **full**
-Chrome->Firefox->Safari->Edge ladder needs `max_rotations>=4` (Safari `>=3`,
-Edge `>=4`, version cycling `>=5`). The default `max_rotations=2` gives one
-cross-family jump (fresh Chrome session, then Firefox) before wafer raises. A
-higher budget tries more identities against the same host. A session started
-on a non-Chrome `emulation=` walks the same ladder, skipping its own starting
-family; `profile=` identities (Safari/iOS Safari/Dart/Opera Mini) keep their
-own special-casing and are not forced into the ladder. A fingerprint pinned
-after earning browser-bound challenge state does not rotate. A session created
-with a preflighted `browser_solver` starts on the browser's UA and client hints,
-but nothing is bound to them yet, so it still climbs the ladder (on a site that
-refuses Chrome and serves Firefox, that is what gets the page); with your own
-`User-Agent` in `headers=` the identity is yours and is kept, and a session
-started on another family is not aligned to the Chrome browser at all. Reddit
-browser recovery and challenge-absent Cloudflare passthrough do not pin.
+The default `max_rotations=2` gives one cross-family jump (fresh Chrome session, then Firefox) before wafer raises; the full ladder needs `max_rotations>=4` (version cycling `>=5`). A session started on a non-Chrome `emulation=` skips its own starting family; `profile=` identities (Safari/iOS Safari/Dart/Opera Mini) are not forced into the ladder. A fingerprint pinned after earning browser-bound challenge state does not rotate (Reddit browser recovery and challenge-absent Cloudflare passthrough do not pin). A session created with a preflighted `browser_solver` starts on the browser's UA and client hints but still climbs the ladder (on a site that refuses Chrome and serves Firefox, that is what gets the page); with your own `User-Agent` in `headers=` the identity is yours and is kept.
 
 ### Fingerprint pool
 
-`fingerprint_pool=[...]` is an opt-in alternative to the ladder: a fixed list of `Emulation` identities to rotate through (cycling), with **per-identity backoff** and **no session retirement** (`max_failures` is ignored). A failing identity accrues a strike and rests longer before it is retried, while the others are tried. `max_rotations` still bounds rotations per request.
+`fingerprint_pool=[...]` is an opt-in alternative to the ladder: a fixed list of `Emulation` identities to cycle through, with **per-identity backoff** (a failing identity rests longer before it is retried) and **no session retirement** (`max_failures` is ignored). `max_rotations` still bounds rotations per request.
 
 ```python
-from wreq import Emulation
 session = SyncSession(
     fingerprint_pool=[Emulation.Chrome154, Emulation.Firefox152, Emulation.Edge148],
     max_rotations=6,  # bound how many pool steps one request may take
@@ -591,7 +421,7 @@ session = SyncSession(
 
 ### Empty-200 as a rotation signal
 
-A `200 OK` with an empty body from a host that *already* returned real content this session is treated as a soft block on the current identity, not a real empty resource. After same-identity retries are spent, wafer rotates to a fresh identity (within `max_rotations`) and retries before raising `EmptyResponse`. A first-request empty 200 (host never proven content-capable) is not rotated -it could legitimately be an empty endpoint.
+A `200 OK` with an empty body from a host that *already* returned real content this session is treated as a soft block on the current identity. After same-identity retries are spent, wafer rotates (within `max_rotations`) before raising `EmptyResponse`. A first-request empty 200 is not rotated: it could legitimately be an empty endpoint.
 
 ### Exhaustion behavior
 
@@ -599,11 +429,12 @@ When all rotations are exhausted, wafer either raises or returns the response de
 
 | Failure | Default (`max_rotations > 0`) | Bulk (`max_rotations = 0`) |
 |---------|-------------------------------|---------------------------|
-| 403 + challenge detected | Raises `ChallengeDetected` | Returns response |
+| Challenge detected (several are served as 200; one served at 5xx is not retried as a server error) | Raises `ChallengeDetected`; at once, without rotating, for a JS-only type when there is no browser solver | Returns response |
 | 403 + no challenge | Returns response | Returns response |
-| 429 | Raises `RateLimited` | Returns response |
+| 429 without a challenge | Raises `RateLimited` | Returns response |
 | 429 + Cloudflare challenge | Raises `ChallengeDetected`, without rotating | Returns response |
-| 5xx / empty 200 | Returns response | Returns response |
+| 5xx without a challenge | Returns response | Returns response |
+| Empty 200 | Raises `EmptyResponse` | Returns response |
 | Connection error | Raises `ConnectionFailed` | Raises `ConnectionFailed` |
 | Server hang past total `timeout` | Raises `WaferTimeout` | Raises `WaferTimeout` |
 
@@ -623,11 +454,11 @@ except RateLimited as e:
 
 Impersonate requests that originate from an iframe or fetch() call inside another page. Useful for scraping embedded widgets, map tiles, and API endpoints that validate `Sec-Fetch-*`, `Origin`, or `Referer` headers.
 
+In every embed mode wafer sends the complete header set, in the order the emulated browser (Chrome, Edge or Firefox) uses for that kind of request, captured from real browsers, without the browser's navigation defaults. Any other `emulation=` raises `ValueError` at construction; `Profile.SAFARI` and `Profile.IOS_SAFARI` send WebKit's fetch(), XHR and frame requests. The `Referer` is one of `embed_referers`, trimmed as the browser trims a page's URL: whole to that page's own origin, the origin alone to another (the examples below send `https://seaway-greatlakes.com/`), none from https to http. See [docs/ref-sec-fetch.md](docs/ref-sec-fetch.md) for the exact header values of each mode.
+
 ### XHR Mode (fetch/CORS)
 
 Emulates a modern `fetch()` call: `Sec-Fetch-Mode: cors`, `Sec-Fetch-Dest: empty`, `Accept: */*`, `Origin` from `embed_origin` (not on a same-origin GET), no navigation headers (`Upgrade-Insecure-Requests`, `Cache-Control`, `Sec-Fetch-User`).
-
-In every embed mode wafer sends the complete header set, in the order the emulated browser (Chrome, Edge or Firefox) uses for that kind of request, captured from real browsers. The browser's navigation defaults are not mixed in. Any other `emulation=` raises `ValueError` at construction (use `profile=Profile.SAFARI` for Safari).
 
 ```python
 session = SyncSession(
@@ -640,12 +471,7 @@ resp = session.get("https://www.marinetraffic.com/getData/get_data_json_4/z:11/X
 
 ### jQuery XHR Mode (`embed="xhr-jquery"`)
 
-Same as `"xhr"` (identical CORS `Sec-Fetch-*`, `Origin`, Referer, no navigation headers), plus the two markers a legacy jQuery `$.ajax` / `XMLHttpRequest` call sends:
-
-- `X-Requested-With: XMLHttpRequest`
-- `Accept: application/json, text/javascript, */*; q=0.01` (the jQuery Accept, instead of `"xhr"`'s `*/*`)
-
-Use this instead of plain `"xhr"` when the endpoint is a classic jQuery/XHR backend that expects `X-Requested-With` -many older `/ajax`, `getData`, tile, and autocomplete endpoints reject requests without it. Use plain `"xhr"` for modern `fetch()` endpoints (no `X-Requested-With`). Both markers are set at the client level to avoid HTTP/2 header duplication.
+Same as `"xhr"`, plus the two markers a legacy jQuery `$.ajax` / `XMLHttpRequest` call sends: `X-Requested-With: XMLHttpRequest` and `Accept: application/json, text/javascript, */*; q=0.01`. Many older `/ajax`, `getData`, tile and autocomplete endpoints reject requests without `X-Requested-With`; use plain `"xhr"` for modern `fetch()` endpoints.
 
 ```python
 session = SyncSession(
@@ -668,8 +494,6 @@ resp = session.get("https://www.marinetraffic.com/widget")
 ```
 
 An iframe load is one made with the page (no `Sec-Fetch-User`); cross-site loads carry `Sec-Fetch-Storage-Access`.
-
-See [`docs/ref-sec-fetch.md`](docs/ref-sec-fetch.md) for exact header values set by each mode.
 
 ### When to Use Which
 
@@ -696,15 +520,16 @@ solver = BrowserSolver(
     idle_timeout=300.0,   # restart a browser unused this long, on its next use
     solve_timeout=30.0,   # for direct solve()/render() calls; a session's
                           # solves get what is left of its timeout= instead
-    # proxy="http://user:pass@proxy.example:8080",  # optional manual use
+    # proxy="http://user:pass@proxy.example:8080",  # optional; a session
+    # otherwise gives it the session's proxy (see "Proxies" below)
     egress_guard_proxy=None,  # optional loopback SOCKS5 destination guard
     executable_path=None, # optional Chrome/Chromium executable override
     timezone=None,        # IANA zone for the browser, e.g. "America/Toronto";
                           # None inherits the process clock; no guarantee of
                           # avoiding challenges
 )
-# Non-blocking readiness signal for health checks. It becomes true after Chrome
-# launches and clears on disconnect or close().
+# Non-blocking readiness signal for health checks: true after Chrome launches,
+# cleared on disconnect or close().
 assert solver.runtime_ready is False
 
 # Use with a session -automatic solving inside the retry loop
@@ -723,85 +548,23 @@ if result:
     print(result.challenge_absent)  # True for validated content without new clearance
 ```
 
-Uses [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python)
-(patched Playwright) with the installed Chrome. Chrome can auto-update ahead
-of wreq's newest emulation; version skew is logged and accepted. Solve paths
-that earn browser-bound challenge state align the session's User-Agent/client
-hints to the launched browser. A solver that has run `preflight()` publishes
-its identity, and a Chrome session created with it sends that UA and those
-client hints from its first request (it can still rotate; see the ladder
-above). Reddit recovery and challenge-absent Cloudflare
-or Brave passthrough do not pin the session. The browser instance persists
-between solves, which are serialized. A solver passed to a session remains
-caller-owned: exiting the session does not close it, so call `solver.close()`
-when it is no longer needed.
+Uses [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python) (patched Playwright) with the installed Chrome. Chrome can auto-update ahead of wreq's newest emulation; the skew is logged and accepted, and solves that earn browser-bound challenge state align the session's User-Agent and client hints to the launched browser. A solver that has run `preflight()` publishes its identity, and a Chrome session created with it sends that UA and those client hints from its first request (it can still rotate). Reddit recovery and challenge-absent Cloudflare or Brave passthrough do not pin the session. The browser persists between solves, which are serialized. A solver passed to a session stays yours: exiting the session does not close it, so call `solver.close()` when done. Automatic solves keep 10% of the remaining request timeout (up to five seconds) for the HTTP retry with the earned cookies.
 
-For automatic solves, the session keeps 10% of the remaining request timeout
-(up to five seconds) outside the browser so it can inject the earned cookies
-and retry the protected HTTP request before the caller's total deadline.
+Cloudflare can be transparent to the real browser even when the wreq request was challenged. If no Cloudflare challenge appears, wafer validates the browser's main-document response and returns its status, headers, body and `Set-Cookie` values, for a non-empty 2xx HTML `GET` with no server redirect only (not known challenge/block bodies, cross-site or path-changing navigation, embedder/`solve_origin` loads, attachments or non-GET requests). This merges the browser's cookies without pinning the fingerprint.
 
-Cloudflare can be transparent to the real browser even when the initial wreq
-request was challenged. If no Cloudflare iframe appears, wafer validates the
-actual Playwright main-document response and returns its status, headers, and
-body plus individual `Set-Cookie` values. This pass-through is limited to a
-non-empty 2xx HTML `GET` with no server redirect. It rejects known
-challenge/block bodies, cross-site or path-changing client navigation,
-embedder/`solve_origin` loads, attachments, and original non-GET methods.
-Query/fragment-only history rewrites are allowed. Because Patchright returns a
-decoded body, stale wire `Content-Encoding`, `Content-Length`, and
-`Transfer-Encoding` headers are removed. This path merges browser cookies
-without pinning the fingerprint or rebuilding the wreq client.
+**Proxies.** A session with a proxy (`proxy=`, or else the environment's HTTPS proxy) configures its solver to the same proxy before Chrome launches. With `proxy=`, a solver already set to another proxy, one that cannot expose or configure its proxy, one already launched without it (build it with `BrowserSolver(proxy=...)`) or one behind an egress guard is rejected with `ValueError`, so a challenge never mints IP-bound cookies on a different egress. When the proxy comes only from the environment the session is built anyway, and the browser loads only URLs wreq sends by its own route: other solves are skipped (`browser_outcome` `"failed"`) and a render raises `ConnectionFailed`. A request with its own `proxy=` is browser-solved only when that is a URL string equal to the solver's. Chrome cannot authenticate to a SOCKS5 proxy, so the solver refuses one with credentials; `socks5h://` reaches it as `socks5://`. A solver no session configured takes the environment's HTTPS proxy on macOS and Windows (direct without one); on Linux, with any proxy in the environment, it launches without a proxy flag and Chrome applies its own Linux proxy configuration.
 
-When a session has both `proxy=` and `browser_solver=`, wafer configures the
-solver to the same proxy before Chrome launches. A preconfigured, mismatched
-solver (or a custom solver that cannot expose/configure its proxy) is rejected
-so a browser challenge cannot bypass the session proxy or mint IP-bound cookies
-on a different egress.
-
-Supports: Cloudflare (managed + Turnstile), Akamai, DataDome (WASM PoW
-auto-resolve + confirm click), PerimeterX
-(including press-and-hold), Imperva, Kasada, F5 Shape, AWS WAF, GeeTest v4
-(slide puzzle), Alibaba Baxia (slider), hCaptcha (checkbox), reCAPTCHA v2
-(checkbox + image grid via EfficientNet + D-FINE), Reddit fixed-origin cookie
-recovery, Brave Search proof of work, and generic JS challenges.
+Supports: Cloudflare (managed + Turnstile), Akamai, DataDome (WASM PoW auto-resolve + confirm click), PerimeterX (including press-and-hold), Imperva, Kasada, F5 Shape, AWS WAF, Fastly's Client Challenge, Discourse hosting's client challenge, GeeTest v4 (slide puzzle), Alibaba Baxia (slider), hCaptcha (checkbox), reCAPTCHA v2 (checkbox + image grid via EfficientNet + D-FINE), Reddit fixed-origin cookie recovery, Brave Search proof of work, and generic JS challenges. eBay's captcha page is handed to the hCaptcha checkbox or reCAPTCHA v2 handler, but no solve of it has been seen yet: eBay's hCaptcha went to an image round, which wafer does not solve ([docs/ref-ebay.md](docs/ref-ebay.md)).
 
 ### Brave Search proof of work
 
-Brave's large first-party HTTP 429 interstitial is `challenge_type="brave"`.
-Pass a `BrowserSolver` and allow enough time, for example
-`SyncSession(browser_solver=solver, timeout=150, rate_limit=6,
-max_retries=0, max_rotations=0)` (a session's solves are bounded by its
-`timeout`, not by `solve_timeout`).
-Both sync and async sessions use the same bounded handler. It runs Brave's own
-Argon2 and blind-token code, clicks Verify once for large sets, lets small sets
-auto-start, and stops on rejection, error, a non-PoW captcha, or timeout.
+Brave's large first-party HTTP 429 interstitial is `challenge_type="brave"`. Pass a `BrowserSolver` and allow enough time, for example `SyncSession(browser_solver=solver, timeout=150, rate_limit=6, max_retries=0, max_rotations=0)` (a session's solves are bounded by its `timeout`, not by `solve_timeout`). The bounded handler runs Brave's own Argon2 and blind-token code, clicks Verify once for large sets, lets small sets auto-start, and stops on rejection, error, a non-PoW captcha, or timeout.
 
-Only the real completed search network response with the original query/page
-is returned. A browser navigation that encounters no gate returns that exact
-response without claiming clearance. First-party browser exchanges respect the
-session limiter and total deadline. Validated cookies use the normal jar/cache;
-spare blind tokens are scoped to the origin and session in memory, never shared
-through BrowserSolver or persisted to disk. `get()` supports this solve path;
-`render()` reports an encountered Brave gate without solving it.
-
-Live verification covers accepted PoW, the completed search response, native
-HTTP token replay, and a fresh process loading an unspent cookie from disk.
-Brave consumes and clears these cookies: later gates use retained spare tokens
-through the browser without repeating PoW. Spare tokens remain in session memory;
-after restart, an exhausted cookie can require new work. See
-[Brave protocol, limits, and evidence](docs/ref-brave.md).
-
-Fast spare-token recovery retains the earlier network gate as evidence even
-when it finishes before the first DOM poll, so it remains
-`challenge_absent=False`. A genuinely challenge-free navigation stays `True`.
+Only the real completed search response with the original query/page is returned; a navigation that meets no gate returns that response without claiming clearance. Browser exchanges respect the session limiter and total deadline. Validated cookies use the normal jar and cache; Brave consumes them, and later gates spend spare blind tokens, which stay in the session's memory (never shared through `BrowserSolver` or written to disk), so after a restart an exhausted cookie can need new work. `get()` solves; `render()` only reports the gate. Protocol, limits and evidence: [docs/ref-brave.md](docs/ref-brave.md).
 
 ### Rendering a JavaScript-built page (`session.render`)
 
-Some pages have no content to fetch. The server ships a shell -a `<div id="root">`
-and a script bundle -and the text, nav, and job listings are written by the client.
-No fingerprint recovers markup that was never in the bytes. `session.render()`
-loads the URL in the browser solver, waits for rendering to settle, and returns
-the finished document as an ordinary `WaferResponse`:
+Some pages have no content to fetch: the server ships a shell (a `<div id="root">` and a script bundle) and the client writes the text. `session.render()` loads the URL in the browser solver, waits for rendering to settle, and returns the finished document as an ordinary `WaferResponse`:
 
 ```python
 resp = session.get("https://spa.example.com/careers")
@@ -810,45 +573,15 @@ if resp.needs_render:                       # HTML + script, almost no text
 print(resp.text)                            # the DOM after hydration
 ```
 
-No transport request is made -the render replaces the fetch. For an HTML document
-`resp.text` is the serialized DOM (`Content-Type: text/html; charset=utf-8`). A
-non-HTML resource -JSON, XML, plain text, an image -comes back as the bytes the
-server sent under its real `Content-Type`, since Chrome displays those inside a
-generated viewer document and serializing that would return the wrapper instead of
-the resource; `resp.json()` on a rendered API URL works normally. Status and headers
-always describe the document the body came from, including after a client-side
-redirect. The browser follows redirects regardless of `follow_redirects`, so
-`resp.url` is the final URL and `resp.history` is empty. Cookies the page set are
-merged into the session jar. A render that ends on a WAF challenge raises
-`ChallengeDetected` and keeps none of its cookies.
+No transport request is made. For an HTML document `resp.text` is the serialized DOM (`Content-Type: text/html; charset=utf-8`). A non-HTML resource (JSON, XML, plain text, an image) comes back as the bytes the server sent under its real `Content-Type`, so `resp.json()` on a rendered API URL works. Status and headers describe the document the body came from. The browser follows redirects regardless of `follow_redirects`: `resp.history` lists them (with Chrome's own HSTS upgrade to https as the `307` Chrome reports), and `resp.url` is the page's address as its script left it. Cookies the page set merge into the session jar, and a rendered HTML page becomes its host's next Referer. A URL the browser cannot reach, or one wreq sends by a route the browser does not take, raises `ConnectionFailed`; an HTTP error with an empty body comes back as its status with an empty body, never as the browser's own error page.
 
-A session with no `browser_solver=` creates one on its first render and closes it
-on exit; from then on that session can also browser-solve challenges on ordinary
-requests -and the usual solver rule applies, so a per-request
-`headers={"User-Agent": ...}` that does not match the launched browser raises
-`ValueError`. A solver you passed in stays yours to close.
+A render that lands on a WAF interstitial solves it in place with the same per-WAF handlers, then re-captures the page, so render works on protected sites; the earned cookies land in the jar and the session pins to the solving browser, so the clearance survives the next ordinary request. A document still a challenge after that raises `ChallengeDetected` and keeps none of its cookies. A reCAPTCHA that escalates to image grids can outlast the session's 30s default, so without a `timeout=` a render that lands on one, or on eBay's captcha page, may run up to 150s; an explicit `timeout=` always wins.
 
-A render that lands on a WAF interstitial solves it in place with the same per-WAF
-handlers the solve path uses, then re-captures the page -so render works on
-protected sites, not just open ones. The earned cookies land in the session jar
-and the session pins its replay identity to the solving browser, so the
-clearance survives the next ordinary request. Verified on `miata.net`
-(Cloudflare): plain TLS gets a 403 challenge, the render returns the real 200
-page in ~7s, and the follow-up `session.get()` returns 200 with no challenge. If the document is still a challenge
-after that, `ChallengeDetected` is raised rather than the interstitial being
-returned as content. A reCAPTCHA that escalates to image grids can take 60-110s,
-longer than the session's 30s default, so without a `timeout=` a render that
-lands on one may run up to 150s; an explicit `timeout=` always wins. Google
-search pages solved this way (its `/sorry/` reCAPTCHA) in 16-62s.
-
-Rendered challenge classification starts with the document's real status.
-Blocking-status fallback detection is limited to structurally recognized
-interstitials, so an ordinary 200 page that merely references a WAF-related
-script name is not routed into the wrong solver.
+A session with no `browser_solver=` creates one on its first render and closes it on exit; from then on it can also browser-solve ordinary requests, and a per-request `headers={"User-Agent": ...}` that does not match the launched browser raises `ValueError`. A solver you passed in stays yours to close.
 
 ### Solving on an origin page (`solve_origin`)
 
-When the request URL is a **JSON/XHR API** that can't be top-navigated (a real browser never navigates to a raw-JSON endpoint -the page just renders the JSON, the WAF's challenge JS never runs, and the solve times out), point the auto-solve at the site's real origin page with `solve_origin=`:
+A real browser never runs a WAF's challenge on a raw-JSON URL (it just renders the JSON, so the solve times out). For a JSON/XHR API, point the auto-solve at the site's real page with `solve_origin=`:
 
 ```python
 session = SyncSession(
@@ -858,16 +591,11 @@ session = SyncSession(
 resp = session.get("https://api.example.com/v1/data")  # JSON API
 ```
 
-On a challenge, the browser navigates `solve_origin`, runs the challenge there, earns the (registrable-domain-scoped) cookies, and they replay to the API host on the retried TLS request. Applies to **all** challenge types (it generalizes the Imperva "Error 15" origin-page solve); an explicit `solve_origin` overrides Imperva's auto-derived origin. Where to earn the token is wafer's job; the per-site *value* of `solve_origin` (which page mints it) is yours to supply.
+On a challenge, the browser navigates `solve_origin`, runs the challenge there, earns the (registrable-domain-scoped) cookies, and they replay to the API host on the retried request. It applies to **all** challenge types and overrides Imperva's auto-derived origin. Which page mints the token is yours to supply.
 
 ### Driving your own browser (`hardened_launch_config`, `harden_page`)
 
-`session.render()` returns the settled document. When you need the per-exchange
-request/response log instead -observing which XHR a page issues, and what it
-answered -you have to drive Playwright yourself. wafer exports the hardening its
-own solver uses so you don't reimplement it: `hardened_driver_env` for starting
-Playwright, `hardened_launch_config` for the launch, `harden_page` (or
-`harden_page_async`) for each page.
+`session.render()` returns the settled document. When you need the per-exchange request/response log instead (which XHR a page issues, and what it answered), drive Playwright yourself with the hardening wafer's own solver uses: `hardened_driver_env` for starting Playwright, `hardened_launch_config` for the launch, `harden_page` (or `harden_page_async`) for each page.
 
 ```python
 from patchright.async_api import async_playwright
@@ -891,10 +619,11 @@ base = hardened_launch_config(headless=True)
 probe = await pw.chromium.launch(
     channel="chrome",
     headless=True,
-    # No network for this launch: its background traffic (Chrome's time
-    # sync, for one) would carry the HeadlessChrome UA it was started with.
+    # No network for this launch (loopback included): its background traffic
+    # would carry the HeadlessChrome UA it was started with.
     args=list(base.args)
-    + ["--proxy-server=http://127.0.0.1:9", "--disable-background-networking"],
+    + ["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>",
+       "--disable-background-networking"],
     ignore_default_args=list(base.ignore_default_args),
 )
 page = await probe.new_page()
@@ -915,65 +644,23 @@ page = await context.new_page()
 await harden_page_async(page, headless=True)   # before the first navigation
 ```
 
-`harden_page` gives the page, and every iframe and worker it starts, the user agent
-with full client-hint metadata, so `sec-ch-ua`, `sec-ch-ua-full-version-list` and
-`navigator.userAgentData` agree in every frame and worker; it also fixes
-`navigator.languages`. In headless mode on macOS, `hardened_launch_config`
-describes the Mac's real main display to Chrome (size, menu bar, Dock, P3 color
-depth, scale) and opens a real-sized window; with `no_viewport=True` every frame
-then reports exactly what headed Chrome on that Mac does (screen, available area,
-`colorDepth`, `devicePixelRatio`, a window 87px taller than the page) with no
-script injected. `hardened_launch_config(viewport=(w, h))` picks the page size;
-by default it is the largest common size that fits the display. Headed Chrome
-needs only `hardened_launch_config(headless=False)` and
-`harden_page(page, headless=False)`.
+`harden_page` gives the page, and every iframe and worker it starts, the user agent with full client-hint metadata, so `sec-ch-ua`, `sec-ch-ua-full-version-list` and `navigator.userAgentData` agree everywhere, and fixes `navigator.languages`. Headless on macOS, `hardened_launch_config` describes the Mac's real main display to Chrome and opens a real-sized window, so with `no_viewport=True` every frame reports what headed Chrome on that Mac does (screen, available area, `colorDepth`, `devicePixelRatio`, window size) with no script injected; `viewport=(w, h)` picks the page size (default: the largest common size that fits). Headed Chrome needs only `hardened_launch_config(headless=False)` and `harden_page(page, headless=False)`.
 
 Things that silently undo it:
 
-- **A context-level `user_agent=`.** Playwright attaches its own client-hint
-  metadata to it, and cross-site iframes then report `architecture: x86` and
-  `platformVersion: 10.15.7` whatever the host.
-- **Playwright's default headless binary.** `headless=True` with no `channel` or
-  `executable_path` launches chrome-headless-shell, which ignores
-  `--headless=new` and brands its workers `HeadlessChrome`. `harden_page` warns.
-- **A headless launch without `user_agent=`.** Service and shared workers then
-  report `HeadlessChrome`. `harden_page` warns.
-- **A `viewport=` on a headless macOS context.** Viewport emulation replaces
-  the display with the viewport (no menu bar or Dock), so `harden_page` falls
-  back to a window script whose geometry is plausible but not the Mac's own. A
-  `device_scale_factor` other than the display's then also leaves the top
-  document disagreeing with its iframes (`harden_page` warns).
-- **`Page.evaluate` to patch or read page state.** Patchright evaluates in an
-  isolated world the page cannot see, and Playwright flags every evaluation as a
-  user gesture, which leaves `navigator.userActivation.hasBeenActive` true.
+- **A context-level `user_agent=`.** Playwright attaches its own client-hint metadata, and cross-site iframes then report `architecture: x86` and `platformVersion: 10.15.7` whatever the host.
+- **Playwright's default headless binary.** `headless=True` with no `channel` or `executable_path` launches chrome-headless-shell, which ignores `--headless=new` and brands its workers `HeadlessChrome`. `harden_page` warns.
+- **A headless launch without `user_agent=`.** Service and shared workers then report `HeadlessChrome`. `harden_page` warns.
+- **A `viewport=` on a headless macOS context.** It replaces the display with the viewport, so `harden_page` falls back to a plausible but not native window geometry (fixed from the viewport when it runs), and a `device_scale_factor` other than the display's leaves the top document disagreeing with its iframes (`harden_page` warns).
+- **`Page.evaluate` to patch or read page state.** Patchright evaluates in an isolated world the page cannot see, and Playwright flags every evaluation as a user gesture.
 
-With the sync API, wait with `page.wait_for_timeout`, not `time.sleep`: new
-iframes and workers are held paused until your thread's next Playwright call
-releases them (in headless mode, so are worker scripts and `<object>` loads).
-Start Playwright under `hardened_driver_env()`, wrapping only the start. It lets
-`harden_page` decide when new shared workers and popups start, so each starts
-with its full client hints; without it, one that reads them in its first script
-can see them empty (headless only). It sets the process-wide `NODE_OPTIONS` and
-`WAFER_UA_PARAMS` for the length of the block. Popups are hardened as they
-appear; pages you create with `new_page()` need their own `harden_page` call.
-With a `viewport=` context, the patched window geometry is fixed from the
-viewport when `harden_page` runs. Set
-`proxied=True` only when the browser runs behind a proxy: it adds UDP-containment
-switches that otherwise change the launch fingerprint for no benefit. The CDP
-screenX/screenY patch is deliberately excluded, because it is only correct on a
-Chrome whose event descriptors are already wrong - wafer establishes that with a
-real-input probe at solve time.
+With the sync API, wait with `page.wait_for_timeout`, not `time.sleep`: new iframes and workers are held paused until your thread's next Playwright call (in headless mode, so are worker scripts and `<object>` loads). `hardened_driver_env()` should wrap only the Playwright start; it lets `harden_page` decide when new shared workers and popups start, so each gets its full client hints (without it, headless ones can read them empty), and it sets the process-wide `NODE_OPTIONS` and `WAFER_UA_PARAMS` for the block. Popups are hardened as they appear; pages you create with `new_page()` need their own `harden_page` call.
+
+Set `proxied=True` only when the browser runs behind a proxy: it adds UDP-containment switches that otherwise change the launch fingerprint for no benefit. `direct=True` adds `--no-proxy-server`, so a launch with no proxy connects directly instead of following the system proxy settings, as `BrowserSolver` does when it launches without a proxy (except on Linux when no session set it direct and the environment names a proxy). Chrome lets that switch override a Playwright `proxy=` launch option, so never pass it with one (with `proxied=True` it raises `ValueError`).
 
 ## Imperva / Incapsula (no-browser bypass)
 
-Some Imperva deployments (e.g. `api2.realtor.ca`) fingerprint the **TLS stack
-itself** and challenge every BoringSSL client - so wreq's Chrome/Safari/Edge
-emulations are all challenged and rotating between them can't help. A generic
-OpenSSL client that sends the minimal "API client" header set (no `Sec-Fetch-*`)
-gets a free pass instead. wreq can't produce an OpenSSL fingerprint, so wafer
-automatically falls back to a stdlib `http.client` transport over system OpenSSL
-(curl-byte-identical) on Imperva detection, pinned per host. No browser, no
-`[browser]` extra:
+Some Imperva deployments (e.g. `api2.realtor.ca`) fingerprint the **TLS stack itself** and challenge every BoringSSL client, so wreq's Chrome/Safari/Edge emulations are all challenged and rotating between them can't help, while a generic OpenSSL client sending the minimal "API client" header set (no `Sec-Fetch-*`) gets a free pass. On Imperva detection wafer falls back to a stdlib `http.client` transport over system OpenSSL (curl-byte-identical), pinned per host. No browser, no `[browser]` extra:
 
 ```python
 session = wafer.AsyncSession()  # no browser_solver needed for light usage
@@ -987,20 +674,7 @@ resp = await session.get(
 data = resp.json()  # real JSON, no challenge
 ```
 
-Under **heavy load** these sites revoke the free pass and demand the `reese84`
-JS token from every client. With a `browser_solver` configured, wafer solves
-`reese84` once in a real browser and reuses the token across the session
-(exactly how a real browser behaves) - so bursts keep returning data; without
-one, the heavy state raises `ChallengeDetected`. The classic `reese84` JS
-interstitial on full pages (amadeus, hkbea, realtor.ca's main site) is
-browser-solved as before. See [`docs/ref-imperva.md`](docs/ref-imperva.md).
-
-The Imperva "solve on the origin page, not the API host" trick is now also
-available as a general, WAF-agnostic session option: pass `solve_origin=` (the
-site's real page) and the auto-solve navigates there for **any** challenge type,
-not just Imperva. Use it when the request URL is a JSON/XHR API that can't be
-top-navigated. An explicit `solve_origin` overrides Imperva's auto-derived
-origin heuristic. See [Browser Solving](#browser-solving) and `llms.txt`.
+Under **heavy load** these sites revoke the free pass and demand the `reese84` JS token from every client. With a `browser_solver`, wafer solves `reese84` once in a real browser and reuses the token across the session, so bursts keep returning data; without one, the heavy state raises `ChallengeDetected`. The classic `reese84` interstitial on full pages (amadeus, hkbea, realtor.ca's main site) is browser-solved. See [`docs/ref-imperva.md`](docs/ref-imperva.md); for the general origin-page solve, [`solve_origin`](#solving-on-an-origin-page-solve_origin).
 
 ## Iframe Intercept
 
@@ -1024,12 +698,7 @@ if result:
     result.user_agent # browser's real User-Agent
 ```
 
-How it works:
-1. Navigates to the embedder page in real Chrome
-2. Iframes load naturally -CSP, CORS, X-Frame-Options all pass (it's a real browser)
-3. Playwright captures every HTTP response from the target domain across all frames
-4. Cookies for the target domain are extracted from the browser context
-5. Everything is returned in an `InterceptResult` for replay via wreq
+The embedder page loads in real Chrome, so its iframes load naturally (CSP, CORS and X-Frame-Options all pass); every response from the target domain across all frames, and the browser's cookies for it, come back in an `InterceptResult` for replay via wreq.
 
 ## Mouse Recorder (Mousse)
 
@@ -1054,7 +723,7 @@ from wafer import (
     EmptyResponse,       # 200 with empty body
     TooManyRedirects,    # redirect loop
     ResponseTooLarge,    # body exceeded max_response_size cap
-    TokenMintFailed,     # mint_recaptcha_v3() could not extract a token
+    TokenMintFailed,     # mint_recaptcha_v3() or Reddit's app token not granted
     WaferHTTPError,      # raise_for_status() on non-2xx
 )
 
@@ -1075,32 +744,11 @@ except ResponseTooLarge as e:
     print(e.size, e.limit)   # bytes seen when the cap hit, and the cap
 ```
 
-`ChallengeDetected`, `RateLimited`, and `EmptyResponse` carry the final blocked
-`WaferResponse` as `e.response` (body, headers, status) -read
-`e.response.text` instead of string-matching `str(e)`. It can be `None` in edge
-cases where no response was in hand, so check before dereferencing. (Caution:
-`e.response` may be a full WAF challenge page with embedded tokens -do not log it
-unscrubbed.) `TokenMintFailed` carries `.stage` (`"anchor"`/`"reload"`/`"apijs"`)
-and `.status_code`; see [reCAPTCHA v3 token minting](#recaptcha-v3-token-minting).
+`ChallengeDetected`, `RateLimited`, and `EmptyResponse` carry the final blocked `WaferResponse` as `e.response` (body, headers, status): read `e.response.text` instead of string-matching `str(e)`, which shows a URL's `user:password@` as `***@` (`e.url` keeps it). It can be `None` where no response was in hand, so check before dereferencing, and it may be a full WAF challenge page with embedded tokens: do not log it unscrubbed. `TokenMintFailed` carries `.stage` (`"anchor"`/`"reload"`/`"apijs"`, or `"reddit_app"` for Reddit's app token) and `.status_code`.
 
-`RequestBlocked` subclasses `ChallengeDetected`, so existing handlers still
-catch it. Catch it separately to tell "try again later" from "this will never
-work as-is": a challenge can be solved, a block cannot, and only changing the
-request itself (path, origin, egress address, or state the site's own pages
-set) changes the answer. Its `.challenge_type` is `"cloudflare_block"`, which
-is also what `resp.challenge_type` carries when `max_rotations=0` returns the
-block instead of raising.
+`RequestBlocked` subclasses `ChallengeDetected`, so existing handlers still catch it. Catch it separately to tell "try again later" from "this will never work as-is": a challenge can be solved, a block cannot, and only changing the request itself (path, origin, egress address, or state the site's own pages set) changes the answer. Its `.challenge_type` is `"cloudflare_block"`, or `"reddit"` for a read Reddit refuses to logged-out clients; `max_rotations=0` returns the block instead, with the same `resp.challenge_type` and `resp.browser_outcome`.
 
-Some Cloudflare blocks wait for the site's own session cookie, which its pages
-earn by running Turnstile in place; behind the edge, the origin can refuse the
-same way with its own 403. With a `browser_solver`, such a refusal on a request
-that names a page on the same site (`solve_origin`, `Referer`, `Origin` or
-`embed_origin`) gets one recovery when that page runs Turnstile (checked with
-one HTTP fetch of the page): a browser solve on the page, then one retry with
-the cookies it earned. A page that showed no Turnstile, or whose solve did not
-help, is left alone by the session for 10 minutes; a page whose solve passed
-but left the request refused is skipped by every session sharing that
-`browser_solver`:
+Some Cloudflare blocks wait for the site's own session cookie, which its pages earn by running Turnstile; behind the edge, the origin can refuse the same way with its own 403. With a `browser_solver`, such a refusal on a request that names a page on the same site (`solve_origin`, `Referer`, `Origin` or `embed_origin`) gets one recovery when that page runs Turnstile (checked with one HTTP fetch of the page): a browser solve on the page, then one retry with its cookies. A page that showed no Turnstile, or whose solve did not help, is left alone by the session for 10 minutes; one whose solve passed but left the request refused is skipped by every session sharing that `browser_solver`:
 
 ```python
 resp = session.get(
@@ -1109,18 +757,9 @@ resp = session.get(
 )
 ```
 
-Malformed URLs: a caller `Referer` or `Origin` that does not parse is sent as
-given (with `Sec-Fetch-Site: cross-site` and a WARNING) and never raises. A
-request URL that does not parse at all (an unclosed `[` host) raises
-`ValueError` before anything is sent; one with a port out of range raises
-`ConnectionFailed` from the transport. A 3xx whose `Location` is not a URL
-raises `ConnectionFailed` when followed, and is returned with
-`follow_redirects=False`.
+Malformed URLs: a caller `Referer` or `Origin` that does not parse is sent as given (with `Sec-Fetch-Site: cross-site` and a WARNING) and never raises. A request URL that does not parse at all (an unclosed `[` host) raises `ValueError` before anything is sent; one with a port out of range raises `ConnectionFailed` from the transport. A 3xx whose `Location` is not a URL raises `ConnectionFailed` when followed, and is returned with `follow_redirects=False`.
 
-`ConnectionFailed.reason` names a sinkholed DNS answer when that is the cause -
-a host that resolves only to `0.0.0.0` / `::` was refused by the resolver, not
-unreachable. Pin the address with `resolve={"host": ["1.2.3.4"]}` or use another
-resolver.
+`ConnectionFailed.reason` names a sinkholed DNS answer when that is the cause: a host that resolves only to `0.0.0.0` / `::` was refused by the resolver, not unreachable. Pin the address with `resolve={"host": ["1.2.3.4"]}` or use another resolver.
 
 `WaferTimeout` inherits from both `WaferError` and `TimeoutError`, so `except WaferError` catches everything including timeouts.
 
@@ -1142,50 +781,6 @@ logging.getLogger("wafer").setLevel(logging.DEBUG)
 ```
 
 Logs retry attempts, fingerprint rotations, challenge detection, cookie cache operations, rate limit delays, browser solver activity, and embed mode header details.
-
-## Architecture
-
-```
-wafer/
-  __init__.py       # SyncSession, AsyncSession, module-level get/post/etc
-  _base.py          # BaseSession -shared config and logic, zero I/O
-  _sync.py          # SyncSession -wraps wreq.blocking.Client
-  _async.py         # AsyncSession -wraps wreq.Client
-  _response.py      # WaferResponse wrapper
-  _challenge.py     # Challenge detection (25 WAF/challenge/block types)
-  _brave.py         # Brave Search structural detection and URL identity
-  _solvers.py       # Inline solvers (ACW, PoW, Amazon, TMD, Reddit)
-  _cookies.py       # JSON disk cache with TTL and LRU
-  _fingerprint.py   # Emulation profiles, sec-ch-ua generation
-  _profiles.py      # Profile enum (OPERA_MINI, SAFARI, IOS_SAFARI, DART)
-  _opera_mini.py    # Opera Mini identity generation + stdlib HTTP transport
-  _safari.py        # Safari 26 identity -TLS options, H2 options, headers
-  _ios.py           # iOS Safari 26.5.2 identity -mobile TLS, H2, headers
-  _dart.py          # Dart 3.11 (Flutter) identity -TLS options, headers
-  _native_tls.py    # Native OpenSSL transport (Imperva TLS-fingerprint bypass)
-  _reddit_app.py    # Reddit Android app identity, token and state (JSON reads)
-  _kasada.py        # Kasada CD (proof-of-work) generation
-  _retry.py         # Retry strategy and backoff
-  _ratelimit.py     # Per-hostname rate limiting
-  _errors.py        # Typed exceptions
-  browser/
-    __init__.py     # BrowserSolver, SolveResult, CapturedResponse, InterceptResult
-    _solver.py      # Core BrowserSolver + mouse replay
-    _brave.py       # Brave Search Argon2id/blind-token PoW handler
-    _cloudflare.py  # Cloudflare challenge solver
-    _akamai.py      # Akamai challenge solver
-    _datadome.py    # DataDome challenge solver
-    _perimeterx.py  # PerimeterX press-and-hold solver
-    _imperva.py     # Imperva/Incapsula challenge solver
-    _kasada.py      # Kasada challenge solver
-    _shape.py       # F5 Shape challenge solver
-    _awswaf.py      # AWS WAF challenge solver
-    _hcaptcha.py    # hCaptcha checkbox solver
-    _recaptcha.py   # reCAPTCHA v2 checkbox + image grid dispatch
-    _recaptcha_grid.py  # reCAPTCHA v2 image grid solver (EfficientNet + D-FINE)
-    _drag.py        # GeeTest / Baxia drag/slider puzzle solver
-    _cv.py          # CV notch detection for drag/slider puzzles
-```
 
 ## LLM Integration
 

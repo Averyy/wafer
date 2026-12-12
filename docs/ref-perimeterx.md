@@ -202,6 +202,16 @@ Location before the content-type gate, so a `text/plain` hop is flagged too.
 page's running scripts and the mount element in its tags. Not re-triggered live: fetchaller's
 check stopped the site at its first refusal (`tests/test_px_captcha_page.py`).
 
+## Block-status body markers
+
+At 403/429 a body is PerimeterX's when a script it runs or a URL it loads names
+`perimeterx`, `human.security` or `px-captcha`, or one of its elements has `px-captcha` as its
+whole id or one of its class names (one merely holding it, `no-px-captcha`, is the page's own;
+`ref-passthrough.md`, "A page's own markup"). The "Press & Hold" copy alone does not count: the captcha page always mounts
+`#px-captcha`, and a write-up quotes the copy (issue #4). Mouser's Akamai denial
+(`is_akamai_denial`, `docs/ref-akamai.md`) uses the same test to leave a PerimeterX page
+through Akamai's edge to PerimeterX.
+
 ## Solve time in a Linux container (www.samsclub.com, 2026-12-08)
 
 One captcha each, first attempt both times: macOS 23.6 s, fetchaller's linux/amd64 image

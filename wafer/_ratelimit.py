@@ -74,3 +74,46 @@ class RateLimiter:
             )
             await asyncio.sleep(delay)
         return delay
+
+
+class HopPacer:
+    """A session's rate limiter applied to each hop of one request whose
+    transport follows redirects itself (native TLS, Opera Mini's urllib),
+    as the request loop applies it to each hop it follows on wreq: before a
+    hop is sent, the wait for its host; once its response arrives, the
+    record. Without it a redirect hop, or a native retry, went out with
+    neither, faster than ``rate_limit`` allows.
+
+    *deadline* (monotonic) caps every wait, as it caps the loop's own.
+    *first_waited* says the caller already waited for the first hop, so it
+    is not waited for twice. Called from a worker thread on an
+    ``AsyncSession``: the limiter's blocking wait holds that thread only.
+    """
+
+    def __init__(self, limiter, deadline: float | None, *, first_waited: bool = False):
+        self._limiter = limiter
+        self._deadline = deadline
+        self._skip_wait = first_waited
+
+    @staticmethod
+    def _host(url: str) -> str:
+        from wafer._cookies import extract_domain
+
+        return extract_domain(url) or url
+
+    def before(self, url: str) -> None:
+        """Wait for *url*'s host before the hop to it is sent."""
+        if self._skip_wait:
+            self._skip_wait = False
+            return
+        self._limiter.wait_sync(
+            self._host(url),
+            max_wait=(
+                None if self._deadline is None else self._deadline - time.monotonic()
+            ),
+        )
+
+    def after(self, url: str) -> None:
+        """Record the hop to *url* once its response has arrived."""
+        self._skip_wait = False
+        self._limiter.record(self._host(url))

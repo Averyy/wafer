@@ -2,6 +2,7 @@
 
 import os
 import re
+from unittest.mock import patch
 
 import pytest
 from wreq import Emulation
@@ -773,6 +774,17 @@ class TestFamilyHeaders:
         # No Chromium-only signed-exchange / image-format tokens.
         assert "application/signed-exchange" not in env["Accept"]
         assert "image/avif" not in env["Accept"]
+
+    def test_a_two_digit_safari_minor_offers_zstd(self):
+        # 26.10 is newer than 26.3, though "26.10" < "26.3" as strings.
+        from wafer._safari import SafariIdentity
+
+        with (
+            patch("wafer._safari._VERSIONS", ["26.10"]),
+            patch("wafer._safari._VERSION_WEIGHTS", [1]),
+        ):
+            identity = SafariIdentity()
+        assert "zstd" in identity.client_headers()["Accept-Encoding"]
 
     def test_unknown_family_returns_none(self):
         # Opera has its own wreq-native hints; None has no envelope.

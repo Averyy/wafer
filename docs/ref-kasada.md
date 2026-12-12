@@ -2,7 +2,7 @@
 
 ## Status
 
-**Detection**: Done. Header-based (`x-kpsdk-*` on 429) and body-based (`ips.js`, `kpsdk`, `/p.js` markers).
+**Detection**: Done. Header-based (`x-kpsdk-*` on 403/429) and body-based at 403/429: `kpsdk` in a script the page runs or a URL it loads, or `ips.js` / `p.js` loaded by name (not `tips.js` or `p.json`). A page naming them in its text, a link or a code sample is content (issue #4).
 
 **Browser solve (CT+ST extraction)**: Done. Patchright navigates to protected URL, response listener intercepts `x-kpsdk-ct` and `x-kpsdk-st` from ips.js/p.js/tl responses. 10-second post-CT settle time ensures cookies are fully set.
 

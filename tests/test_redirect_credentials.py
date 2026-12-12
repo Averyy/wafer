@@ -67,7 +67,9 @@ def origins():
         yield f"http://127.0.0.1:{start.server_address[1]}/start", received
     finally:
         start.shutdown()
+        start.server_close()
         target.shutdown()
+        target.server_close()
 
 
 _CREDENTIALS = {
@@ -135,6 +137,8 @@ def test_a_backslash_location_is_read_as_the_client_reads_it(origins):
         ("http://a.example/x", "https://a.example/y", False),  # upgrade
         ("https://a.example/x", "https://a.example:8443/y", True),  # other service
         ("https://a.example/x", "https://a.example:443/y", False),
+        # Another scheme on the same port: cleartext all the same.
+        ("https://a.example/x", "ws://a.example:443/y", True),
     ],
 )
 def test_which_hops_drop_credentials(old, new, drops):
@@ -243,6 +247,7 @@ def test_wafers_own_challenge_answer_follows_the_credential_rule(redirect):
     finally:
         for server in servers:
             server.shutdown()
+            server.server_close()
     assert len(posts) == 1
     # Same host: the session's credentials go with its own request. After a
     # redirect left their origin, not even wafer's answer to the page sends
@@ -321,6 +326,8 @@ def test_amazons_captcha_answer_after_a_redirect_gets_no_session_credentials():
         session.get(f"http://127.0.0.1:{start.server_address[1]}/go")
     finally:
         start.shutdown()
+        start.server_close()
         amazon.shutdown()
+        amazon.server_close()
     assert "/errors/validateCaptcha" in seen
     assert all(value is None for value in seen.values())

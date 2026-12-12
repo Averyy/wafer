@@ -59,21 +59,37 @@ class RetryState:
     - rotation retries: for 403, 429, challenges (session identity issues)
     """
 
-    def __init__(self, max_retries: int, max_rotations: int):
+    def __init__(self, max_retries: int, max_rotations: int, spent=None):
         self.max_retries = max_retries
         self.max_rotations = max_rotations
         self.normal_retries = 0
         self.rotation_retries = 0
         self.inline_solves = 0
         self.max_inline_solves = 3
+        # Returns True once the request cannot be sent again (a stream body=
+        # an attempt read). Every budget then counts as spent, so the request
+        # ends where it would have been sent again, the way it ends when its
+        # retries run out: the response returned, or the error raised.
+        self.spent = spent
+
+    def _resend_spent(self) -> bool:
+        return self.spent is not None and self.spent()
 
     @property
     def can_retry(self) -> bool:
-        return self.normal_retries < self.max_retries
+        return self.normal_retries < self.max_retries and not self._resend_spent()
 
     @property
     def can_rotate(self) -> bool:
-        return self.rotation_retries < self.max_rotations
+        return (
+            self.rotation_retries < self.max_rotations and not self._resend_spent()
+        )
+
+    @property
+    def can_inline_solve(self) -> bool:
+        return (
+            self.inline_solves < self.max_inline_solves and not self._resend_spent()
+        )
 
     def use_retry(self) -> None:
         self.normal_retries += 1

@@ -118,6 +118,9 @@ async def test_async_no_browser_identified():
 async def test_failed_browser_never_rotates_or_retries(async_mode):
     solver = MagicMock()
     solver.solve.return_value = None
+    # A direct solver, as a session with no proxy requires (a MagicMock would
+    # answer proxy_server with a mock, a proxy this session does not take).
+    solver.proxy_server = None
     # Force the synchronous solver fallback in AsyncSession, also exercising
     # limiter/state transport across that worker boundary.
     solver.asolve = None

@@ -30,6 +30,7 @@ from wafer._solvers import (
     reddit_has_cookie_evidence,
     reddit_solve_origin,
 )
+from wafer._urls import url_for_log
 
 _JSON_URL = "https://api.reddit.com/r/homelab/hot"
 _OLD_JSON_URL = "https://old.reddit.com/r/homelab/hot.json?limit=1"
@@ -2142,9 +2143,11 @@ class TestRedditBootstrapDiagnostics:
         state = session.reddit_bootstrap_state()
         assert state["last_outcome"] == "submission_status"
         assert state["last_status"] == 429
+        # The form's action URL as wafer logs a URL a site chose (host and
+        # path; only the names of its query's parameters).
         assert (
-            f"verification submitted to {REDDIT_SOLVE_ORIGIN} answered "
-            "HTTP 429" in caplog.text
+            f"verification submitted to {url_for_log(REDDIT_SOLVE_ORIGIN)} "
+            "answered HTTP 429" in caplog.text
         )
         # The solved query must never reach a log line.
         _assert_value_free(state, caplog)

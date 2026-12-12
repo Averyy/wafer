@@ -364,6 +364,11 @@ preload, 10 without).
 See "Where an accepted slide lands" in `ref-baxia.md`. With that fixed, 1.64.4 solved
 `render()` 6 of 6 and `get()` 1 of 1, and the other live solves matched 1.59.1.
 
+**`is_visible` can raise "value: expected boolean, got object"** while a frame's document
+is being replaced: 1.64.4's fallback search answers `null`, which its own result check
+rejects. Patchright's, not the preload's (identical without it), and harmless; see
+`ref-datadome.md`, whose handler takes it as "not visible".
+
 Raising the cap takes `TestHardenedDriverEnv`, the live leak suite and live solves,
 Alibaba's slider included. A green CI shows none of the last two.
 
@@ -429,7 +434,7 @@ execution, which is the thing Patchright is currently preventing.
 
 Passed to `chromium.launch(args=[...])`.
 
-Built by `hardened_launch_config(headless=…, proxied=…, user_agent=…)` in `wafer/browser/_solver.py`,
+Built by `hardened_launch_config(headless=…, proxied=…, direct=…, user_agent=…)` in `wafer/browser/_solver.py`,
 which `_ensure_browser` consumes and which is exported from `wafer.browser` for
 callers driving their own Playwright. This table and that function must agree;
 `tests/test_hardened_launch.py` asserts the solver launches with exactly what
@@ -463,7 +468,8 @@ any click.
 | `--use-angle=gl` + `--ignore-gpu-blocklist` | Linux with a GPU (`gpu=True`, or by default when the process can open a `/dev/dri/renderD*` node): selects Mesa OpenGL explicitly; automatic ANGLE selection can yield `gl=none` and remove WebGL. | Linux |
 | `--use-angle=swiftshader` + `--enable-unsafe-swiftshader` | Linux without a GPU (`gpu=False`, or by default with no usable render node, e.g. a container without GPU passthrough). Mesa's OpenGL driver there is its `llvmpipe` software rasterizer, and Akamai refuses that renderer outright: homedepot.com under Xvfb (fetchaller's image, Chrome for Testing 154) answered every llvmpipe launch's sensor with a 403 block page within 3s (6 of 6), with or without mouse replay, and passed every SwiftShader launch (4 of 4; then `get()` 200 897KB and `render()` 200 919KB end to end, 2026-10-08). No WebGL at all (`gl=none`, `--disable-3d-apis`) was refused too. `--enable-unsafe-swiftshader` because Chrome no longer falls back to SwiftShader for WebGL on its own. `BrowserSolver` also reads the launched renderer and relaunches on SwiftShader when a render node still led to llvmpipe. Not passed when `webgl=False`, which `BrowserSolver` sets for DataDome: DataDome refuses SwiftShader and accepts the missing WebGL that Akamai refuses (see `ref-datadome.md`). | Linux |
 | `--use-angle=metal` | Selects Metal backend on macOS. Only on `sys.platform == "darwin"`. | Both (macOS) |
-| `--disable-quic` + `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | Disables page-controlled UDP paths that would bypass the TCP-only proxy. Omitted for direct browsers so their launch fingerprint stays unchanged. | Proxied only |
+| `--disable-quic` + `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | Disables page-controlled UDP paths that would bypass the TCP-only proxy. Omitted for direct browsers so their launch fingerprint stays unchanged. A session with no `proxy=` configures its solver with the environment's HTTPS proxy (HTTPS_PROXY / ALL_PROXY, as wreq reads them), so an environment-proxied browser is proxied here too, as is a solver no session configured on macOS and Windows, which takes that proxy at launch; before 2026-12-10 it launched without these flags and followed the platform's proxy settings (ignoring the environment on macOS and Windows). | Proxied only |
+| `--no-proxy-server` | `direct=True`, which `BrowserSolver` passes when it has no proxy (no `proxy=`, `configure_proxy()` or egress guard): the browser connects directly, where wafer's wreq clients go when the session has no proxy (wafer always gives them their route, so wreq never reads the OS settings; `ref-wreq.md`, Upgrading, item 9). On Linux only when the environment names no proxy by wreq's rules (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`), or the session the solver serves goes direct (`configure_direct`: a `resolve=` session, whose wreq takes no proxy, or one whose environment names no HTTPS proxy; before 2026-12-11 a `resolve=` session's Linux solver still followed the variables). A Linux solver no session configured, with a proxy in the environment, launches with no proxy flag, and Chrome applies its own Linux proxy configuration: the desktop's settings where it finds them, else the proxy variables per scheme with `no_proxy`, read by Chrome's rules, which were not measured against wreq's. macOS and Windows Chrome read none of the variables, so there a solver no session configured first takes the environment's HTTPS proxy at launch (launched proxied, without this flag), and any other solver without a proxy gets the flag, a `resolve=` session's included; before 2026-12-11 any proxy variable left it with no flag there, following the OS settings. Without a proxy flag Chrome follows the system proxy settings (Chrome 159's framework imports `SCDynamicStoreCopyProxies`; on Windows the registry; on Linux as above), which wafer never lets wreq read, so a solve could leave from another address than its replay. Chrome lets it override `--proxy-server` in either order (Chrome 159 on loopback, 2026-12-10), so it is never combined with a proxy: `direct` with `proxied` raises, external callers get it only by asking, and the solver's offline UA probe keeps its dead proxy instead. Routing only, invisible to pages. | Direct only (opt-in) |
 | `--start-maximized` | Headed browsers run under a real window manager; gives screen, outer-window and viewport geometry one coherent envelope instead of JWM's half-screen tiling. | Headed (Linux) |
 | `--headless=new` | Chrome 112+ new headless mode. Uses real compositor pipeline - fixes `performance.now` timer resolution (old `--headless` clamps to 100us, detectable via timing loop). | Headless |
 | `--force-color-profile=scrgb-linear` | Makes the rendering pipeline report 10-bit color (`(color: 10)` true, `(color: 8)` false) and HDR (`(dynamic-range: high)` true). Without this, headless Chrome on macOS reports 8-bit sRGB. Kasada cross-checks CSS computed styles against `screen.colorDepth` to detect headless. macOS only. | Headless |
@@ -607,6 +613,7 @@ Chrome's UA Reduction changes the UA string to `MAJOR.0.0.0`, but `getHighEntrop
 - **outerHeight formula** - Must be `innerHeight + 80` (title + tab + toolbar). An earlier `innerHeight - 62` produced `outerHeight < innerHeight` - impossible in real Chrome.
 - **Playwright IIFE gotcha** - JS starting with `() =>` or `function` gets auto-wrapped. Use `(function(){...})()`.
 - **Never use `networkidle`** with PX iframes - persistent connections, always times out.
+- **Check a Linux refusal natively, in plain Chrome, before calling it wafer's** - load the page in stock Google Chrome with no automation in that same environment, natively and more than once. An amd64 image emulated on Apple Silicon is no evidence either way: it refused DataDome's Ahold sites and shoppersdrugmart.ca's Akamai in plain Chrome too, which a native linux/arm64 container was served (`ref-datadome.md`, `ref-akamai.md`). And a native Linux refusal can be the site's verdict on any Chrome there: www.homedepot.com refused stock Chrome in a native Linux container (`ref-akamai.md`).
 
 ## Research log (failed approaches)
 

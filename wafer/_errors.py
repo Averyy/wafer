@@ -1,6 +1,28 @@
 """Typed exceptions for wafer."""
 
 
+def _userinfo(url) -> str:
+    """The userinfo of *url* (``user:password``), or ""."""
+    scheme, sep, rest = str(url).partition("://")
+    if not sep:
+        return ""
+    ends = [i for i in (rest.find(c) for c in "/?#") if i != -1]
+    authority = rest[: min(ends, default=len(rest))]
+    return authority.rpartition("@")[0]
+
+
+def _shown(url) -> str:
+    """*url* as an error message shows it: its userinfo, a password or a key
+    in the user name, as ``***``; the rest as given, query included, as wreq's
+    own errors show a URL. ``.url`` keeps the URL as given."""
+    text = str(url)
+    userinfo = _userinfo(text)
+    if not userinfo:
+        return text
+    scheme, _, rest = text.partition("://")
+    return f"{scheme}://***@{rest[len(userinfo) + 1:]}"
+
+
 class WaferError(Exception):
     """Base exception for all wafer errors."""
 
@@ -30,6 +52,10 @@ class ChallengeDetected(WaferError):
       was made (no ``browser_solver``, or it was not reached), or a custom
       ``browser_solver`` that does not report outcomes ran it.
 
+    ``response.browser_outcome`` carries the same value. Under
+    ``max_rotations=0`` wafer returns the challenge response instead of
+    raising, and that response's ``browser_outcome`` is set the same way.
+
     Caution: ``response`` may carry a full WAF challenge page with
     embedded tokens/sensor data -- do not log its body or headers
     unscrubbed.
@@ -52,7 +78,7 @@ class ChallengeDetected(WaferError):
 
     def _message(self) -> str:
         return (
-            f"{self.challenge_type} challenge detected at {self.url} "
+            f"{self.challenge_type} challenge detected at {_shown(self.url)} "
             f"(HTTP {self.status_code})"
         )
 
@@ -83,7 +109,7 @@ class RequestBlocked(ChallengeDetected):
 
     def _message(self) -> str:
         return (
-            f"{self.challenge_type} blocked the request to {self.url} "
+            f"{self.challenge_type} blocked the request to {_shown(self.url)} "
             f"(HTTP {self.status_code}); a WAF rule denied it, so retrying "
             "and rotating identity return the same answer"
         )
@@ -109,7 +135,7 @@ class RateLimited(WaferError):
         self.url = url
         self.retry_after = retry_after
         self.response = response
-        msg = f"Rate limited at {url}"
+        msg = f"Rate limited at {_shown(url)}"
         if retry_after is not None:
             msg += f" (retry after {retry_after}s)"
         super().__init__(msg)
@@ -121,7 +147,11 @@ class ConnectionFailed(WaferError):
     def __init__(self, url: str, reason: str):
         self.url = url
         self.reason = reason
-        super().__init__(f"Connection failed to {url}: {reason}")
+        # A reason quoting the URL (urllib's own errors do) shows the
+        # userinfo neither.
+        userinfo = _userinfo(url)
+        shown = reason.replace(userinfo, "***") if userinfo else reason
+        super().__init__(f"Connection failed to {_shown(url)}: {shown}")
 
 
 class EmptyResponse(WaferError):
@@ -138,7 +168,7 @@ class EmptyResponse(WaferError):
         self.url = url
         self.status_code = status_code
         self.response = response
-        super().__init__(f"Empty response from {url} (HTTP {status_code})")
+        super().__init__(f"Empty response from {_shown(url)} (HTTP {status_code})")
 
 
 class TooManyRedirects(WaferError):
@@ -148,7 +178,7 @@ class TooManyRedirects(WaferError):
         self.url = url
         self.max_redirects = max_redirects
         super().__init__(
-            f"Too many redirects ({max_redirects}) for {url}"
+            f"Too many redirects ({max_redirects}) for {_shown(url)}"
         )
 
 
@@ -159,7 +189,7 @@ class WaferTimeout(WaferError, TimeoutError):
         self.url = url
         self.timeout_secs = timeout_secs
         super().__init__(
-            f"Request to {url} exceeded {timeout_secs:.1f}s timeout"
+            f"Request to {_shown(url)} exceeded {timeout_secs:.1f}s timeout"
         )
 
 
@@ -175,7 +205,7 @@ class WaferHTTPError(WaferError):
         self.url = url
         self.response = response
         super().__init__(
-            f"HTTP {status_code} at {url}"
+            f"HTTP {status_code} at {_shown(url)}"
         )
 
 
@@ -201,7 +231,7 @@ class ResponseTooLarge(WaferError):
         self.size = size
         self.limit = limit
         super().__init__(
-            f"Response from {url} exceeds max_response_size "
+            f"Response from {_shown(url)} exceeds max_response_size "
             f"({size} > {limit} bytes)"
         )
 

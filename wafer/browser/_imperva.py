@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from wafer._challenge import is_imperva_interstitial
 from wafer._cookies import registrable_domain as _registrable_domain
 from wafer._errors import ResponseTooLarge
+from wafer._urls import url_for_log
 from wafer.browser._pump import idle
 
 logger = logging.getLogger("wafer")
@@ -247,7 +248,7 @@ def imperva_xhr_replay(
         res = page.evaluate(_XHR_JS, arg)
     except Exception:
         logger.debug(
-            "Imperva in-page XHR replay errored for %s", url, exc_info=True
+            "Imperva in-page XHR replay errored for %s", url_for_log(url), exc_info=True
         )
         return None
     if res and res.get("too_large") and max_size is not None:

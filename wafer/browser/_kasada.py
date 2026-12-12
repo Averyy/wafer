@@ -20,6 +20,8 @@ import logging
 import random
 import time
 
+from wafer._urls import url_for_log
+
 logger = logging.getLogger("wafer")
 
 
@@ -48,7 +50,7 @@ def setup_kasada_listener(page) -> dict:
                 captured["ct"] = ct
                 logger.debug(
                     "Kasada CT intercepted on %s: ct=%s...",
-                    response.url[:80], ct[:20],
+                    url_for_log(response.url), ct[:20],
                 )
             # Update ST if we get a better one (non-zero)
             if st and not captured.get("st"):
@@ -283,7 +285,7 @@ def kasada_api_replay(
         logger.info(
             "Kasada signed request to %s not made: its body cannot be "
             "remade in the page",
-            url,
+            url_for_log(url),
         )
         return None
     deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
@@ -340,7 +342,9 @@ def kasada_api_replay(
         try:
             return _quiet_read(page, _SIGNED_FETCH % json.dumps(arg))
         except Exception:
-            logger.debug("Kasada signed fetch errored for %s", url, exc_info=True)
+            logger.debug(
+                "Kasada signed fetch errored for %s", url_for_log(url), exc_info=True
+            )
             return None
 
     try:
@@ -368,7 +372,7 @@ def kasada_api_replay(
         logger.info(
             "Kasada signed request to %s was redirected with "
             "follow_redirects off; the browser cannot report the redirect",
-            url,
+            url_for_log(url),
         )
         return None
     if (
@@ -381,7 +385,7 @@ def kasada_api_replay(
     if not isinstance(res, dict) or res.get("status", -1) < 0:
         logger.info(
             "Kasada signed fetch failed for %s (%s)",
-            url,
+            url_for_log(url),
             (res or {}).get("error") if isinstance(res, dict) else "no result",
         )
         return None

@@ -26,7 +26,8 @@ uv run python -m wafer.browser.mousse    # mouse recorder / labeler
 - No `from __future__ import annotations`
 - Log via `logging.getLogger("wafer")`, never `print()`
 - wreq's `Emulation` enum is the source of truth for browser fingerprints. Default to the newest Chrome profile, presented as the newest release measured wire-identical to it (`_WIRE_IDENTICAL_RELEASES` in `wafer/_fingerprint.py`)
-- wreq silently ignores unknown kwargs, so a typo or renamed option does not error
+- Since wreq 0.13.1 an unknown kwarg to a client, a request, `TlsOptions`, `Http1Options`/`Http2Options` or a `Proxy` factory raises `TypeError` (0.13.0 dropped it silently), but an accepted kwarg can still do nothing on the wire: verify options there. wafer refuses request kwargs outside `_WREQ_REQUEST_KWARGS` itself
+- Every wreq client wafer builds gets `proxies=` or `no_proxy=True` (`BaseSession._wreq_proxy_kwargs`): given neither, wreq reads the OS proxy settings, which no other transport follows
 - **Before upgrading wreq, or when Chrome stable moves past the presented version**, follow "Upgrading" in `docs/ref-wreq.md`
 - Solver docs are `docs/ref-*.md`, one per WAF. Read `docs/ref-tls-chain.md` before touching `wafer/_aia.py`: several checks look redundant and are not, and it records the "hardening" ideas reverted for breaking real sites
 - Mousse changes update both `wafer/browser/mousse/README.md` and `README.md`

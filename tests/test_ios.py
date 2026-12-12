@@ -447,7 +447,7 @@ class TestIOSSafariSession:
 
     def test_native_openssl_fallback_disabled(self):
         session = BaseSession(profile=Profile.IOS_SAFARI)
-        assert session._native_tls_usable() is False
+        assert session._native_tls_usable("https://example.com/") is False
 
     def test_sync_imperva_does_not_break_transport_identity(self):
         response = MockResponse(

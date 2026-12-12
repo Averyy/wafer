@@ -208,11 +208,8 @@ The probe requires fresh accepted work and validated recovered content, native
 token replay, subsequent spare-token recovery without new PoW, and an unspent
 cached token accepted after session restart. No-gate or missing-evidence runs
 exit 2; an unresolved response stops live traffic and exits 1. Token/cookie
-values are never logged. Local evidence: `/tmp/wafer-brave-subcalls-before.out`,
-`/tmp/wafer-brave-fixed-recovery.out`, and
-`/tmp/wafer-brave-fixed-headless-final.out`. Guarded integration and pacing:
-`/tmp/fetchaller-wafer-brave-fixed-mcp.out` and
-`/tmp/wafer-brave-pacing-pass.out`.
+values are never logged. The runs' logs were scratch files and were not kept;
+what they showed is recorded in this section.
 
 ### Fast spare-token classification follow-up
 
@@ -234,15 +231,13 @@ The new headless run accepted fresh PoW and returned **225,115 bytes in 31.31s**
 Both later spare recoveries were correctly classified (`cleared=True`,
 `pow_accepted=False`, `challenge_absent=False`) in **12.83 / 12.77 seconds**,
 with no new PoW. Native HTTP reads consumed their real token cookies, and the
-browser-free cache restart returned **216,788 bytes, HTTP 200**. Log:
-`/tmp/wafer-brave-history-headless.out`. The original failing independent run
-is `/tmp/wafer-brave-8e9844b-native.out`.
+browser-free cache restart returned **216,788 bytes, HTTP 200**.
 
 The headed probe also passed, with both spare recoveries correctly classified
 in **12.71 / 12.68 seconds** and a browser-free **216,788-byte HTTP 200** cache
 restart. Every spare recovery in both new runs was `challenge_absent=False`;
 the probes were not satisfied by just one correctly labelled transition.
-Headed log: `/tmp/wafer-brave-history-headed.out`. Final suite: **2,856 passed,
+Final suite: **2,856 passed,
 25 skipped**, including **75 Brave cases**; Ruff, lockfile and diff checks
 passed.
 
@@ -362,16 +357,7 @@ uv run --no-sync pytest tests/ -q
 uv run --no-sync python scripts/verify_brave_search.py --wafer-path ../wafer --include-all --rounds 10 --require-recovery
 ```
 
-Logs: `/tmp/wafer-brave-d01c811-full.out`,
-`/tmp/fetchaller-brave-d01c811-full.out`,
-`/tmp/wafer-brave-d01c811-headless.out`,
-`/tmp/wafer-brave-d01c811-headed.out`,
-`/tmp/wafer-brave-d01c811-process-prime.out`,
-`/tmp/wafer-brave-d01c811-process-replay.out`,
-`/tmp/wafer-brave-d01c811-pacing.out`,
-`/tmp/fetchaller-brave-d01c811-mcp-all.out`, and
-`/tmp/fetchaller-brave-d01c811-linux-mcp.out`.
-
-The separate-process observation harness is
-`/tmp/verify_wafer_brave_process_replay.py`. The historical findings and wafer's
-regression/implementation record are in `docs/ref-brave.md`.
+The runs' logs, and the one-off script behind the separate-process replay
+(a token left by a fresh headless solve, read from a new process with no
+BrowserSolver), were scratch files and were not kept; their results are the
+list above.

@@ -10,7 +10,9 @@ Cloudflare serves its error stylesheet `/cdn-cgi/styles/cf.errors.css` on every 
 A challenge also loads the challenge platform (`/cdn-cgi/challenge-platform/h/.../orchestrate/...`)
 or carries `cf_chl` markers; a block (Error 1020, the 100x IP bans, "Sorry, you have been
 blocked") has neither. That pair is the discriminator in `detect_challenge`, at 403 only
-(a 429 error page is rate limiting, which a clock clears).
+(a 429 error page is rate limiting, which a clock clears). The stylesheet counts only as one
+the page loads (a `<link rel="stylesheet">` href): a page naming it in its text, a link or a
+code sample is not Cloudflare's, and this verdict is terminal.
 
 ### The JS-detections beacon is not a challenge
 
@@ -42,7 +44,10 @@ above), the Web Analytics beacon (`static.cloudflareinsights.com/beacon.min.js`)
 session with Werkzeug's stock 403 (1,685 bytes) carries only the first two, and that read as
 `generic_js`: a browser solve on the URL itself, rotations, a retired session, and "try again"
 (fetchaller, 2026-11-24). `has_page_script()` counts only
-the document's own scripts; an unclosed or unrecognized `<script` still counts. Fixture:
+the document's own scripts that a browser runs; an unclosed `<script`, or one wafer's markup
+scan cannot read as an element, still counts. A `<script>` in a comment or a raw-text block
+(a `<textarea>` holding an embed code to copy) is text, and a data block
+(`type="application/json"`) never runs, so neither counts. Fixture:
 `tests/fixtures/cloudflare_origin_403_2026-11-24.html`.
 
 ### A generic solve can land on a challenge
@@ -78,6 +83,39 @@ the host's next request. The stop sits in the final give-up block so that
 
 Not measured: whether metro.ca counts per IP. A limit kept per fingerprint or cookie could
 have been reset by a rotation.
+
+### Body markers count only as the page's own (2026-12-11)
+
+`detect_challenge` takes `cf-mitigated: challenge` at any status, and the challenge's body
+markers at 403, 429 and 503 (no other 5xx). What the request loop does with a challenge
+served at 5xx, for every vendor, is in `ref-passthrough.md` ("A 5xx that is a challenge").
+
+The body markers count only as the page's own (`_runs_cf_challenge`): `window._cf_chl_opt`
+or `_cf_chl_ctx` in a script the page runs, or an element whose id is exactly `challenge-form`
+(`element_ids`), read as every body detector reads a page (`ref-passthrough.md`, "A page's own
+markup"). So a marker in text, a comment, a data block or another tag's attribute does not
+count, nor does the id quoted inside another attribute's value, a `data-id`, a `class`, a
+longer id such as `challenge-form-wrapper`, a second `id` or an end tag's attribute.
+
+Any occurrence used to count. A 503 page quoting the challenge's markup is now a server
+error, and at 403 and 429 it is no longer `cloudflare`; the other vendors' markers there count
+only where the page acts on them too (same section), so wafer's README, which went from
+`cloudflare` to `datadome` at 403 and 429 under the first change, reads as no challenge at 403,
+429 and 503. A quoting page under 50,000 characters with a script of its own is `generic_js` at
+403 and 429; one with neither another vendor's marker nor a script is None there too (a plain
+403 or 429).
+
+Not measured: no Cloudflare challenge page, at any status, is recorded in the repo
+(`tests/fixtures` holds two block pages and an origin 403), and no 5xx challenge has been
+seen live. That Cloudflare serves its challenge as 503 without `cf-mitigated` comes from the
+detector's own comment ("older configs omit cf-mitigated"), not from a capture. That a real
+challenge page carries a marker in running script code or as the form's id is inferred from
+what the markers are, not checked. A page carrying them only elsewhere, without the header,
+is no longer detected by its body at 403, 429 or 503. `render()` classifies a page it
+captured in place with the document's served headers at its real status, so `cf-mitigated`
+counts there; its 403 fallback and the handlers' DOM polls read the body alone. The tests
+(`TestCloudflare` in `tests/test_challenge.py`) build the pages from `detect_challenge`'s
+cases.
 
 ### A gate page whose own request is challenged (2026-12-07)
 
@@ -133,10 +171,10 @@ earlier draft's run, on a quieter machine).
 - The wait stops where a solve's budget would (the replay reserve is kept). A request that
   queued and then has under 8 s left (`_MIN_QUEUED_SOLVE_SECONDS`) starts no solve either,
   since it would be cut off mid-solve (Kasada excepted: its solves take 4-6 s). Both
-  count as a failed solve and rotate no further,
-  which would change the session under whoever is solving: `ChallengeDetected`, or the
-  challenge response under `max_rotations=0`. A request that did not queue solves with
-  whatever it has.
+  count as a failed solve and rotate no further, which would change the session under
+  whoever is solving: `ChallengeDetected`, or the challenge response under
+  `max_rotations=0` (`browser_outcome="failed"` on either). A request that did not queue
+  solves with whatever it has.
 - The page-Turnstile recovery of a block does not take a turn.
 - `SyncSession` is not thread-safe, so it has no concurrent requests to coordinate.
 

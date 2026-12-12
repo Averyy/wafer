@@ -73,7 +73,15 @@ def _latest_status(documents) -> int | None:
 
 
 def _is_real_content(length: int, head: str) -> bool:
-    """A document past Akamai's stub that is not itself a challenge page."""
+    """A document past Akamai's stub that is not itself a challenge page.
+
+    eBay's splash is not: it clears itself, and its markers are in its first
+    6 KB, inside the *head* read. eBay's captcha page counts as content here:
+    Akamai has let the browser through to it, and it does not move by itself,
+    so polling it would run out this handler's budget. The session's retry
+    meets it and gives it a solve of its own as ``ebay_captcha`` (checked
+    with a mock solver, not on eBay).
+    """
     from wafer._challenge import is_ebay_splash_challenge
 
     return (

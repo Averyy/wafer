@@ -5,8 +5,8 @@ vendor carries the same words. The difference is where they sit: a challenge
 runs the vendor's code and shows next to nothing, while a document shows its
 text and keeps quoted code in text, links or data blocks that never run.
 Regex-based and linear on hostile input; these run on every response that
-carries a marker. The scans are cached on the body (the last two), since
-several detectors read the same response.
+carries a marker. The shared scans are cached on the body (the last two),
+since several detectors read the same response.
 """
 
 import functools
@@ -41,20 +41,32 @@ JS_SCRIPT_TYPES = frozenset({
     "text/javascript1.5",
 })
 
-# HTML whitespace, which the type attribute is stripped of.
+# HTML whitespace, which the type attribute is stripped of and a class list is
+# split on.
 _HTML_WS = " \t\n\f\r"
+_HTML_WS_RE = re.compile(f"[{_HTML_WS}]+")
 
 # Blocks whose content a browser never runs as markup, matched left to right so
 # a "<!--" inside a script stays code and a "<script>" inside a comment stays
-# text: comments, raw-text and inert elements, and <script> itself (opening
-# tag attributes, then code up to its end tag or the end of the body). An
-# element name must end at whitespace, "/" or ">", so a custom element such as
-# <script-loader> or <style-provider> is not taken for one. Attributes stop at
-# the next "<" as well as ">", so a run of unclosed tags stays linear.
+# text: comments; bogus comments, which run from "<!", "<?" or a "</" not
+# followed by a letter to the next ">" (a doctype is read the same way, and so
+# is a CDATA section, as the HTML standard reads one outside SVG and MathML:
+# inside them it runs to "]]>"); raw-text and inert elements, whose opening tag
+# is markup (a <textarea>'s id) and whose content is text; <plaintext>, whose
+# text runs to the end of the body, its end tag included ((?P=raw) never
+# matches for it); <script> itself (opening tag attributes, then code up to its
+# end tag or the end of the body); and <iframe>, whose opening tag is markup
+# and whose content is text. An element name must end at whitespace, "/" or
+# ">", so a custom element such as <script-loader> or <style-provider> is not
+# taken for one. Attributes stop at the next "<" as well as ">", so a run of
+# unclosed tags stays linear.
 _HTML_BLOCK_RE = re.compile(
     r"<!--.*?(?:-->|\Z)"
-    r"|<(textarea|template|title|noscript|style|xmp)(?=[\s/>])[^<>]*>.*?(?:</\1\s*>|\Z)"
-    r"|<script(?=[\s/>])([^<>]*)>(.*?)(?:</script\s*>|\Z)",
+    r"|<(?:[!?]|/(?![a-z]))[^>]*>?"
+    r"|<(?P<rawtag>(?:plaintext|(?P<raw>textarea|template|title|noscript|style|xmp"
+    r"|noembed|noframes))(?=[\s/>])[^<>]*>).*?(?:</(?P=raw)\s*>|\Z)"
+    r"|<script(?=[\s/>])(?P<attributes>[^<>]*)>(?P<code>.*?)(?:</script\s*>|\Z)"
+    r"|(?P<frame><iframe(?=[\s/>])[^<>]*>).*?(?:</iframe\s*>|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
 _TYPE_ATTR_RE = re.compile(
@@ -88,6 +100,10 @@ _TAG_RE = re.compile(r"<[^<>]*>")
 # emptied before any marker is looked for.
 _SPACED_RE = re.compile(r"\s|\\[nrtfv]|\\u0020|\\x20")
 
+# The code right before a string literal assigns it to a property named src
+# (``script.src = '/x.js'``), matched on the syntax that precedes the literal.
+_SRC_ASSIGNMENT_RE = re.compile(r"\.\s*src\s*=\Z")
+
 
 def script_runs(attributes: str) -> bool:
     """Whether a <script> with these opening-tag attributes is run by a browser
@@ -106,22 +122,54 @@ def script_runs(attributes: str) -> bool:
     )
 
 
-def running_scripts(body: str):
-    """``(attributes, code)`` of each <script> a browser runs, in order.
+def script_elements(body: str):
+    """``(attributes, code)`` of each <script> element of the page's own
+    markup, in order, whether it runs or not.
 
     A script inside a comment, <template>, <textarea>, <noscript> or another
-    inert block is not one, nor is a data block such as
-    ``<script type="application/json">``.
+    inert block is not one.
     """
     for match in _HTML_BLOCK_RE.finditer(body):
-        attributes = match.group(2)
-        if attributes is not None and script_runs(attributes):
-            yield attributes, match.group(3)
+        attributes = match.group("attributes")
+        if attributes is not None:
+            yield attributes, match.group("code")
 
 
-def code_without_quoted_text(code: str, all_strings: bool = False) -> str:
+def running_scripts(body: str):
+    """``(attributes, code)`` of each <script> a browser runs, in order:
+    ``script_elements`` without data blocks such as
+    ``<script type="application/json">``.
+    """
+    for attributes, code in script_elements(body):
+        if script_runs(attributes):
+            yield attributes, code
+
+
+# A <script> start tag: the name ends at whitespace, "/" or ">".
+_SCRIPT_TAG_RE = re.compile(r"<script(?=[\s/>])", re.IGNORECASE)
+
+
+def unread_script_tags(body: str) -> int:
+    """How many <script> start tags of the page's own markup the scan cannot
+    read as an element (a "<" inside its attributes): a browser may run them."""
+    tags = len(_SCRIPT_TAG_RE.findall(_outside_blocks(body)))
+    return tags - sum(1 for _ in script_elements(body))
+
+
+def code_without_quoted_text(
+    code: str,
+    all_strings: bool = False,
+    src_values: list[str] | None = None,
+    quoted_spans: list[tuple[int, int]] | None = None,
+) -> str:
     """*code* with comments dropped and each string holding whitespace emptied
-    (every string, with *all_strings*: only identifiers and syntax remain)."""
+    (every string, with *all_strings*: only identifiers and syntax remain).
+
+    *src_values*, when given, collects each string literal the code assigns
+    to a ``.src``, as written (escapes left in). *quoted_spans*, when given,
+    collects the ``(start, end)`` of each string, template literal, comment
+    and regex literal in *code*, in order: what lies outside them is code.
+    """
     from wafer._tmd import (
         _JS_CLOSERS,
         _JS_EOL_RE,
@@ -148,8 +196,12 @@ def code_without_quoted_text(code: str, all_strings: bool = False) -> str:
         first = token[0]
         pos = match.end()
         closer = _JS_CLOSERS.get(first)
+        if quoted_spans is not None and (closer is not None or len(token) > 1):
+            quoted_spans.append((start, pos))
         if closer is not None:
             value = token[1:-1] if match.group(closer) is not None else token[1:]
+            if src_values is not None and _SRC_ASSIGNMENT_RE.search(prev):
+                src_values.append(value)
             if all_strings or _SPACED_RE.search(value):
                 out.append(first * 2)
             else:
@@ -164,6 +216,8 @@ def code_without_quoted_text(code: str, all_strings: bool = False) -> str:
                     out.append(regex.group())
                     prev = _VALUE
                     pos = regex.end()
+                    if quoted_spans is not None:
+                        quoted_spans.append((start, pos))
                     continue
                 eol = _JS_EOL_RE.search(code, start)
                 regex_from = len(code) if eol is None else eol.start()
@@ -194,23 +248,107 @@ def executable_scripts(body: str, lowercase: bool = True) -> str:
     return joined.lower() if lowercase else joined
 
 
+def src_assignments(body: str) -> list[str]:
+    """The string literals the scripts a browser runs assign to a ``.src``.
+
+    ``script.src = '/runner.js'`` is how a page's code loads a script it
+    creates. The same path elsewhere in that code (an argument, an object's
+    value, or text inside another string) is data. As written, in order.
+    """
+    found: list[str] = []
+    for _, code in running_scripts(body):
+        code_without_quoted_text(code, src_values=found)
+    return found
+
+
+@functools.lru_cache(maxsize=2)
+def _outside_blocks(body: str) -> str:
+    """*body* without comments and raw-text blocks; an element's own opening
+    tag is kept (a <script>'s, an <iframe>'s, a <textarea>'s), its content is
+    not."""
+    outside: list[str] = []
+    pos = 0
+    for match in _HTML_BLOCK_RE.finditer(body):
+        outside.append(body[pos : match.start()])
+        if match.group("attributes") is not None:
+            outside.append(f"<script{match.group('attributes')}>")
+        elif match.group("frame") is not None:
+            outside.append(match.group("frame"))
+        elif match.group("rawtag") is not None:
+            outside.append(f"<{match.group('rawtag')}")
+        pos = match.end()
+    outside.append(body[pos:])
+    return "".join(outside)
+
+
 @functools.lru_cache(maxsize=2)
 def markup_tags(body: str) -> str:
     """Every tag outside comments and raw-text blocks, lowercased, joined.
 
     Attributes are markup a page is built from (a stylesheet's href, an
-    element's id); text naming the same words is not. A <script>'s own
-    opening tag counts, its code does not.
+    element's id); text naming the same words is not. An element's own
+    opening tag counts (a <script>'s, an <iframe>'s, a <textarea>'s), its
+    content does not. A tag runs to the next "<" or ">", even inside a quoted
+    value (``element_ids`` reads quotes).
     """
-    outside: list[str] = []
+    return " ".join(_TAG_RE.findall(_outside_blocks(body))).lower()
+
+
+# A tag read to its real end: its name runs to whitespace, "/" or ">"; each
+# attribute's name to whitespace, "/", ">" or "="; a value in double or single
+# quotes to its closing quote, "<" and ">" included, as HTML reads it (to the
+# end of the body when that quote never comes), and an unquoted one to
+# whitespace or ">". Each pattern has one way to match and every match moves
+# forward, so a tag is read in one pass whatever it holds.
+_TAG_OPEN_RE = re.compile(r"<(/?)[a-z][^\s/>]*")
+_ATTRIBUTE_RE = re.compile(
+    r"""[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"([^"]*)"?|'([^']*)'?|([^\s>]*)))?"""
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _attribute_values(body: str, name: str) -> tuple[str, ...]:
+    """The value of attribute *name* on each element the page's own start tags
+    create, lowercased.
+
+    The tags outside comments and raw-text blocks, as ``markup_tags`` takes
+    them, but each read to its real end: a tag quoted inside another's value
+    is that value, and a ">" in a quoted value does not end its tag. An
+    element's attribute is the first of that name; an end tag's attributes
+    belong to no element.
+    """
+    text = _outside_blocks(body).lower()
+    found: list[str] = []
     pos = 0
-    for match in _HTML_BLOCK_RE.finditer(body):
-        outside.append(body[pos : match.start()])
-        if match.group(2) is not None:
-            outside.append(f"<script{match.group(2)}>")
-        pos = match.end()
-    outside.append(body[pos:])
-    return " ".join(_TAG_RE.findall("".join(outside))).lower()
+    while (tag := _TAG_OPEN_RE.search(text, pos)) is not None:
+        pos = tag.end()
+        value = None
+        while (attribute := _ATTRIBUTE_RE.match(text, pos)) is not None:
+            pos = attribute.end()
+            if value is None and attribute.group(1) == name:
+                values = attribute.group(2, 3, 4)
+                value = next((v for v in values if v is not None), "")
+        if value is not None and not tag.group(1):
+            found.append(value)
+    return tuple(found)
+
+
+def element_ids(body: str) -> set[str]:
+    """The id of each element the page's own start tags create, lowercased
+    (see ``_attribute_values``)."""
+    return set(_attribute_values(body, "id"))
+
+
+def element_classes(body: str) -> set[str]:
+    """Each class name the page's own start tags give an element, lowercased:
+    a class attribute is a list of names split on HTML whitespace (see
+    ``_attribute_values``)."""
+    return {
+        name
+        for value in _attribute_values(body, "class")
+        for name in _HTML_WS_RE.split(value)
+        if name
+    }
 
 
 # What a tag makes the browser fetch: a script, frame, image or embed src, an

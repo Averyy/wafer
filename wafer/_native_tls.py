@@ -142,6 +142,19 @@ def _decompress(
     return raw
 
 
+def _with_authorization(headers: dict[str, str], value: str) -> dict[str, str]:
+    """*headers* with ``Authorization: value`` where the session puts its own
+    credentials (``BaseSession._native_prepare``): after User-Agent and
+    Accept, before the request's other headers, as wreq puts a URL's
+    credentials before the request's own headers."""
+    items = list(headers.items())
+    at = 0
+    while at < len(items) and items[at][0].lower() in ("user-agent", "accept"):
+        at += 1
+    items.insert(at, ("Authorization", value))
+    return dict(items)
+
+
 def pin_connection(conn, host: str, port: int, resolve: dict[str, list[str]]) -> None:
     """Pin ``conn``'s socket to a resolve-mapped IP, keeping SNI on host.
 
@@ -201,7 +214,13 @@ class NativeTLSTransport:
         max_redirects: int = 10,
         resolve: dict[str, list[str]] | None = None,
         extra_ca_pems: list[bytes] | None = None,
+        proxy_for=None,
     ):
+        """``proxy_url`` sends every hop through one proxy. ``proxy_for``
+        instead names the proxy for each hop's URL (None: direct, or
+        ``wafer._proxy.UNKNOWN``, which is never sent): a session passes its
+        ``_egress_for``, so a redirect onto a NO_PROXY host goes direct and
+        any other leaves through the proxy, as wreq routes them."""
         from wafer._base import _system_ssl_context
 
         self._ctx = _system_ssl_context()
@@ -220,6 +239,7 @@ class NativeTLSTransport:
         self._jar = CookieJar()
         self._follow_redirects = follow_redirects
         self._proxy_url = proxy_url
+        self._proxy_for = proxy_for
         # Hop budget for the native redirect chain. Aligned with the session
         # ``max_redirects`` so the bypass and the wreq path agree.
         self._max_redirects = max_redirects
@@ -290,10 +310,15 @@ class NativeTLSTransport:
         timeout: float = 30.0,
         max_size: int | None = None,
         cookie: str | None = None,
+        pace=None,
     ) -> tuple[int, dict[str, str], bytes, str, list[str]]:
         """Send a request via http.client.
 
-        *cookie* is the caller's own ``cookies=``, sent beside the jar's.
+        *cookie* is the caller's own cookies (``Cookie`` header, ``cookies=``),
+        sent instead of the jar's, as wreq sends them, until a hop leaves
+        their origin.
+        *pace* (a ``wafer._ratelimit.HopPacer``) paces every hop, redirects
+        included, by the session's rate limiter.
 
         Returns ``(status, headers, body, url, set_cookies)`` where
         ``set_cookies`` is the final response's individual Set-Cookie
@@ -312,8 +337,13 @@ class NativeTLSTransport:
         too (gzip-bomb safe). ``ResponseTooLarge`` is raised when exceeded.
         ``None`` (default) = no cap, behavior byte-identical to before.
         """
+        from wafer._base import _redirect_changes_method, _without_trailing_dot
         from wafer._errors import TooManyRedirects, WaferTimeout
+        from wafer._urls import split_userinfo
 
+        # The host without a trailing dot, as on the wreq path: OpenSSL checks
+        # the certificate against the name as given, which none names.
+        url = _without_trailing_dot(url)
         method = method.upper()
         # One initial request + up to max_redirects follow-ups, aligned with
         # the session's redirect budget (the wreq path uses the same cap).
@@ -328,25 +358,50 @@ class NativeTLSTransport:
         raw = b""
         set_cookies: list[str] = []
         for _hop in range(max_hops):
+            if pace is not None:
+                # Before the hop's budget is read: the wait can spend it.
+                pace.before(url)
             hop_timeout = deadline - time.monotonic()
             if hop_timeout <= 0:
                 raise WaferTimeout(url, timeout)
             requested = url
+            # The URL's credentials go as wreq sends them, in Authorization,
+            # unless the request has its own; never in the request line, Host
+            # or the cookie jar's view of the host. A hop the Location names
+            # keeps them only where the URL does, as on the wreq path.
+            wire_url, userinfo_auth = split_userinfo(requested)
+            hop_headers = headers
+            if userinfo_auth and not any(
+                k.lower() == "authorization" for k in headers
+            ):
+                hop_headers = _with_authorization(headers, userinfo_auth)
             status, resp_headers, raw, set_cookies = self._send(
                 method,
-                requested,
-                headers,
+                wire_url,
+                hop_headers,
                 body,
                 hop_timeout,
                 max_size,
                 **({"caller_cookie": cookie} if cookie else {}),
+                **({"pace": pace} if pace is not None else {}),
             )
             if (
                 self._follow_redirects
                 and status in _REDIRECT_CODES
                 and resp_headers.get("location")
             ):
-                url = urljoin(requested, resp_headers["location"])
+                url = _without_trailing_dot(
+                    urljoin(requested, resp_headers["location"])
+                )
+                if urlparse(url).scheme.lower() not in ("http", "https"):
+                    # wreq refuses such a hop (BadScheme); this transport sent
+                    # it as plain HTTP, past the proxy (which has no slot for
+                    # the scheme) and with the credentials.
+                    from wafer._errors import ConnectionFailed
+
+                    raise ConnectionFailed(
+                        url, "a redirect to a URL that is not http(s) is not followed"
+                    )
                 from wafer._base import BaseSession
 
                 if BaseSession._redirect_drops_credentials(requested, url):
@@ -357,9 +412,10 @@ class NativeTLSTransport:
                         if k.lower() not in ("authorization", "proxy-authorization")
                     }
                     cookie = None
-                # 301/302/303 turn a non-GET into a GET and drop the body
-                # (per the Fetch spec / what browsers and curl do).
-                if status in (301, 302, 303) and method not in ("GET", "HEAD"):
+                # A POST a 301 or 302 moved, and any method but GET and HEAD
+                # a 303 moved, goes on as a GET with no body; any other hop
+                # keeps its method and body (Fetch, as browsers follow).
+                if _redirect_changes_method(method, status):
                     method = "GET"
                     body = None
                     headers = {
@@ -384,55 +440,90 @@ class NativeTLSTransport:
         timeout: float,
         max_size: int | None = None,
         caller_cookie: str | None = None,
+        pace=None,
     ) -> tuple[int, dict[str, str], bytes, list[str]]:
+        from wafer._base import _request_target
         from wafer._errors import (
             ConnectionFailed,
             ResponseTooLarge,
             WaferTimeout,
         )
+        from wafer._urls import ascii_host, url_for_log
 
         parsed = urlparse(url)
-        host = parsed.hostname or ""
+        # The host as wreq names it on the wire, in the CONNECT line, Host
+        # header, SNI and DNS lookup alike: an IDN in punycode, by UTS 46
+        # (http.client wrote Host in latin-1 and the CONNECT line, SNI and
+        # lookup in IDNA 2003, which made straße.test strasse.test).
+        try:
+            host = ascii_host(parsed.hostname or "")
+        except (UnicodeError, ValueError):
+            raise ConnectionFailed(
+                url, "native-TLS cannot encode the host name"
+            ) from None
         default_port = 443 if parsed.scheme == "https" else 80
         port = parsed.port or default_port
-        path = parsed.path or "/"
-        if parsed.query:
-            path += "?" + parsed.query
-        host_header = host if port == default_port else f"{host}:{port}"
+        # As a browser requests it: http.client refused a path past ASCII.
+        path = _request_target(
+            parsed.path, parsed.query if "?" in url.split("#", 1)[0] else None
+        )
+        # An IPv6 literal keeps its brackets in an authority: "::1:8080" is
+        # not one.
+        authority_host = f"[{host}]" if ":" in host else host
+        host_header = (
+            authority_host if port == default_port else f"{authority_host}:{port}"
+        )
+        # The request line's target: origin form, or absolute form to a proxy.
+        target = path
+        # Credentials for a proxy that reads the request itself (plain http).
+        forward_credentials = None
 
-        # Compute the Cookie header from the jar (browser-like replay).
+        # The jar's cookies (browser-like replay), unless the caller gave
+        # cookies of its own, which replace them as on the wreq path.
         cookie_req = _CookieRequest(url)
         self._jar.add_cookie_header(cookie_req)
-        cookie_header = "; ".join(
-            c for c in (cookie_req.get_header("Cookie"), caller_cookie) if c
-        )
+        cookie_header = caller_cookie or cookie_req.get_header("Cookie")
 
         secure = parsed.scheme == "https"
         conn_cls = (
             http.client.HTTPSConnection if secure
             else http.client.HTTPConnection
         )
-        if self._proxy_url:
-            # Honor the session proxy. http.client only does plain HTTP CONNECT
-            # tunnelling; for socks/https proxies it would silently leak the
-            # real IP, so fail loud instead (the caller falls back to the wreq
-            # path, which does honor the proxy).
-            pp = urlparse(self._proxy_url)
+        proxy_url = (
+            self._proxy_for(url) if self._proxy_for is not None else self._proxy_url
+        )
+        if proxy_url is not None and not isinstance(proxy_url, str):
+            # wafer._proxy.UNKNOWN: a direct connection could be the very one
+            # the proxy exists to prevent.
+            raise ConnectionFailed(
+                url, "native-TLS cannot tell which proxy this request uses"
+            )
+        if proxy_url:
+            # Honor the proxy the way wreq reaches it (measured on wreq 0.13
+            # over loopback, 2026-12-10): an https URL through a CONNECT
+            # tunnel that sends Host and then Proxy-Authorization, a plain
+            # http URL as an absolute-form request to the proxy with
+            # "proxy-authorization" as its last header. http.client reaches
+            # only plain http proxies; for socks/https ones it would silently
+            # leak the real IP, so fail loud instead (the caller falls back to
+            # the wreq path, which does honor the proxy).
+            pp = urlparse(proxy_url)
             if pp.scheme == "http" and pp.hostname:
-                ckw = {"timeout": timeout}
-                if secure:
-                    ckw["context"] = self._ctx
-                conn = conn_cls(pp.hostname, pp.port or 80, **ckw)
-                tunnel_headers = {}
-                if pp.username:
-                    from base64 import b64encode
-                    from urllib.parse import unquote
+                from wafer._proxy import proxy_authorization
 
-                    pair = f"{unquote(pp.username)}:{unquote(pp.password or '')}"
-                    tunnel_headers["Proxy-Authorization"] = (
-                        "Basic " + b64encode(pair.encode()).decode("ascii")
+                credentials = proxy_authorization(proxy_url)
+                if secure:
+                    conn = conn_cls(
+                        pp.hostname, pp.port or 80, context=self._ctx, timeout=timeout
                     )
-                conn.set_tunnel(host, port, headers=tunnel_headers or None)
+                    tunnel_headers = {"Host": f"{authority_host}:{port}"}
+                    if credentials:
+                        tunnel_headers["Proxy-Authorization"] = credentials
+                    conn.set_tunnel(host, port, headers=tunnel_headers)
+                else:
+                    conn = conn_cls(pp.hostname, pp.port or 80, timeout=timeout)
+                    target = f"http://{host_header}{path}"
+                    forward_credentials = credentials
             else:
                 raise ConnectionFailed(
                     url,
@@ -445,22 +536,29 @@ class NativeTLSTransport:
             conn = conn_cls(host, port, timeout=timeout)
             self._pin_socket(conn, host, port)
 
-        logger.debug("Native-TLS %s %s", method, url)
+        logger.debug("Native-TLS %s %s", method, url_for_log(url))
         try:
             # Low-level so we control header order and omit urllib's tells
             # (no auto Host/Accept-Encoding). Host goes first, like a browser.
             conn.putrequest(
-                method, path, skip_host=True, skip_accept_encoding=True
+                method, target, skip_host=True, skip_accept_encoding=True
             )
             conn.putheader("Host", host_header)
             for k, v in headers.items():
-                conn.putheader(k, v)
+                # A "" keeps the header off the wire, as on the wreq path.
+                if v != "":
+                    conn.putheader(k, v)
             if cookie_header:
                 conn.putheader("Cookie", cookie_header)
             if body is not None:
                 conn.putheader("Content-Length", str(len(body)))
+            if forward_credentials:
+                conn.putheader("proxy-authorization", forward_credentials)
             conn.endheaders(message_body=body)
             resp = conn.getresponse()
+            if pace is not None:
+                # Recorded once the response is in, as the wreq path records.
+                pace.after(url)
             # Extract cookies from the headers now, before the body read: if
             # read() fails mid-body, a Set-Cookie token would otherwise be lost.
             self._jar.extract_cookies(resp, cookie_req)

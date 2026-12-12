@@ -4,6 +4,79 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.0 - Unreleased
+
+Behaviour changes callers can see; check the Changed list before upgrading.
+
+### Added
+
+- Challenge types `fastly`, `discourse` and `ebay_captcha`. `discourse` and
+  `ebay_captcha` get one browser attempt and no rotation.
+- `resp.browser_outcome` on challenge responses; `render()` fills
+  `resp.history` with the browser's redirects.
+- Streamed `body=` (iterator or async generator); it is never sent twice.
+- `BrowserSolver.configure_direct()` and `hardened_launch_config(direct=True)`.
+- Chrome 159 presented over the Chrome154 profile; Safari profile rebuilt to
+  26.6.2. Python 3.14 supported.
+- wreq 0.13.1 (0.13.0 still allowed).
+
+### Changed
+
+- `[browser]` no longer installs `faster-whisper` (unused), which drops PyAV,
+  ctranslate2 and tokenizers and the duplicate FFmpeg warning on macOS.
+
+- Unknown request kwargs, and `headers=` (session too), credential,
+  `local_address=`, `json=`/`form=`/`query=` or `max_response_size` (browser
+  calls too) values of the wrong type, raise `TypeError` before sending.
+- Challenge markers count only where the page acts on them (scripts it runs,
+  resources it loads, its own element ids and classes); pages that quote them
+  are content (#4). Challenges served at 5xx are handled as challenges.
+- A browser page is returned only when it answers the requested URL, never a
+  sign-in or home page the browser went to by itself.
+- Proxies: `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` are read once, at session
+  creation, as wreq reads them, and every transport follows them; a browser
+  with no proxy launches with `--no-proxy-server`. A browser solve on another
+  route than the request's is skipped; an unreadable proxy raises.
+- Redirects change the method as browsers do (HEAD stays HEAD); credentials
+  are dropped on any cross-origin or scheme change.
+- Headers: navigation POSTs carry `Origin`; https HTTP/1.1 requests carry
+  `Connection: keep-alive`; cross-origin embed Referers are trimmed to the
+  origin; only pages become the next Referer.
+- `resolve=` sessions refuse hosts IDNA 2003 and UTS 46 spell differently
+  (ß, ς, joiners). IDN hosts use UTS 46 everywhere.
+
+### Fixed
+
+- Hosts with a trailing dot (`example.com.`) failed TLS after three retries.
+- Requests wreq cannot build were retried; they now fail at once.
+- wreq sent every `Authorization` it was given (request and session
+  headers, `auth=`/`bearer_auth=`/`basic_auth=`, a URL's `user:password@`),
+  an empty `auth=` as `""`; one goes now, chosen as the other transports do.
+- Native TLS and Opera Mini wrote a `""` header as an empty line. Over
+  HTTP/1.1 an `Authorization` from an option or the URL went as
+  `authorization` (after `Connection` for Safari); now as a header's.
+- Native TLS ignored a request's `Cookie` header and sent the session's and
+  `cookies=` beside the jar's cookies; they replace them now, as on wreq.
+- A `Cookie` header with `cookies=`, or several `cookies=`, went as several
+  `Cookie` lines over HTTP/1.1, and a header or `cookies=` string of several
+  cookies as one HTTP/2 field; now one line and one field per cookie, as Chrome sends them.
+- Akamai's 429 API refusal was returned as a rate limit; it is now `akamai`.
+- PerimeterX's 3xx to its block page was missed with `follow_redirects=False`.
+- eBay's splash page: the retry after a solve asked for the splash page
+  itself, and under `follow_redirects=False` its 3xx came back as a plain
+  redirect. A request for the splash URL now answers with the page it guards.
+- Browser solves waited up to a minute on a page that had already settled on
+  another site.
+- Credentials, proxies and pins leaked across hosts or transports in several
+  redirect and sub-request paths.
+
+### Security
+
+- The emSign ECC Root CA - G3 and AAA Certificate Services roots are
+  distrusted (RUSTSEC-2026-0383).
+- No transport reads the OS proxy settings behind wafer's back, and URL
+  credentials never reach logs or error messages.
+
 ## 0.7.22 - 2026-12-08
 
 ### Fixed

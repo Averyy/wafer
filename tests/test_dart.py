@@ -140,3 +140,41 @@ class TestDartSession:
 
         with pytest.raises(ValueError, match="Embed mode"):
             BaseSession(profile=Profile.DART, embed_origin="https://x.com")
+
+
+def test_headers_keeps_darts_user_agent_and_accept_encoding():
+    # A session's headers= replaces Dart's set, which has nothing of wreq's
+    # beneath it: until 2026-12-11 that sent no User-Agent and wreq's own
+    # "zstd,gzip,deflate,br", and fingerprint_envelope() reported no UA.
+    from tests.test_safari import _plain_server
+    from wafer import SyncSession
+
+    srv, seen = _plain_server()
+    try:
+        with SyncSession(
+            profile=Profile.DART,
+            headers={"X-Me": "1"},
+            resolve={"plain.example": ["127.0.0.1"]},
+            max_retries=0,
+        ) as session:
+            reported = session.fingerprint_envelope()["user_agent"]
+            session.get(f"http://plain.example:{srv.server_address[1]}/d")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    [(_, _, headers)] = seen
+    sent = {name.lower(): value for name, value in headers}
+    assert sent["user-agent"] == reported == DartIdentity().user_agent
+    assert sent["accept-encoding"] == "gzip"
+    assert sent["x-me"] == "1"
+
+
+def test_opera_mini_reports_the_user_agent_it_sends_under_headers():
+    # Opera Mini's own transport sends its set whatever the session's
+    # headers= say (a UA whose transcoder build varies per request); until
+    # 2026-12-11 fingerprint_envelope() reported no UA.
+    from wafer import SyncSession
+
+    with SyncSession(profile=Profile.OPERA_MINI, headers={"X-Me": "1"}) as session:
+        reported = session.fingerprint_envelope()["user_agent"]
+    assert reported is not None and " Opera Mini/" in reported

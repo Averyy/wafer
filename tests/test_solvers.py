@@ -6,7 +6,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import pytest
 
@@ -223,6 +223,11 @@ class TestIsAmazonDomain:
 
     def test_amazon_de(self):
         assert _is_amazon_domain("https://www.amazon.de/dp/B0D1XD1ZV3")
+
+    def test_amazon_ie(self):
+        # Opened 2025; a live read on 2026-12-10 got Amazon's homepage behind
+        # AWS WAF.
+        assert _is_amazon_domain("https://www.amazon.ie/dp/B0D1XD1ZV3")
 
     def test_amzn_domain(self):
         assert _is_amazon_domain("https://amzn.com/ref=abc")
@@ -1328,6 +1333,26 @@ class TestRadwareRedirectRewind:
         assert requested[2] == _RADWARE_URL
 
     @patch("wafer._sync.time.sleep")
+    def test_a_rewound_post_names_its_page_again(self, mock_sleep):
+        # The replay is a new navigation from the form's page, not a hop of
+        # the chain that went through Radware's host: its Origin is the
+        # page's, not the "null" Chrome sends once a 307 hop changes origin.
+        responses = self._responses()
+        responses[0] = MockResponse(
+            307, {**_RADWARE_CLEARANCE, "location": self._INTERSTITIAL}, ""
+        )
+        session, mock = make_sync_session(responses, use_cookie_jar=True)
+        session.request(
+            "POST",
+            _RADWARE_URL,
+            form={"q": "1"},
+            headers={"Referer": "https://www.gojobs.gov.on.ca/Search.aspx"},
+        )
+        origins = [kw["headers"].get("Origin") for _, _, kw in mock.request_log]
+        assert origins == ["https://www.gojobs.gov.on.ca", "null",
+                           "https://www.gojobs.gov.on.ca"]
+
+    @patch("wafer._sync.time.sleep")
     def test_history_is_rewound_for_the_replay(self, mock_sleep):
         """The successful attempt made no hops, so it reports none."""
         session, _ = make_sync_session(self._responses(), use_cookie_jar=True)
@@ -1724,6 +1749,24 @@ class TestAkamaiInterstitial:
         ) == "https://www.amazon.co.uk/s"
 
     @patch("wafer._sync.time.sleep")
+    def test_a_pinned_session_answers_on_its_pin(self, mock_sleep):
+        # wreq matches resolve= pins against the host verbatim: the answer
+        # to a page asked for as WWW.Amazon.co.uk must name the pinned host.
+        responses = [
+            MockResponse(200, dict(_AKAMAI_HEADERS), self._body()),
+            MockResponse(200, {"content-type": "application/json"}, '{"reload": true}'),
+            MockResponse(200, {"content-type": "text/html"}, "<html>results</html>"),
+        ]
+        session, mock = make_sync_session(
+            responses, use_cookie_jar=True,
+            resolve={"www.amazon.co.uk": ["127.0.0.1"]},
+        )
+        session.request("GET", "https://WWW.Amazon.co.uk/s?k=usb+c+cable")
+        assert [urlsplit(url).netloc for _, url, _ in mock.request_log] == [
+            "www.amazon.co.uk"
+        ] * 3
+
+    @patch("wafer._sync.time.sleep")
     def test_answered_inline_then_the_page(self, mock_sleep):
         responses = [
             MockResponse(200, dict(_AKAMAI_HEADERS), self._body()),
@@ -1753,12 +1796,160 @@ class TestAkamaiInterstitial:
         assert "upgrade-insecure-requests" not in lower
         assert "sec-fetch-user" not in lower
         assert kwargs["default_headers"] is False
-        # Chrome's captured fetch()/XHR order, not the navigation one.
-        assert [n.lower() for n in kwargs["orig_headers"]][:4] == [
+        # Chrome's captured fetch()/XHR order, not the navigation one (after
+        # Host and Connection, which only HTTP/1.1 carries).
+        assert [n.lower() for n in kwargs["orig_headers"]][:6] == [
+            "host", "connection",
             "content-length", "sec-ch-ua-platform", "user-agent", "sec-ch-ua",
         ]
         assert "image/jxl" not in headers["Accept"]
         assert mock.request_log[2][1] == _AKAMAI_URL
+
+    @patch("wafer._sync.time.sleep")
+    def test_a_firefox_session_answers_with_firefoxs_xhr(self, mock_sleep):
+        # Firefox 157 running the interstitial's own synchronous XHR, measured
+        # 2026-12-10 (HTTP/2): this order, Accept */*, no Priority, TE. wafer
+        # sent a navigation (Upgrade-Insecure-Requests, Priority: u=0, i) with
+        # Referer, Origin and Content-Type after TE.
+        from wreq import Emulation
+
+        from tests.conftest import MockClient, MockJar
+        from wafer import SyncSession
+
+        session = SyncSession(emulation=Emulation.Firefox152, max_retries=0)
+        mock = MockClient(
+            [
+                MockResponse(200, dict(_AKAMAI_HEADERS), self._body()),
+                MockResponse(
+                    200, {"content-type": "application/json"}, '{"reload": true}'
+                ),
+                MockResponse(
+                    200, {"content-type": "text/html"}, "<html>results</html>"
+                ),
+            ],
+            cookie_jar=MockJar(),
+        )
+        session._client = mock
+        session._rebuild_client = lambda **_: None
+        assert session.request("GET", _AKAMAI_URL).text == "<html>results</html>"
+        method, url, kwargs = mock.request_log[1]
+        assert method == "POST" and "/_sec/verify" in url
+        headers = {k.lower(): v for k, v in kwargs["headers"].items()}
+        assert kwargs["default_headers"] is False
+        assert headers["accept"] == "*/*"
+        assert headers["origin"] == "https://www.amazon.co.uk"
+        assert headers["te"] == "trailers"
+        assert "priority" not in headers
+        assert "upgrade-insecure-requests" not in headers
+        sent = [n.lower() for n in kwargs["orig_headers"] if n.lower() in headers]
+        # Connection, which only HTTP/1.1 carries, in Firefox's slot.
+        assert headers["connection"] == "keep-alive"
+        assert sent == [
+            "user-agent", "accept", "accept-language", "accept-encoding",
+            "content-type", "origin", "connection", "referer", "sec-fetch-dest",
+            "sec-fetch-mode", "sec-fetch-site", "te",
+        ]
+
+    @patch("wafer._sync.time.sleep")
+    def test_a_safari_session_answers_with_webkits_synchronous_xhr(self, mock_sleep):
+        # WebKit 26.6.2 (macOS 26.6.2, in a WKWebView) running a synchronous
+        # XHR POST, 2026-12-11, over HTTP/2 and HTTP/1.1, https and plain
+        # http: no Fetch Metadata even in a secure context, "Priority: u=5, i",
+        # this order. wafer sent the navigation's "Priority: u=0, i" with
+        # Sec-Fetch-Dest/Site/Mode.
+        from tests.conftest import MockClient, MockJar
+        from wafer import Profile, SyncSession
+
+        session = SyncSession(profile=Profile.SAFARI, max_retries=0)
+        mock = MockClient(
+            [
+                MockResponse(200, dict(_AKAMAI_HEADERS), self._body()),
+                MockResponse(
+                    200, {"content-type": "application/json"}, '{"reload": true}'
+                ),
+                MockResponse(
+                    200, {"content-type": "text/html"}, "<html>results</html>"
+                ),
+            ],
+            cookie_jar=MockJar(),
+        )
+        session._client = mock
+        session._rebuild_client = lambda **_: None
+        assert session.request("GET", _AKAMAI_URL).text == "<html>results</html>"
+        method, url, kwargs = mock.request_log[1]
+        assert method == "POST" and "/_sec/verify" in url
+        headers = {k.lower(): v for k, v in kwargs["headers"].items()}
+        assert kwargs["default_headers"] is False
+        assert headers["accept"] == "*/*"
+        assert headers["priority"] == "u=5, i"
+        assert headers["origin"] == "https://www.amazon.co.uk"
+        assert headers["accept-encoding"] == "gzip, deflate, br, zstd"
+        assert not [name for name in headers if name.startswith("sec-fetch-")]
+        assert "upgrade-insecure-requests" not in headers
+        # HTTP/1.1 carries Connection last, after Cookie; HTTP/2 drops it.
+        assert headers["connection"] == "keep-alive"
+        assert [n.lower() for n in kwargs["orig_headers"]] == [
+            "host", "user-agent", "content-type", "referer", "origin",
+            "content-length", "accept", "accept-language", "priority",
+            "accept-encoding", "cookie", "connection",
+        ]
+
+    @pytest.mark.parametrize("emulation", [None, "Firefox152"])
+    @patch("wafer._sync.time.sleep")
+    def test_the_xhr_names_its_page_as_a_browser_writes_it(
+        self, mock_sleep, emulation
+    ):
+        # Origin and Referer were the caller's URL as given: its credentials,
+        # host case, default port and fragment, which no browser sends.
+        from wreq import Emulation
+
+        from tests.conftest import MockClient, MockJar
+        from wafer import SyncSession
+
+        kwargs = {"emulation": getattr(Emulation, emulation)} if emulation else {}
+        session = SyncSession(max_retries=0, **kwargs)
+        mock = MockClient(
+            [
+                MockResponse(200, dict(_AKAMAI_HEADERS), self._body()),
+                MockResponse(
+                    200, {"content-type": "application/json"}, '{"reload": true}'
+                ),
+                MockResponse(
+                    200, {"content-type": "text/html"}, "<html>results</html>"
+                ),
+            ],
+            cookie_jar=MockJar(),
+        )
+        session._client = mock
+        session._rebuild_client = lambda **_: None
+        session.request("GET", "https://user:pw@WWW.Amazon.co.uk:443/s?k=usb#top")
+        method, url, kwargs = mock.request_log[1]
+        assert method == "POST" and "/_sec/verify" in url
+        headers = {k.lower(): v for k, v in kwargs["headers"].items()}
+        assert headers["origin"] == "https://www.amazon.co.uk"
+        assert headers["referer"] == "https://www.amazon.co.uk/s?k=usb"
+
+    @patch("wafer._sync.time.sleep")
+    def test_a_session_with_its_own_headers_still_sends_a_whole_set(
+        self, mock_sleep
+    ):
+        # headers= replaces wafer's envelope and wreq's own set supplies the
+        # rest, but the verify XHR goes with that set off: it went without
+        # Accept-Language and with wreq's bare "zstd,gzip,deflate,br".
+        responses = [
+            MockResponse(200, dict(_AKAMAI_HEADERS), self._body()),
+            MockResponse(200, {"content-type": "application/json"}, '{"reload": true}'),
+            MockResponse(200, {"content-type": "text/html"}, "<html>results</html>"),
+        ]
+        session, mock = make_sync_session(responses, use_cookie_jar=True)
+        session.headers = {"X-Trace": "1"}
+        session._user_headers = True
+        session._client_headers = session._compute_client_headers()
+        session.request("GET", _AKAMAI_URL)
+        headers = mock.request_log[1][2]["headers"]
+        assert headers["X-Trace"] == "1"
+        assert headers["Accept-Language"] == "en-US,en;q=0.9"
+        assert headers["Accept-Encoding"] == "gzip, deflate, br, zstd"
 
     @pytest.mark.asyncio
     @patch("wafer._async.asyncio.sleep")
@@ -1789,6 +1980,6 @@ class TestAkamaiInterstitial:
         assert lower["sec-fetch-mode"] == "cors"
         assert lower["sec-fetch-dest"] == "empty"
         assert kw["default_headers"] is False
-        assert [n.lower() for n in kw["orig_headers"]][:2] == [
-            "content-length", "sec-ch-ua-platform",
+        assert [n.lower() for n in kw["orig_headers"]][:4] == [
+            "host", "connection", "content-length", "sec-ch-ua-platform",
         ]

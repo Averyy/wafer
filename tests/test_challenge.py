@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from tests.conftest import hard_bound
 from wafer._challenge import (
     INLINE_CHALLENGES,
     JS_ONLY_CHALLENGES,
@@ -24,6 +25,43 @@ from wafer._solvers import is_reddit_verification
 def _h(**kw) -> dict[str, str]:
     """Build a headers dict with lowercase keys."""
     return {k.lower().replace("_", "-"): v for k, v in kw.items()}
+
+
+_ROOT = pathlib.Path(__file__).parent.parent
+
+
+def _wafer_docs() -> list[pathlib.Path]:
+    """wafer's own documents: every one quotes some vendor's markers."""
+    docs = [_ROOT / "README.md", _ROOT / "CHANGELOG.md", _ROOT / "llms.txt"]
+    return docs + sorted((_ROOT / "docs").glob("*.md"))
+
+
+def _doc_as_served(doc: pathlib.Path) -> dict[str, str]:
+    """*doc* as sites serve a document: a code host's page, a Next.js page and
+    a client-rendered shell."""
+    text = doc.read_text()
+    escaped = json.dumps(text).replace("<", "\\u003c")
+    data = json.dumps({"rawLines": text.splitlines()}).replace("<", "\\u003c")
+    return {
+        # A code host: escaped text and a JSON data block.
+        "code host": (
+            f"<!DOCTYPE html><html><head><title>{doc.name}</title></head>"
+            f"<body><article><pre>{html.escape(text)}</pre></article>"
+            '<script type="application/json" '
+            f'data-target="react-app.embeddedData">{data}</script></body></html>'
+        ),
+        # A Next.js App Router page: the text rides in a running script.
+        "hydration": (
+            f"<html><body><article><p>{html.escape(text[:2000])}</p></article>"
+            f"<script>self.__next_f.push([1,{escaped}])</script></body></html>"
+        ),
+        # A client-rendered shell: nothing visible, the text in state.
+        "app state": (
+            '<html><body><div id="app"></div><script>'
+            f"window.__INITIAL_STATE__ = {{\"doc\": {escaped}}};"
+            "</script></body></html>"
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -48,13 +86,79 @@ class TestCloudflare:
         body = '<html><script>var _cf_chl_ctx = {}</script></html>'
         assert detect_challenge(403, {}, body) == ChallengeType.CLOUDFLARE
 
-    def test_challenge_form_body_marker(self):
-        body = (
-            '<html><form id="challenge-form"'
-            ' action="/cdn-cgi/challenge-platform">'
-            "</form></html>"
-        )
+    @pytest.mark.parametrize(
+        "form",
+        [
+            '<form id="challenge-form" action="/cdn-cgi/challenge-platform">',
+            "<form action='/?__cf_chl_f_tk=x' method=POST id='challenge-form'>",
+            "<form action=/cdn-cgi/l/chk_jschl id=challenge-form>",
+            '<form/id="challenge-form">',
+            '<FORM ID="CHALLENGE-FORM">',
+            # A quoted value holds ">" without ending its tag.
+            '<form action="/x?a>b" id="challenge-form">',
+            # A bogus comment ends at its first ">", an <iframe>'s text at its
+            # end tag.
+            '<!x><form id="challenge-form">',
+            '<iframe src="/x"></iframe><form id="challenge-form">',
+        ],
+    )
+    def test_challenge_form_body_marker(self, form):
+        body = f"<html>{form}</form></html>"
         assert detect_challenge(403, {}, body) == ChallengeType.CLOUDFLARE
+
+    @pytest.mark.parametrize(
+        "markup",
+        [
+            "<p>The page sets <code>window._cf_chl_opt</code> first.</p>",
+            '<a href="/docs#_cf_chl_ctx">the context object</a>',
+            '<!-- <form id="challenge-form" action="/cdn-cgi/l/chk_jschl"> -->',
+            '<form class="challenge-form" action="/answer">',
+            '<div data-id="challenge-form"></div>',
+            '<div id="challenge-form-wrapper"></div>',
+            """<div title='its id="challenge-form" form'></div>""",
+            # A tag quoted inside another's value, "<" and all, is that value,
+            # also after spaces around "=" or a malformed attribute.
+            '<meta name="description" content="Fix <form id=challenge-form> loops">',
+            """<div title = 'see <form id="challenge-form"> here'></div>""",
+            """<img ="x" alt="y""z" title='<form id=challenge-form>'>""",
+            # A value whose closing quote never comes runs to the end.
+            '<div title="see <form id=challenge-form> here',
+            # An element's id is its first, a valueless one included.
+            '<div id id="challenge-form"></div>',
+            # An end tag's attributes belong to no element, and a "<" not
+            # followed by a letter is text.
+            '<div></div id="challenge-form">',
+            '<p>1 < 2 id="challenge-form"</p>',
+            # Text to the browser: raw-text elements, everything after
+            # <plaintext>, and bogus comments ("<!", "<?" or "</" not followed
+            # by a letter, to the next ">"). A CDATA section is read as one;
+            # in SVG it runs to "]]>", the same here as no ">" comes first.
+            '<noembed><form id="challenge-form"></noembed>',
+            '<noframes><form id="challenge-form"></noframes>',
+            '<iframe><form id="challenge-form"></iframe>',
+            '<plaintext></plaintext><form id="challenge-form">',
+            '<!x <form id="challenge-form"> >',
+            '<?x <form id="challenge-form"> ?>',
+            '</ <form id="challenge-form"> >',
+            # An end tag is a tag, read to its real end.
+            """</p title='a>b <form id="challenge-form">'>""",
+            '<svg><![CDATA[<form id="challenge-form">]]></svg>',
+        ],
+    )
+    def test_markers_count_only_as_the_page_own(self, markup):
+        # Any occurrence counted, so with 5xx bodies classified a 503 error
+        # page quoting the challenge would go to the browser, not be retried.
+        body = f"<html><body><h1>Back soon</h1>{markup}</body></html>"
+        assert detect_challenge(503, {}, body) is None
+
+    def test_a_tag_of_slashes_and_attributes_is_read_in_one_pass(self):
+        # An unquoted value holding "/" could end at any "/", leaving the rest
+        # as attributes of their own: each such attribute doubled the time a
+        # tag with no id took (26 of them, 17 s). 5,000 are read at once; the
+        # bound only turns a regression into a failure instead of a hang.
+        tag = "<a" + " x=/a/b/c/d/e/f/g/h" * 5_000 + ">"
+        with hard_bound(30.0):
+            assert detect_challenge(503, {}, f"<html>{tag}</html>") is None
 
     def test_cf_body_markers_on_503(self):
         """CF body markers should also trigger on 503."""
@@ -270,6 +374,9 @@ class TestAkamai:
         assert detect_challenge(403, _h(**{
             "server": "AkamaiGHost", "x_reference_error": "ref",
         }), markup) is ChallengeType.PERIMETERX
+        # PerimeterX named only in the denial's text is no PerimeterX page.
+        named = title + "<p>Not a PerimeterX Press &amp; Hold check.</p>"
+        assert detect_challenge(403, edge, named) is ChallengeType.AKAMAI_DENIED
 
     def test_abck_cookie_403(self):
         headers = _h(set_cookie="_abck=abc123; Path=/")
@@ -283,6 +390,20 @@ class TestAkamai:
         headers = _h(set_cookie="_abck=abc123; Path=/")
         body = '<script>var bmSz = "abc";</script>'
         assert detect_challenge(429, headers, body) == ChallengeType.AKAMAI
+
+    @pytest.mark.parametrize(
+        "markup",
+        [
+            "<pre>POST /akam/13/pixel sensor_data=2;0;bmSz</pre>",
+            '<form><input type="hidden" name="sensor_data"></form>',
+        ],
+    )
+    def test_sensor_names_count_only_in_running_code(self, markup):
+        # Any occurrence counted, so with 5xx bodies classified a 503 error
+        # page logging a sensor POST would go to the browser, not be retried.
+        headers = _h(set_cookie="_abck=abc123; Path=/")
+        body = f"<html><body><h1>Something went wrong</h1>{markup}</body></html>"
+        assert detect_challenge(503, headers, body) is None
 
     def test_abck_cookie_200_small_behavioral(self):
         headers = _h(set_cookie="_abck=abc123; Path=/")
@@ -408,35 +529,9 @@ class TestShape:
         \\u003c (docs/site-list.md and docs/ref-radware.md, 2026-12-09). Every
         document here quotes some vendor's markers; none is a challenge.
         """
-        root = pathlib.Path(__file__).parent.parent
-        docs = [root / "README.md", root / "CHANGELOG.md", root / "llms.txt"]
-        docs += sorted((root / "docs").glob("*.md"))
         verdicts = {}
-        for doc in docs:
-            text = doc.read_text()
-            escaped = json.dumps(text).replace("<", "\\u003c")
-            data = json.dumps({"rawLines": text.splitlines()}).replace("<", "\\u003c")
-            pages = {
-                # A code host: escaped text and a JSON data block.
-                "code host": (
-                    f"<!DOCTYPE html><html><head><title>{doc.name}</title></head>"
-                    f"<body><article><pre>{html.escape(text)}</pre></article>"
-                    '<script type="application/json" '
-                    f'data-target="react-app.embeddedData">{data}</script></body></html>'
-                ),
-                # A Next.js App Router page: the text rides in a running script.
-                "hydration": (
-                    f"<html><body><article><p>{html.escape(text[:2000])}</p></article>"
-                    f"<script>self.__next_f.push([1,{escaped}])</script></body></html>"
-                ),
-                # A client-rendered shell: nothing visible, the text in state.
-                "app state": (
-                    '<html><body><div id="app"></div><script>'
-                    f"window.__INITIAL_STATE__ = {{\"doc\": {escaped}}};"
-                    "</script></body></html>"
-                ),
-            }
-            for shape, page in pages.items():
+        for doc in _wafer_docs():
+            for shape, page in _doc_as_served(doc).items():
                 verdict = detect_challenge(
                     200,
                     {"content-type": "text/html"},
@@ -467,6 +562,18 @@ class TestShape:
             "behavioral-content div.</p></body></html>",
             "<html><body><p>splashui loads https://ir.ebaystatic.com/rs/c/"
             "challenge-abc.js</p></body></html>",
+            # A splashui page that runs its logger but only links and quotes
+            # eBay's captcha bundle: the bundle half of the check decides.
+            '<html><head><script data-inlinepayload=\'{"loggerProps":{"serviceName"'
+            ':"splashui"}}\'>void 0</script></head><body><pre><code>&lt;script src='
+            '"https://ir.ebaystatic.com/rs/c/captcha-6EPhH5JK.js"&gt;</code></pre>'
+            '<a href="https://ir.ebaystatic.com/rs/c/captcha-hcWdEsBF.css">'
+            "captcha.css</a></body></html>",
+            # And the reverse: a page loading that bundle for a widget of its
+            # own, naming splashui only in its text.
+            '<html><head><link rel="stylesheet" href="https://ir.ebaystatic.com/'
+            'rs/c/captcha-hcWdEsBF.css"></head><body><p>The check is served by '
+            "splashui.</p></body></html>",
             "<html><body><p>The loader is /_Incapsula_Resource?SWJIYLWA=1</p>"
             "</body></html>",
             # A Radware-protected page whose cookie table names the vendor.
@@ -784,10 +891,6 @@ class TestPerimeterX:
         body = '<script src="https://client.human.security/px.js"></script>'
         assert detect_challenge(403, {}, body) == ChallengeType.PERIMETERX
 
-    def test_press_hold_body_marker(self):
-        body = '<p>Press & Hold to confirm you are not a bot</p>'
-        assert detect_challenge(403, {}, body) == ChallengeType.PERIMETERX
-
     def test_px_cookie_200_not_challenge(self):
         """PX cookie on 200 is normal, not a challenge."""
         headers = _h(set_cookie="_px3=abc; Path=/")
@@ -807,14 +910,6 @@ class TestImperva:
     def test_utmvc_cookie_403(self):
         headers = _h(set_cookie="___utmvc=abc; Path=/")
         assert detect_challenge(403, headers, "") == ChallengeType.IMPERVA
-
-    def test_incapsula_body_marker(self):
-        body = '<html><body>Incapsula incident ID: 12345</body></html>'
-        assert detect_challenge(403, {}, body) == ChallengeType.IMPERVA
-
-    def test_imperva_body_marker(self):
-        body = '<html><body>Powered by Imperva</body></html>'
-        assert detect_challenge(403, {}, body) == ChallengeType.IMPERVA
 
     def test_reese84_cookie_200_not_challenge(self):
         """reese84 on 200 is normal, not a challenge."""
@@ -841,6 +936,14 @@ class TestImperva:
         )
         assert detect_challenge(200, {}, body) == ChallengeType.IMPERVA
 
+    def test_incapsula_resource_loaded_by_an_iframe(self):
+        """An <iframe>'s content is text to a browser, but its own tag loads."""
+        body = (
+            '<html><body><iframe src="/_Incapsula_Resource?SWJIYLWA=...">'
+            "Request unsuccessful.</iframe></body></html>"
+        )
+        assert detect_challenge(200, {}, body) == ChallengeType.IMPERVA
+
     def test_reese84_cookie_429(self):
         """reese84 cookie on 429 identifies Imperva."""
         headers = _h(set_cookie="reese84=abc; Path=/")
@@ -850,16 +953,6 @@ class TestImperva:
         """___utmvc cookie on 429 identifies Imperva."""
         headers = _h(set_cookie="___utmvc=abc; Path=/")
         assert detect_challenge(429, headers, "") == ChallengeType.IMPERVA
-
-    def test_incapsula_body_marker_429(self):
-        """Incapsula body marker on 429 identifies Imperva."""
-        body = '<html><body>Incapsula incident ID: 12345</body></html>'
-        assert detect_challenge(429, {}, body) == ChallengeType.IMPERVA
-
-    def test_imperva_body_marker_429(self):
-        """Imperva body marker on 429 identifies Imperva."""
-        body = '<html><body>Powered by Imperva</body></html>'
-        assert detect_challenge(429, {}, body) == ChallengeType.IMPERVA
 
     def test_x_cdn_incapsula_429(self):
         """x-cdn: Incapsula header on 429 identifies Imperva."""
@@ -1610,8 +1703,8 @@ class TestArkose:
         assert detect_challenge(403, {}, body) == ChallengeType.ARKOSE
 
     def test_funcaptcha_body_marker_403(self):
-        """Legacy FunCaptcha name on 403."""
-        body = '<div id="funcaptcha-container">Verify you are human</div>'
+        """Legacy FunCaptcha mount on 403 (its embed's own id)."""
+        body = '<div id="funcaptcha" data-pkey="k">Verify you are human</div>'
         assert detect_challenge(403, {}, body) == ChallengeType.ARKOSE
 
     def test_arkoselabs_on_200_login_page(self):
@@ -1712,6 +1805,263 @@ class TestReCaptcha:
         assert ChallengeType.RECAPTCHA in JS_ONLY_CHALLENGES
 
 
+# ---------------------------------------------------------------------------
+# Vendor markers at a block status (issue #4's class)
+# ---------------------------------------------------------------------------
+
+# The types the 403/429 body arms name. A page quoting their markers is none
+# of them; the generic-JS fallback (a small page with a script of its own)
+# applies to it as to any other page.
+_BODY_MARKER_TYPES = frozenset({
+    ChallengeType.AKAMAI,
+    ChallengeType.ARKOSE,
+    ChallengeType.AWSWAF,
+    ChallengeType.CLOUDFLARE_BLOCK,
+    ChallengeType.DATADOME,
+    ChallengeType.HCAPTCHA,
+    ChallengeType.IMPERVA,
+    ChallengeType.KASADA,
+    ChallengeType.PERIMETERX,
+    ChallengeType.RECAPTCHA,
+})
+
+# What a forum post about each vendor quotes: its markers in the text, the
+# vendor's markup as a code sample, and a link.
+_VENDOR_QUOTES = {
+    "datadome": (
+        "DataDome answers with its datadome cookie and loads dd.js",
+        '<script src="https://js.datadome.co/tags.js"></script>'
+        '<script src="/dd.js"></script>',
+        "https://js.datadome.co/tags.js",
+    ),
+    "perimeterx": (
+        "PerimeterX (HUMAN, human.security) shows a Press & Hold button",
+        '<div id="px-captcha"></div>'
+        '<script src="//client.perimeterx.net/PXabc/main.min.js"></script>',
+        "https://www.perimeterx.com/whywasiblocked",
+    ),
+    "imperva": (
+        "Request unsuccessful. Incapsula incident ID: 1-2. Powered by Imperva",
+        '<iframe id="main-iframe" src="/_Incapsula_Resource?CWUDNSAI=9"></iframe>',
+        "https://www.imperva.com/",
+    ),
+    "kasada": (
+        "Kasada's KPSDK loads ips.js, newer sites /p.js",
+        "<script>KPSDK.configure([])</script>"
+        '<script src="/149e9513-01fa/2d206a39-8ed7/ips.js"></script>',
+        "https://cdn.example/149e9513-01fa/2d206a39-8ed7/p.js",
+    ),
+    "awswaf": (
+        "AWS WAF sets aws-waf-token once awsWafJsChallenge has run",
+        '<script>window.gokuProps = {"key": "AQID"};'
+        "window.awsWafCookieDomainList = [];</script>"
+        '<script src="/awsWafJsChallenge.js"></script>',
+        "https://docs.example/waf/aws-waf-token.html",
+    ),
+    "arkose": (
+        "Arkose Labs (FunCaptcha) loads from arkoselabs.com",
+        '<div id="funcaptcha-container"></div>'
+        '<script src="https://client-api.arkoselabs.com/v2/KEY/api.js"></script>',
+        "https://client-api.arkoselabs.com/v2/KEY/api.js",
+    ),
+    "hcaptcha": (
+        "Add a div with class h-captcha and load hcaptcha.com/1/api.js",
+        '<div class="h-captcha" data-sitekey="k"></div>'
+        '<script src="https://js.hcaptcha.com/1/api.js"></script>',
+        "https://www.hcaptcha.com/",
+    ),
+    "recaptcha": (
+        "Add a g-recaptcha div and load google.com/recaptcha/api.js",
+        '<div class="g-recaptcha" data-sitekey="k"></div>'
+        '<script src="https://www.google.com/recaptcha/api.js"></script>',
+        "https://www.google.com/recaptcha/admin",
+    ),
+    "akamai": (
+        "Akamai's pixel sets bazadebezolkohpepadr",
+        '<script>var bazadebezolkohpepadr="1052098316"</script>',
+        "https://docs.example/akam/bazadebezolkohpepadr",
+    ),
+    "cloudflare block": (
+        "The block page loads /cdn-cgi/styles/cf.errors.css",
+        '<link rel="stylesheet" id="cf_styles-css"'
+        ' href="/cdn-cgi/styles/cf.errors.css">',
+        "https://docs.example/cdn-cgi/styles/cf.errors.css",
+    ),
+}
+
+
+def _forum_thread(text: str, markup: str, link: str) -> str:
+    """A forum thread asking about a vendor, as the forum serves it: its own
+    stylesheet and scripts, the post's text, its code sample escaped, a link,
+    the post's raw text in a data block, and replies (over 50 KB, past the
+    generic-JS fallback)."""
+    post = (
+        f"<p>{html.escape(text)}.</p><pre><code>{html.escape(markup)}</code></pre>"
+        f'<p>See <a href="{html.escape(link)}">{html.escape(link)}</a>.</p>'
+    )
+    raw = json.dumps({"raw": f"{text}\n\n```\n{markup}\n```\n{link}"})
+    reply = '<article class="reply"><p>' + "Same here since last week. " * 40
+    return (
+        "<!DOCTYPE html><html><head><title>Blocked after a few requests</title>"
+        f'<meta name="description" content="{html.escape(text)}">'
+        '<link rel="stylesheet" href="/assets/forum-7c1e.css">'
+        '<script src="/assets/forum-7c1e.js" defer></script>'
+        '<script>window.Forum = {"topicId": 4123, "title": "Blocked after a'
+        ' few requests"};</script></head><body>'
+        f'<article class="post">{post}</article>'
+        + (reply + "</p></article>") * 50
+        + '<script type="application/json" id="post-raw">'
+        + raw.replace("<", "\\u003c")
+        + "</script></body></html>"
+    )
+
+
+class TestVendorMarkersAtABlockStatus:
+    """The 403/429 body arms count a vendor's markers only where the page acts
+    on them: in a script it runs, a URL its tags load, or its own element's
+    id or class. A page writing about the vendor has them in its text, code
+    samples, links and data blocks."""
+
+    @pytest.mark.parametrize(
+        ("vendor", "status"),
+        # Each at the statuses its arm reads: Akamai's sensor global and
+        # Cloudflare's block only at 403, AWS WAF's challenge also at 202.
+        [("akamai", 403), ("cloudflare block", 403), ("awswaf", 202)]
+        + [
+            (vendor, status)
+            for vendor in sorted(_VENDOR_QUOTES)
+            if vendor not in ("akamai", "cloudflare block")
+            for status in (403, 429)
+        ],
+    )
+    def test_a_forum_thread_quoting_a_vendor_is_content(self, vendor, status):
+        page = _forum_thread(*_VENDOR_QUOTES[vendor])
+        assert len(page) > 50_000
+        verdict = detect_challenge(status, {"content-type": "text/html"}, page)
+        assert verdict is None
+
+    @pytest.mark.parametrize(
+        ("status", "cookie"), [(403, None), (429, None), (429, "_abck=x; Path=/")]
+    )
+    def test_wafer_docs_at_a_block_status_are_no_vendor_challenge(
+        self, status, cookie
+    ):
+        """README.md served at 403 or 429 read as DataDome, and so did
+        docs/ref-akamai.md at 429 with an _abck cookie. Those two also as
+        they are: a document whose code samples hold vendor markup unescaped
+        (ref-perimeterx.md's px-captcha mount) is that markup to a browser."""
+        headers = {"content-type": "text/html"}
+        if cookie is not None:
+            headers["set-cookie"] = cookie
+        verdicts = {}
+        for doc in _wafer_docs():
+            pages = _doc_as_served(doc)
+            if doc.name in ("README.md", "ref-akamai.md"):
+                pages["as is"] = doc.read_text()
+            for shape, page in pages.items():
+                verdict = detect_challenge(status, dict(headers), page)
+                if verdict in _BODY_MARKER_TYPES:
+                    verdicts[(doc.name, shape)] = verdict
+        assert verdicts == {}
+
+    @pytest.mark.parametrize(
+        "script",
+        [
+            '<script src="/static/add.js"></script>',
+            '<script src="/js/tips.js"></script>',
+            '<script>fetch("/api/p.json")</script>',
+        ],
+    )
+    def test_a_longer_file_name_is_not_the_vendor_file(self, script):
+        """dd.js is DataDome's, ips.js and p.js Kasada's: add.js, tips.js
+        and p.json are not."""
+        body = f"<html><head>{script}</head><body>Forbidden</body></html>"
+        assert detect_challenge(403, {}, body) is ChallengeType.GENERIC_JS
+
+    @pytest.mark.parametrize(
+        ("page", "expected"),
+        [
+            # Imperva's block: the loader in an iframe, the text its content.
+            (
+                '<html style="height:100%"><head><META NAME="ROBOTS" CONTENT='
+                '"NOINDEX, NOFOLLOW"></head><body style="margin:0px;height:100%">'
+                '<iframe id="main-iframe" src="/_Incapsula_Resource?CWUDNSAI=24&'
+                'xinfo=1&incident_id=2&edet=15&cinfo=3&rpinfo=0&mth=GET" '
+                'frameborder=0 width="100%" height="100%">Request unsuccessful. '
+                "Incapsula incident ID: 2</iframe></body></html>",
+                ChallengeType.IMPERVA,
+            ),
+            # Imperva's reese interstitial, reduced: the hooks run, the loader
+            # is named only in a CSS url (support.lutron.com, 2026-12-09).
+            (
+                "<html><head><script>window.reeseSkipExpirationCheck = true;"
+                '</script></head><body><div id="interstitial-inprogress"><style>'
+                '#interstitial-inprogress { background: url("/_Incapsula_Resource'
+                '?NWFURVBO=images/error_pages/bg.png"); }</style></div></body></html>',
+                ChallengeType.IMPERVA,
+            ),
+            # DataDome's tag, loaded by its inline snippet.
+            (
+                "<html><head><script>!function(a,b,c,d,e,f){a.ddjskey=e;"
+                "a.ddoptions=f||null;var m=b.createElement(c),n=b.getElementsBy"
+                "TagName(c)[0];m.async=1,m.src=d,n.parentNode.insertBefore(m,n)}"
+                '(window,document,"script","https://js.datadome.co/tags.js",'
+                '"KEY",{ajaxListenerPath:true});</script></head><body></body></html>',
+                ChallengeType.DATADOME,
+            ),
+            # DataDome's tag as a first-party file the page preloads.
+            (
+                '<html><head><link rel="preload" href="/assets/dd.js" as="script">'
+                "</head><body></body></html>",
+                ChallengeType.DATADOME,
+            ),
+            # Kasada's 429: the SDK global, then ips.js with its query.
+            (
+                "<!DOCTYPE html><html><head><script>window.KPSDK={};KPSDK.now="
+                "typeof performance!=='undefined'&&performance.now?performance.now"
+                ".bind(performance):Date.now.bind(Date);KPSDK.start=KPSDK.now();"
+                '</script><script src="/149e9513-01fa-4fb0/2d206a39-8ed7/ips.js?'
+                'tkrm_alpekz_s1.3=0Ab"></script></head><body></body></html>',
+                ChallengeType.KASADA,
+            ),
+            # A rendered widget: hCaptcha's frame, reCAPTCHA's response field.
+            (
+                '<html><body><div><iframe src="https://newassets.hcaptcha.com/'
+                'captcha/v1/abc/static/hcaptcha.html#frame=checkbox"></iframe>'
+                "</div></body></html>",
+                ChallengeType.HCAPTCHA,
+            ),
+            (
+                '<html><body><div id="widget"><textarea id="g-recaptcha-response" '
+                'name="g-recaptcha-response"></textarea></div><script src="https://'
+                'www.recaptcha.net/recaptcha/api.js?render=explicit"></script>'
+                "</body></html>",
+                ChallengeType.RECAPTCHA,
+            ),
+        ],
+    )
+    def test_real_pages_still_detect(self, page, expected):
+        for status in (403, 429):
+            assert detect_challenge(status, {}, page) == expected
+
+    @pytest.mark.parametrize(
+        ("element", "expected"),
+        [
+            # A name merely holding a vendor's mount name is the page's own.
+            ('<div class="no-h-captcha">', None),
+            ('<div id="hide-px-captcha">', None),
+            # The mount among the element's other class names still is one.
+            (
+                '<div class="form-row h-captcha" data-sitekey="k">',
+                ChallengeType.HCAPTCHA,
+            ),
+        ],
+    )
+    def test_a_mount_is_a_whole_id_or_class_name(self, element, expected):
+        body = f"<html><body>{element}Forbidden</div></body></html>"
+        assert detect_challenge(403, {"content-type": "text/html"}, body) is expected
+
+
 _GOOGLE_SORRY = (
     "<html><head><title>https://www.google.com/search?q=x&amp;sei=abc</title>"
     "</head><body><form id=\"captcha-form\" action=\"index\" method=\"post\">"
@@ -1746,6 +2096,28 @@ class TestGoogleSorryPage:
             '</div><input type="hidden" name="continue" value="/thanks"></form>'
         )
         assert detect_challenge(200, {}, body) is None
+
+    @pytest.mark.parametrize(
+        "form, field",
+        [
+            (
+                '<form id="captcha-form" action="index" method="post">',
+                '<!-- <input type="hidden" name="continue" value="/search"> -->',
+            ),
+            (
+                '<!-- <form id="captcha-form" action="index"> --><form id="c">',
+                '<input type="hidden" name="continue" value="/thanks">',
+            ),
+        ],
+    )
+    def test_the_form_and_its_field_must_be_the_page_own(self, form, field):
+        # Either half quoted in a comment made the page the sorry page; with
+        # 5xx bodies classified a 503 error page would go to the browser.
+        body = (
+            f'<html><body><h1>Bad Gateway</h1>{form}<div class="g-recaptcha"'
+            f' data-sitekey="k"></div>{field}</form></body></html>'
+        )
+        assert detect_challenge(503, {}, body) is None
 
     def test_a_large_page_quoting_the_markup_is_not_the_sorry_page(self):
         body = "<html><body>" + "result " * 10_000 + _GOOGLE_SORRY + "</body></html>"
@@ -1930,6 +2302,9 @@ class TestRadwareRedirectScheme:
 _FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 _EBAY_SPLASH = (_FIXTURES / "ebay_splash_challenge_2026-11-03.html").read_text()
 _EBAY_REFUSAL = (_FIXTURES / "ebay_akamai_refusal_2026-11-03.html").read_text()
+# /splashui/captcha, reached from a cold sign-in redirect (www.ebay.com,
+# 2026-12-11); per-session tokens replaced.
+_EBAY_CAPTCHA = (_FIXTURES / "ebay_splash_captcha_2026-12-11.html").read_text()
 
 
 class TestEbay:
@@ -1949,6 +2324,42 @@ class TestEbay:
 
         serialized = _EBAY_SPLASH.replace('"', "&quot;")
         assert is_ebay_splash_challenge(serialized)
+
+    @pytest.mark.parametrize(
+        "page, expected",
+        [
+            # Its bundle loaded by its own script instead of a tag: still the
+            # splash.
+            (
+                _EBAY_SPLASH.replace(
+                    '<link rel="stylesheet" href="https://ir.ebaystatic.com/rs/c/'
+                    'challenge-Gu9EeBcN.css">',
+                    "",
+                )
+                .replace(
+                    '<script src="https://ir.ebaystatic.com/rs/c/challenge-'
+                    'Nx2aWCID.js"></script>',
+                    "",
+                )
+                .replace(
+                    '<script src="https://ir.ebaystatic.com/rs/c/challenge-'
+                    '3Oav2Vzb.js"></script>',
+                    "<script>var s=document.createElement('script');s.src="
+                    "'https://ir.ebaystatic.com/rs/c/challenge-3Oav2Vzb.js';"
+                    "document.body.appendChild(s)</script>",
+                ),
+                True,
+            ),
+            # Only its first 60 KB are read (the page is 13 KB).
+            ("<!--" + "x" * 60_000 + "-->" + _EBAY_SPLASH, False),
+        ],
+        ids=["bundle-from-a-script", "markers-past-the-read"],
+    )
+    def test_splash_is_read_as_before(self, page, expected):
+        from wafer._challenge import is_ebay_splash_challenge
+
+        assert "/rs/c/challenge-" in page
+        assert is_ebay_splash_challenge(page) is expected
 
     def test_splash_markers_absent_from_a_results_page(self):
         from wafer._challenge import is_ebay_splash_challenge
@@ -1978,3 +2389,19 @@ class TestEbay:
         from wafer.browser._solver import _is_passthrough_challenge_html
 
         assert _is_passthrough_challenge_html(_EBAY_SPLASH)
+
+    def test_captcha_served_as_200_is_ebay_captcha(self):
+        # Reached through a 307 to /splashui/captcha; it read as content
+        # (fetchaller, 2026-12-10).
+        verdict = detect_challenge(
+            200,
+            {"content-type": "text/html; charset=utf-8"},
+            _EBAY_CAPTCHA,
+            url="https://www.ebay.com/splashui/captcha?ap=1&appName=orch",
+        )
+        assert verdict == ChallengeType.EBAY_CAPTCHA
+
+    def test_captcha_is_never_a_browser_passthrough(self):
+        from wafer.browser._solver import _is_passthrough_challenge_html
+
+        assert _is_passthrough_challenge_html(_EBAY_CAPTCHA)

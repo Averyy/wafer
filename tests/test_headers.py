@@ -33,6 +33,100 @@ class TestRefererChain:
         assert headers.get("Referer") == "https://example.com/a"
 
     @patch("time.sleep")
+    def test_an_idn_is_not_folded_into_another_host(self, mock_sleep):
+        # Python's IDNA 2003 codec made straße.test strasse.test, so that
+        # host got the page's full URL as its Referer. wreq and Chrome (UTS 46)
+        # connect to xn--strae-oqa.test for it: another host.
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [MockResponse(200, headers=html, body="page")] * 3
+        )
+        session.get("http://straße.test/account?session=SECRET")
+        session.get("http://strasse.test/")
+        assert "Referer" not in mock.last_kwargs["headers"]
+        session.get("http://xn--strae-oqa.test/next")
+        assert mock.last_kwargs["headers"]["Referer"] == (
+            "http://xn--strae-oqa.test/account?session=SECRET"
+        )
+
+    @pytest.mark.parametrize(
+        ("page", "referer"),
+        [
+            ("/a b?c d", "/a%20b?c%20d"),
+            ("/crème?q=é'", "/cr%C3%A8me?q=%C3%A9%27"),
+            ("/x?", "/x?"),
+        ],
+    )
+    @patch("time.sleep")
+    def test_the_referer_is_the_page_url_as_chrome_writes_it(
+        self, mock_sleep, page, referer
+    ):
+        # Chrome 159's Referer for these pages (loopback, 2026-12-10); wafer
+        # sent a raw space, raw UTF-8 and quote, and "/x" for "/x?".
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [MockResponse(200, headers=html, body="page")] * 2
+        )
+        session.get(f"https://example.com{page}")
+        session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"]["Referer"] == f"https://example.com{referer}"
+
+    @pytest.mark.parametrize("status", [503, 500, 403, 429])
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    @patch("time.sleep")
+    @patch("asyncio.sleep")
+    def test_an_error_page_returned_is_the_next_referer(
+        self, mock_async_sleep, mock_sleep, make, status
+    ):
+        # Chrome 159 (loopback, 2026-12-10) names a 503 page with a body as
+        # the Referer of a link clicked on it, as it does a 404's; wafer kept
+        # the page before it when a 5xx, 403 or 429 was returned.
+        import asyncio
+        import inspect
+
+        html = {"content-type": "text/html"}
+        session, mock = make(
+            [
+                MockResponse(200, headers=html, body="<html>a</html>"),
+                MockResponse(status, headers=html, body="<html>error page</html>"),
+                MockResponse(200, headers=html, body="<html>next</html>"),
+            ],
+            max_retries=0,
+            max_rotations=0,
+        )
+
+        async def run():
+            await session.get("https://example.com/a")
+            return [
+                await session.get("https://example.com/err"),
+                await session.get("https://example.com/next"),
+            ]
+
+        if inspect.iscoroutinefunction(session.get):
+            err, _ = asyncio.run(run())
+        else:
+            session.get("https://example.com/a")
+            err = session.get("https://example.com/err")
+            session.get("https://example.com/next")
+        assert err.status_code == status
+        assert mock.last_kwargs["headers"]["Referer"] == "https://example.com/err"
+
+    @pytest.mark.parametrize("status", [404, 204])
+    @patch("time.sleep")
+    def test_a_host_that_answered_with_no_page_is_still_a_requested_one(
+        self, mock_sleep, status
+    ):
+        # _requested_hosts is every host a request was answered from, pages
+        # or not: a host-only cookie's attribution (Reddit's session check
+        # among them) reads it. An empty 404 or a 204 left it out.
+        session, mock = make_sync_session(
+            [MockResponse(status, body="")], max_retries=0, max_rotations=0
+        )
+        session.get("https://www.example.com/x")
+        assert "www.example.com" in session._requested_hosts
+        assert session._last_url == {}
+
+    @patch("time.sleep")
     def test_no_referer_on_first_request(self, mock_sleep):
         """First request to a domain should not have an auto-Referer."""
         session, mock = make_sync_session([
@@ -116,6 +210,31 @@ class TestRefererChain:
         session.get("https://example.com/next")
         referers = [kw["headers"].get("Referer") for _, _, kw in mock.request_log]
         assert referers == [None, "https://example.com/page", "https://example.com/page"]
+
+    @pytest.mark.parametrize(
+        ("second", "referer"),
+        [
+            ("http://example.com/b", None),
+            ("https://example.com:8443/b", "https://example.com/"),
+        ],
+        ids=["https-to-http", "other-port"],
+    )
+    @patch("time.sleep")
+    def test_a_page_goes_to_another_scheme_or_port_as_a_browser_sends_it(
+        self, mock_sleep, second, referer
+    ):
+        # The automatic Referer matched on the host alone and went in full,
+        # query included, even over plain http. A browser's default policy
+        # sends nothing from https to http and the origin alone to another
+        # origin.
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session([
+            MockResponse(200, headers=html, body="a"),
+            MockResponse(200, headers=html, body="b"),
+        ])
+        session.get("https://example.com/a?token=1")
+        session.get(second)
+        assert mock.last_kwargs["headers"].get("Referer") == referer
 
     @patch("time.sleep")
     def test_a_redirect_hop_keeps_the_first_requests_referer(self, mock_sleep):
@@ -210,6 +329,8 @@ class TestRefererChain:
         finally:
             start.shutdown()
             target.shutdown()
+            start.server_close()
+            target.server_close()
         assert seen == [(None, "cross-site")]
 
     @patch("time.sleep")
@@ -223,6 +344,44 @@ class TestRefererChain:
         session.get("https://user:secret@example.com/page#section")
         session.get("https://example.com/next")
         assert mock.last_kwargs["headers"].get("Referer") == "https://example.com/page"
+
+    @pytest.mark.parametrize(
+        ("first", "second", "referer"),
+        [
+            # Chrome reports an IDN in punycode (a rendered page); the caller
+            # names it in Unicode, and the reverse. A browser sends punycode.
+            (
+                "https://xn--bcher-kva.example/a",
+                "https://bücher.example/b",
+                "https://xn--bcher-kva.example/a",
+            ),
+            (
+                "https://bücher.example/a",
+                "https://xn--bcher-kva.example/b",
+                "https://xn--bcher-kva.example/a",
+            ),
+            ("https://Example.COM/a", "https://example.com/b", "https://example.com/a"),
+            # Another origin to Chrome, but wafer requests example.com. as
+            # example.com (Host, SNI, cookies), so its pages are that host's.
+            ("https://Example.com./a", "https://example.com/b", "https://example.com/a"),
+        ],
+        ids=["punycode-then-unicode", "unicode-then-punycode", "case", "trailing-dot"],
+    )
+    @patch("time.sleep")
+    def test_the_page_is_found_however_the_host_is_spelled(
+        self, mock_sleep, first, second, referer
+    ):
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [MockResponse(200, headers=html, body="page")] * 2
+        )
+        session.get(first)
+        session.get(second)
+        headers = mock.last_kwargs["headers"]
+        assert headers.get("Referer") == referer
+        if referer.endswith("/a"):
+            # The same page's origin, so a same-origin link click.
+            assert headers["Sec-Fetch-Site"] == "same-origin"
 
     @patch("time.sleep")
     def test_a_callers_own_referer_is_trimmed_on_a_hop_too(self, mock_sleep):
@@ -369,6 +528,114 @@ class TestRefererChain:
         await session.get("https://example.com/go")
         referers = [kw["headers"].get("Referer") for _, _, kw in mock.request_log]
         assert referers == [None, "https://example.com/page", "https://example.com/"]
+
+    @pytest.mark.parametrize(
+        ("body", "referer"),
+        [("", "https://example.com/page"), (" ", "https://example.com/missing")],
+        ids=["empty", "one-space"],
+    )
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    async def test_an_empty_http_error_is_no_referer(self, mode, body, referer):
+        # Chrome shows its own error page (chrome-error://chromewebdata/) for
+        # a 4xx/5xx with no body, and nothing there links on; a body of one
+        # space is the site's page (loopback, Chrome 159, 2026-12-10).
+        html = {"content-type": "text/html"}
+        responses = [
+            MockResponse(200, headers=html, body="page"),
+            MockResponse(404, headers=html, body=body),
+            MockResponse(200, headers=html, body="next"),
+        ]
+        if mode == "sync":
+            session, mock = make_sync_session(responses)
+            for path in ("page", "missing", "next"):
+                session.get(f"https://example.com/{path}")
+        else:
+            session, mock = make_async_session(responses)
+            for path in ("page", "missing", "next"):
+                await session.get(f"https://example.com/{path}")
+        assert mock.last_kwargs["headers"].get("Referer") == referer
+
+    def test_an_empty_http_error_render_is_no_referer(self):
+        from wafer.browser import SolveResult
+        from wafer.browser._solver import CapturedResponse
+
+        def rendered(url, status, body):
+            return SolveResult(
+                cookies=[],
+                user_agent="Chrome/159",
+                response=CapturedResponse(
+                    url=url, status=status,
+                    headers={"content-type": "text/html"}, body=body,
+                ),
+                challenge_absent=True,
+            )
+
+        class Renderer:
+            def __init__(self):
+                self.results = [
+                    rendered("https://example.com/page", 200, b"<html>page</html>"),
+                    # What render() returns for Chrome's error page.
+                    rendered("https://example.com/missing", 404, b""),
+                ]
+
+            def render(self, url, timeout=None, max_size=None):
+                return self.results.pop(0)
+
+            def close(self):
+                pass
+
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [MockResponse(200, headers=html, body="next")], browser_solver=Renderer()
+        )
+        session.render("https://example.com/page")
+        assert session.render("https://example.com/missing").status_code == 404
+        session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"].get("Referer") == "https://example.com/page"
+
+    @patch("time.sleep")
+    def test_a_browser_page_is_the_referer_at_the_address_it_shows(self, _sleep):
+        # The bytes answered /product?token=..., and the page's script then
+        # took the token off its address: Chrome's next navigation sends that
+        # address (loopback, Chrome 159, 2026-12-10). resp.url stays the URL
+        # the bytes answered.
+        from tests.test_browser import MockBrowserSolver
+        from wafer.browser import SolveResult
+        from wafer.browser._solver import CapturedResponse
+
+        html = {"content-type": "text/html"}
+        tokened = "https://example.com/product?token=abc"
+        solver = MockBrowserSolver(
+            SolveResult(
+                cookies=[],
+                user_agent="Chrome/159",
+                response=CapturedResponse(
+                    url=tokened,
+                    status=200,
+                    headers=html,
+                    body=b"<html>" + b"product " * 200 + b"</html>",
+                    history=[(302, "https://example.com/start")],
+                    _page_url="https://example.com/product",
+                ),
+                challenge_absent=True,
+            )
+        )
+        session, mock = make_sync_session(
+            [
+                MockResponse(
+                    403,
+                    {"cf-mitigated": "challenge", "content-type": "text/html"},
+                    "<html>Just a moment...</html>",
+                ),
+                MockResponse(200, headers=html, body="next"),
+            ],
+            browser_solver=solver,
+        )
+        assert session.get("https://example.com/start").url == tokened
+        session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"].get("Referer") == (
+            "https://example.com/product"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -574,17 +841,21 @@ class TestEmbedMode:
         assert headers.get("Sec-Fetch-Dest") == "empty"
 
     @patch("time.sleep")
-    def test_embed_uses_full_referer(self, mock_sleep):
-        """Embed mode should send full Referer URL (not origin-only)."""
+    def test_embed_referer_is_trimmed_as_the_browser_trims_it(self, mock_sleep):
+        """The page's URL goes in full to its own origin and as the origin
+        alone to another (strict-origin-when-cross-origin, Chrome and
+        Firefox's default); wafer sent the full URL cross-origin too."""
         session, mock = make_sync_session(
-            [MockResponse(200, body="ok")],
+            [MockResponse(200, body="ok"), MockResponse(200, body="ok")],
             embed_origin=self.SEAWAY_ORIGIN,
             embed_referers=[self.SEAWAY_REFERER],
         )
         session.get(self.MT_TILE_URL)
-
-        headers = mock.last_kwargs.get("headers", {})
-        assert headers.get("Referer") == self.SEAWAY_REFERER
+        assert mock.last_kwargs["headers"].get("Referer") == (
+            self.SEAWAY_ORIGIN + "/"
+        )
+        session.get(self.SEAWAY_ORIGIN + "/api/data")
+        assert mock.last_kwargs["headers"].get("Referer") == self.SEAWAY_REFERER
 
     @patch("time.sleep")
     def test_embed_no_referer_without_pool(self, mock_sleep):
@@ -619,8 +890,9 @@ class TestEmbedMode:
         )
 
         headers = mock.last_kwargs.get("headers", {})
-        # Should use embed referer pool, not auto-referer chain
-        assert headers.get("Referer") == self.SEAWAY_REFERER
+        # Should use embed referer pool, not auto-referer chain (its page's
+        # origin alone, cross-origin)
+        assert headers.get("Referer") == self.SEAWAY_ORIGIN + "/"
 
     @patch("time.sleep")
     def test_non_embed_mode_no_origin(self, mock_sleep):
@@ -647,8 +919,8 @@ class TestEmbedMode:
         headers = mock.last_kwargs.get("headers", {})
         assert headers.get("Origin") == self.SEAWAY_ORIGIN
         assert "X-Requested-With" not in headers
-        # Full Referer URL
-        assert headers.get("Referer") == self.SEAWAY_REFERER
+        # The referring page's origin alone, cross-origin
+        assert headers.get("Referer") == self.SEAWAY_ORIGIN + "/"
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +945,60 @@ class TestLogging:
         assert "secret" not in caplog.text
         assert "sign=token" not in caplog.text
         assert "user:pass" not in caplog.text
+
+    @pytest.mark.parametrize("profile", [None, "OPERA_MINI"])
+    def test_url_secrets_stay_out_of_logs_and_error_messages(self, profile, caplog):
+        # Opera Mini logged the request URL whole, and every ConnectionFailed
+        # message carried the URL's password. Its query stays in the message,
+        # as in wreq's own errors.
+        import socket
+
+        from wafer import ConnectionFailed, Profile, SyncSession
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        lookup = socket.getaddrinfo
+
+        def loopback_only(host, *args, **kwargs):
+            if host not in ("127.0.0.1", "localhost"):
+                raise OSError(f"no lookup of {host!r} here")
+            return lookup(host, *args, **kwargs)
+
+        options = {"profile": getattr(Profile, profile)} if profile else {}
+        url = f"http://user:PASSWORD@127.0.0.1:{port}/p?key=TOKEN"
+        with patch("socket.getaddrinfo", loopback_only), caplog.at_level(
+            logging.DEBUG, logger="wafer"
+        ), pytest.raises(ConnectionFailed) as failed:
+            SyncSession(max_retries=0, max_rotations=0, **options).get(url)
+        assert "PASSWORD" not in caplog.text
+        assert "PASSWORD" not in str(failed.value)
+        assert "TOKEN" in str(failed.value)
+
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    @patch("time.sleep")
+    def test_a_redirects_query_values_stay_out_of_the_log(
+        self, mock_sleep, make, caplog
+    ):
+        # The site chose the Location, and its query can carry a token: the
+        # redirect line logged it whole.
+        import asyncio
+        import inspect
+
+        session, _ = make([
+            MockResponse(
+                302, {"location": "/landing?reset_token=SECRET-TOKEN"}, ""
+            ),
+            MockResponse(200, body="ok"),
+        ])
+        with caplog.at_level(logging.DEBUG, logger="wafer"):
+            result = session.get("https://example.com/start?sid=SECRET-SID")
+            if inspect.isawaitable(result):
+                asyncio.run(result)
+        assert any("302 redirect" in r.message for r in caplog.records)
+        assert "SECRET" not in caplog.text
+        assert "reset_token" in caplog.text
 
     @patch("time.sleep")
     def test_auto_referer_debug_log(self, mock_sleep, caplog):
@@ -887,10 +1213,7 @@ class TestIframeEmbedMode:
         session.get("https://www.marinetraffic.com/widget")
 
         headers = mock.last_kwargs.get("headers", {})
-        assert headers.get("Referer") == (
-            "https://seaway-greatlakes.com/marine_traffic"
-            "/en/marineTraffic_stCatherine.html"
-        )
+        assert headers.get("Referer") == "https://seaway-greatlakes.com/"
 
     @patch("time.sleep")
     def test_iframe_keeps_navigation_accept(self, mock_sleep):
@@ -1041,8 +1364,10 @@ class TestEmbedOwnedHeaders:
 
     def test_chrome_fetch_order(self):
         order = self._session("xhr")._build_client_kwargs()["orig_headers"]
-        # Google Chrome 153 fetch(), captured 2026-09-24.
-        assert order[:8] == [
+        # Google Chrome 153 fetch(), captured 2026-09-24; Host and Connection
+        # lead on HTTP/1.1 only (Chrome 159, 2026-12-10).
+        assert order[:10] == [
+            "Host", "Connection",
             "Content-Length", "sec-ch-ua-platform", "User-Agent", "sec-ch-ua",
             "Content-Type", "sec-ch-ua-mobile", "Accept", "Origin",
         ]
@@ -1050,7 +1375,8 @@ class TestEmbedOwnedHeaders:
 
     def test_chrome_jquery_order_puts_x_requested_with_second(self):
         order = self._session("xhr-jquery")._build_client_kwargs()["orig_headers"]
-        assert order[1:3] == ["sec-ch-ua-platform", "X-Requested-With"]
+        # After the HTTP/1.1-only Host and Connection.
+        assert order[3:5] == ["sec-ch-ua-platform", "X-Requested-With"]
 
     def test_iframe_is_an_unactivated_frame_load(self):
         kwargs = self._session("iframe")._build_client_kwargs()
@@ -1120,11 +1446,12 @@ class TestEmbedOwnedHeaders:
         ("embed", "emulation", "before", "after"),
         [
             # Chrome: right after Sec-Fetch-Dest, before Referer.
-            ("xhr", None, "Sec-Fetch-Dest", "Referer"),
-            ("xhr-jquery", None, "Sec-Fetch-Dest", "Referer"),
-            # Firefox: right after Origin (fetch: before Cookie; XHR: Referer).
-            ("xhr", "Firefox152", "Origin", "Cookie"),
-            ("xhr-jquery", "Firefox152", "Origin", "Referer"),
+            ("xhr", None, "Sec-Fetch-Dest", ["Referer"]),
+            ("xhr-jquery", None, "Sec-Fetch-Dest", ["Referer"]),
+            # Firefox: right after Origin, then its HTTP/1.1-only Connection
+            # (2026-12-10), then Cookie (fetch) or Referer (XHR).
+            ("xhr", "Firefox152", "Origin", ["Connection", "Cookie"]),
+            ("xhr-jquery", "Firefox152", "Origin", ["Connection", "Referer"]),
         ],
     )
     def test_xhr_storage_access_wire_slot(self, embed, emulation, before, after):
@@ -1136,7 +1463,7 @@ class TestEmbedOwnedHeaders:
         order = self._session(embed, **kwargs)._build_client_kwargs()["orig_headers"]
         slot = order.index("Sec-Fetch-Storage-Access")
         assert order[slot - 1] == before
-        assert order[slot + 1] == after
+        assert order[slot + 1 : slot + 1 + len(after)] == after
 
     def test_firefox_rung_uses_firefox_shape(self):
         from wreq import Emulation
@@ -1146,8 +1473,9 @@ class TestEmbedOwnedHeaders:
         assert kwargs["headers"]["TE"] == "trailers"
         assert kwargs["headers"]["Priority"] == "u=4"
         assert "Firefox/151.0" in kwargs["headers"]["User-Agent"]
-        assert kwargs["orig_headers"][0] == "User-Agent"
-        assert kwargs["orig_headers"][-1] == "te"
+        assert kwargs["orig_headers"][:2] == ["Host", "User-Agent"]
+        # Spelled as Gecko spells it, among Title-Case names on HTTP/1.1.
+        assert kwargs["orig_headers"][-1] == "TE"
         # Firefox sends no Priority header on an XMLHttpRequest.
         jq = self._session("xhr-jquery", emulation=Emulation.Firefox151)
         assert "Priority" not in jq._build_client_kwargs()["headers"]
@@ -1187,7 +1515,13 @@ class TestEmbedOwnedHeaders:
 
         kwargs = self._session("xhr", profile=Profile.SAFARI)._build_client_kwargs()
         assert "emulation" not in kwargs
-        assert "orig_headers" not in kwargs
+        # Its own headers in their own order, not a captured embed order;
+        # Host leads it for an https server that answers only HTTP/1.1.
+        order = kwargs["orig_headers"]
+        assert order[0] == "Host"
+        assert [name for name in order if name in kwargs["headers"]] == list(
+            kwargs["headers"]
+        )
 
     def test_suspended_embed_restores_navigation_headers(self):
         from wafer._fingerprint import chromium_navigation_order, embed_header_order
@@ -1291,14 +1625,23 @@ class TestClientHintsAndRevalidation:
         )
         assert kept["Cache-Control"] == "no-cache"
 
-    def test_firefox_navigation_is_left_to_wreq(self):
+    def test_firefox_navigation_sends_no_hints_in_its_own_order(self):
         from wreq import Emulation
 
         from wafer import SyncSession
 
         s = SyncSession(emulation=Emulation.Firefox151)
         s._accept_ch["https://a.example:443"] = frozenset(self._HIGH)
-        assert "orig_headers" not in s._build_client_kwargs()
+        # Firefox 157's measured order (2026-12-10, docs/ref-sec-fetch.md):
+        # its HTTP/2 order, with Host first and Connection after Origin, which
+        # it sends only over HTTP/1.1, where it sends no TE. wreq's own put
+        # Referer, Cookie and a form's headers after TE.
+        assert s._build_client_kwargs()["orig_headers"] == [
+            "Host", "User-Agent", "Accept", "Accept-Language", "Accept-Encoding",
+            "Content-Type", "Content-Length", "Origin", "Connection", "Referer",
+            "Cookie", "Upgrade-Insecure-Requests", "Sec-Fetch-Dest",
+            "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User", "Priority", "TE",
+        ]
         built = {k.lower() for k in s._build_headers("https://a.example/")}
         assert not built & self._HIGH
 
@@ -1392,3 +1735,1241 @@ class TestEmbedSuspendKeepsTheJar:
         assert session._embed == "xhr"
         assert session.get_cookie("sid", "https://www.shop.test/") == "abc"
         assert session.get_cookie("NID", "https://www.google.com/") == "g"
+
+
+class TestSecureContext:
+    """Chrome 159 and Firefox 157, measured 2026-12-10 over loopback: Fetch
+    Metadata, UA Client Hints and br/zstd go only to a potentially
+    trustworthy URL (https, localhost, *.localhost, 127.0.0.0/8, [::1]),
+    decided again on every redirect hop. wafer sent its https set
+    everywhere. ``plain.example`` is pinned to 127.0.0.1 with ``resolve=``."""
+
+    _PIN = {"plain.example": ["127.0.0.1"]}
+
+    @staticmethod
+    def _server(redirects=None):
+        """A recording HTTP/1.1 server: (port, [(path, [(name, value)])])."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+        routes = redirects if redirects is not None else {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, list(self.headers.items())))
+                if self.path in routes:
+                    self.send_response(302)
+                    self.send_header("Location", routes[self.path])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"<html><body>page</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Set-Cookie", "sid=abc; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, seen
+
+    @staticmethod
+    def _names(headers):
+        return [name for name, _ in headers if name.lower() != "host"]
+
+    @staticmethod
+    def _value(headers, name):
+        return next((v for k, v in headers if k.lower() == name.lower()), None)
+
+    @staticmethod
+    def _secure_only(headers):
+        return [
+            name for name, _ in headers
+            if name.lower().startswith(("sec-fetch-", "sec-ch-ua"))
+        ]
+
+    @pytest.mark.parametrize(
+        ("emulation", "first", "second"),
+        [
+            (
+                None,
+                ["Host", "Connection", "Upgrade-Insecure-Requests", "User-Agent",
+                 "Accept", "Accept-Encoding", "Accept-Language"],
+                ["Host", "Connection", "Upgrade-Insecure-Requests", "User-Agent",
+                 "Accept", "Referer", "Accept-Encoding", "Accept-Language",
+                 "Cookie"],
+            ),
+            (
+                "Firefox152",
+                ["Host", "User-Agent", "Accept", "Accept-Language",
+                 "Accept-Encoding", "Connection", "Upgrade-Insecure-Requests",
+                 "Priority"],
+                ["Host", "User-Agent", "Accept", "Accept-Language",
+                 "Accept-Encoding", "Connection", "Referer", "Cookie",
+                 "Upgrade-Insecure-Requests", "Priority"],
+            ),
+        ],
+        ids=["chrome", "firefox"],
+    )
+    def test_plain_http_sends_what_the_browser_sends(self, emulation, first, second):
+        import wreq
+
+        from wafer import SyncSession
+
+        srv, seen = self._server()
+        base = f"http://plain.example:{srv.server_address[1]}"
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        try:
+            session = SyncSession(max_retries=0, resolve=self._PIN, **kwargs)
+            session.get(f"{base}/a")
+            session.get(f"{base}/b")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        (_, one), (_, two) = seen
+        # Both browsers' orders, names and case as captured on HTTP/1.1, Host
+        # and "Connection: keep-alive" included (wreq wrote a lowercase host
+        # last and no Connection until 2026-12-10).
+        assert [name for name, _ in one] == first
+        assert [name for name, _ in two] == second
+        for headers in (one, two):
+            assert self._secure_only(headers) == []
+            assert self._value(headers, "Accept-Encoding") == "gzip, deflate"
+            assert self._value(headers, "Upgrade-Insecure-Requests") == "1"
+            assert self._value(headers, "Connection") == "keep-alive"
+        assert self._value(two, "Referer") == f"{base}/a"
+        assert self._value(two, "Cookie") == "sid=abc"
+        if emulation:
+            assert self._value(two, "Priority") == "u=0, i"
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+    def test_loopback_is_a_secure_context(self, host, monkeypatch):
+        from wafer import SyncSession
+
+        # Unpinned, so a proxy in the environment would carry the request.
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        srv, seen = self._server()
+        try:
+            SyncSession(max_retries=0).get(f"http://{host}:{srv.server_address[1]}/")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        [(_, headers)] = seen
+        names = {name.lower() for name, _ in headers}
+        assert {"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"} <= names
+        assert {"sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"} <= names
+        assert "br" in self._value(headers, "Accept-Encoding")
+        # Still HTTP/1.1 (Chrome 159, 2026-12-10): Host first, then
+        # Connection, and no Priority, which Chrome sends only over HTTP/2.
+        assert [name for name, _ in headers][:2] == ["Host", "Connection"]
+        assert self._value(headers, "Priority") is None
+
+    @staticmethod
+    def _chain_through_plain_http(session_cls):
+        """127.0.0.1/a -> plain.example/b -> 127.0.0.1/c, as the server saw it."""
+        import asyncio
+        import inspect
+
+        routes: dict[str, str] = {}
+        srv, seen = TestSecureContext._server(routes)
+        port = srv.server_address[1]
+        routes["/a"] = f"http://plain.example:{port}/b"
+        routes["/b"] = f"http://127.0.0.1:{port}/c"
+        session = session_cls(max_retries=0, resolve=TestSecureContext._PIN)
+        url = f"http://127.0.0.1:{port}/a"
+        try:
+            if inspect.iscoroutinefunction(session.get):
+                asyncio.run(session.get(url))
+            else:
+                session.get(url)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        return seen
+
+    @pytest.mark.parametrize("session_cls", ["SyncSession", "AsyncSession"])
+    def test_every_redirect_hop_is_decided_again(self, session_cls):
+        import wafer
+
+        seen = self._chain_through_plain_http(getattr(wafer, session_cls))
+        assert [path for path, _ in seen] == ["/a", "/b", "/c"]
+        (_, a), (_, b), (_, c) = seen
+        assert self._secure_only(b) == []
+        assert self._value(b, "Accept-Encoding") == "gzip, deflate"
+        for headers in (a, c):
+            assert "sec-ch-ua" in {name.lower() for name in self._secure_only(headers)}
+            assert self._value(headers, "Sec-Fetch-Mode") == "navigate"
+            assert "br" in self._value(headers, "Accept-Encoding")
+        # Back in a secure context after a plain-http hop, Chrome appends the
+        # hints after Sec-Fetch-Dest (measured); they lead on a first hop.
+        names = [name.lower() for name in self._names(a)]
+        assert names.index("sec-ch-ua") < names.index("sec-fetch-dest")
+        names = [name.lower() for name in self._names(c)]
+        assert names.index("sec-ch-ua") > names.index("sec-fetch-dest")
+
+    @pytest.mark.parametrize(
+        ("method", "order"),
+        [
+            ("GET", ["User-Agent", "Accept", "X-Requested-With"]),
+            ("POST", ["X-Requested-With", "User-Agent", "Accept", "Content-Type"]),
+        ],
+    )
+    def test_a_jquery_xhr_on_plain_http_is_in_chromes_order(self, method, order):
+        # Chrome 159's jQuery-style XHR to http://plain.test (no client
+        # hints), loopback, 2026-12-10: with no Content-Type, X-Requested-With
+        # comes after Accept; with one, before User-Agent, as over https.
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append([name for name, _ in self.headers.items()])
+                self.send_response(204)
+                self.end_headers()
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://plain.example:{srv.server_address[1]}"
+        body = {"form": {"a": "1"}} if method == "POST" else {}
+        try:
+            SyncSession(
+                max_retries=0,
+                resolve=self._PIN,
+                embed="xhr-jquery",
+                embed_origin=base,
+            ).request(method, f"{base}/api", **body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        [names] = seen
+        assert [n for n in names if n in order] == order
+
+    @pytest.mark.parametrize(
+        ("kwargs", "headers", "first", "connection"),
+        [
+            # A caller's own Connection is sent as given, and only it.
+            ({}, {"Connection": "close"}, ["Host", "Connection"], "close"),
+            # Chrome's iframe navigation over HTTP/1.1: Host, then Connection.
+            (
+                {"embed": "iframe", "embed_origin": "http://shop.example"},
+                None,
+                ["Host", "Connection"],
+                "keep-alive",
+            ),
+        ],
+        ids=["callers-connection", "chrome-iframe"],
+    )
+    def test_the_connection_header_on_plain_http(
+        self, kwargs, headers, first, connection
+    ):
+        from wafer import SyncSession
+
+        srv, seen = self._server()
+        try:
+            SyncSession(max_retries=0, resolve=self._PIN, **kwargs).get(
+                f"http://plain.example:{srv.server_address[1]}/", headers=headers
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        [(_, sent)] = seen
+        assert [name for name, _ in sent][:2] == first
+        assert [v for k, v in sent if k.lower() == "connection"] == [connection]
+
+    def test_embed_on_plain_http_keeps_its_shape_without_fetch_metadata(self):
+        from wafer import SyncSession
+
+        srv, seen = self._server()
+        try:
+            SyncSession(
+                max_retries=0,
+                resolve=self._PIN,
+                embed="xhr",
+                embed_origin="http://shop.example",
+            ).get(f"http://plain.example:{srv.server_address[1]}/api")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        [(_, headers)] = seen
+        assert self._secure_only(headers) == []
+        assert self._value(headers, "Origin") == "http://shop.example"
+        assert self._value(headers, "Accept") == "*/*"
+        assert self._value(headers, "Accept-Encoding") == "gzip, deflate"
+        assert self._value(headers, "Upgrade-Insecure-Requests") is None
+
+    def test_a_callers_own_fetch_metadata_is_kept(self):
+        from wafer import SyncSession
+
+        srv, seen = self._server()
+        try:
+            SyncSession(max_retries=0, resolve=self._PIN).get(
+                f"http://plain.example:{srv.server_address[1]}/",
+                headers={"Sec-Fetch-Site": "same-origin"},
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        [(_, headers)] = seen
+        assert self._secure_only(headers) == ["Sec-Fetch-Site"]
+        assert self._value(headers, "Sec-Fetch-Site") == "same-origin"
+
+    def test_a_callers_own_header_order_is_kept(self):
+        from wafer import SyncSession
+
+        srv, seen = self._server()
+        order = ["Accept-Language", "Accept", "User-Agent"]
+        try:
+            SyncSession(max_retries=0, resolve=self._PIN).get(
+                f"http://plain.example:{srv.server_address[1]}/", orig_headers=order
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        [(_, headers)] = seen
+        assert self._names(headers)[:3] == order
+
+    @patch("time.sleep")
+    def test_amazons_captcha_answer_says_where_it_came_from(self, mock_sleep):
+        # The answer went with its Referer and the client-level
+        # "Sec-Fetch-Site: none", a pairing no browser sends.
+        error = (
+            "<!doctype html><html><head><title>Amazon.ca Something Went Wrong"
+            '</title></head><body><img src="https://m.media-amazon.com/images/G/'
+            '15/error/500-title._TTD_.png"></body></html>'
+        )
+        captcha = (
+            '<html><body><form method="get" action="/errors/validateCaptcha">'
+            '<input type="hidden" name="amzn" value="abc">'
+            "<button>Continue shopping</button></form></body></html>"
+        )
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [
+                MockResponse(503, headers=html, body=error),
+                MockResponse(200, headers=html, body=captcha),
+                MockResponse(200, headers=html, body="<html>ok</html>"),
+                MockResponse(200, headers=html, body="<html>results</html>"),
+            ],
+            max_retries=0,
+        )
+        session.get("https://www.amazon.ca/s?k=x")
+        [answer] = [
+            kwargs["headers"] for _, url, kwargs in mock.request_log
+            if "/errors/validateCaptcha" in url
+        ]
+        assert answer["Referer"] == "https://www.amazon.ca/"
+        assert answer["Sec-Fetch-Site"] == "same-origin"
+
+
+class TestNavigationOrigin:
+    """Chrome 159 and Firefox 157, measured 2026-12-10 on loopback over
+    HTTP/2 and HTTP/1.1: every form POST navigation carries Origin, the origin
+    of the page it was submitted from, "null" when that page is https and the
+    target is not, and across a 307 Chrome sends "null" once a hop changes
+    origin where Firefox keeps the page's (Fetch's tainted-origin rule).
+    wafer's navigation POST sent no Origin. ``plain.example`` and
+    ``other.example`` are pinned to 127.0.0.1."""
+
+    _PIN = {"plain.example": ["127.0.0.1"], "other.example": ["127.0.0.1"]}
+
+    @staticmethod
+    def _server(redirects=None):
+        """A recording HTTP/1.1 server answering GET and POST (307 for the
+        paths in *redirects*): (server, [(method, path, [(name, value)])])."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+        routes = redirects if redirects is not None else {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path, list(self.headers.items())))
+                if self.path in routes:
+                    self.send_response(307)
+                    self.send_header("Location", routes[self.path])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"<html><body>page</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, seen
+
+    @staticmethod
+    def _names(headers):
+        return [
+            name for name, _ in headers if name.lower() not in ("host", "connection")
+        ]
+
+    @staticmethod
+    def _value(headers, name):
+        return next((v for k, v in headers if k.lower() == name.lower()), None)
+
+    @pytest.mark.parametrize(
+        ("emulation", "before", "after"),
+        [(None, "User-Agent", "Accept"), ("Firefox152", "Content-Length", "Referer")],
+        ids=["chrome", "firefox"],
+    )
+    def test_a_form_post_names_the_page_it_came_from(self, emulation, before, after):
+        import wreq
+
+        from wafer import SyncSession
+
+        srv, seen = self._server()
+        base = f"http://plain.example:{srv.server_address[1]}"
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        try:
+            session = SyncSession(max_retries=0, resolve=self._PIN, **kwargs)
+            session.get(f"{base}/form")
+            session.post(f"{base}/submit", form={"a": "1"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        _, _, posted = seen[-1]
+        assert self._value(posted, "Origin") == base
+        names = self._names(posted)
+        # The measured slot (Chrome: User-Agent, Origin, Accept; Firefox:
+        # Content-Length, Origin, then Referer).
+        assert names[names.index("Origin") - 1] == before
+        assert names[names.index("Origin") + 1] == after
+
+    @pytest.mark.parametrize(
+        ("first", "post", "headers", "origin"),
+        [
+            # No page before it: a browser cannot send this POST at all.
+            (None, "https://example.com/submit", None, None),
+            # The page's origin, before the Referer policy cuts the Referer.
+            (
+                None,
+                "https://pay.example/submit",
+                {"Referer": "https://shop.example/cart?id=1"},
+                "https://shop.example",
+            ),
+            # From an https page down to http: no Referer, Origin "null".
+            ("https://example.com/form", "http://example.com/submit", None, "null"),
+            # The caller's own Origin is theirs.
+            (
+                "https://example.com/form",
+                "https://example.com/submit",
+                {"Origin": "https://partner.example"},
+                "https://partner.example",
+            ),
+        ],
+        ids=["cold", "callers-referer", "https-to-http", "callers-origin"],
+    )
+    @patch("time.sleep")
+    def test_the_origin_a_post_carries(self, mock_sleep, first, post, headers, origin):
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [MockResponse(200, headers=html, body="page")] * 2, max_retries=0
+        )
+        if first:
+            session.get(first)
+        session.post(post, form={"a": "1"}, headers=headers)
+        assert mock.last_kwargs["headers"].get("Origin") == origin
+
+    @pytest.mark.parametrize(
+        ("emulation", "origin"),
+        [(None, "null"), ("Firefox152", "page")],
+        ids=["chrome", "firefox"],
+    )
+    @pytest.mark.parametrize("session_cls", ["SyncSession", "AsyncSession"])
+    def test_a_307_to_another_origin(self, session_cls, emulation, origin):
+        import asyncio
+        import inspect
+
+        import wreq
+
+        import wafer
+
+        routes: dict[str, str] = {}
+        srv, seen = self._server(routes)
+        port = srv.server_address[1]
+        page = f"http://plain.example:{port}"
+        routes["/go"] = f"http://other.example:{port}/submit"
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        session = getattr(wafer, session_cls)(
+            max_retries=0, resolve=self._PIN, **kwargs
+        )
+
+        async def run():
+            await session.get(f"{page}/form")
+            await session.post(f"{page}/go", form={"a": "1"})
+
+        try:
+            if inspect.iscoroutinefunction(session.get):
+                asyncio.run(run())
+            else:
+                session.get(f"{page}/form")
+                session.post(f"{page}/go", form={"a": "1"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        posts = [h for method, _, h in seen if method == "POST"]
+        assert [self._value(h, "Origin") for h in posts] == [
+            page,
+            page if origin == "page" else "null",
+        ]
+        if emulation:
+            # Firefox's redirected POST puts Referer just before Origin.
+            names = self._names(posts[1])
+            assert names.index("Referer") + 1 == names.index("Origin")
+
+    @staticmethod
+    def _mock_session(responses, emulation=None, **kwargs):
+        import wreq
+
+        from tests.conftest import MockClient, MockJar
+        from wafer import SyncSession
+
+        if emulation:
+            kwargs["emulation"] = getattr(wreq.Emulation, emulation)
+        session = SyncSession(max_retries=0, max_rotations=0, **kwargs)
+        session._client = MockClient(responses, cookie_jar=MockJar())
+        session._rebuild_client = lambda **_: None
+        return session, session._client
+
+    @pytest.mark.parametrize(
+        ("session_headers", "headers", "origin"),
+        [
+            # The session's own Referer names the page.
+            (
+                {"Referer": "https://shop.example/cart?id=1"},
+                None,
+                "https://shop.example",
+            ),
+            # A page with no origin of its own.
+            (None, {"Referer": "file:///tmp/form.html"}, "null"),
+        ],
+        ids=["session-referer", "no-origin-page"],
+    )
+    @patch("time.sleep")
+    def test_where_the_origin_comes_from(
+        self, mock_sleep, session_headers, headers, origin
+    ):
+        html = {"content-type": "text/html"}
+        session, mock = self._mock_session(
+            [MockResponse(200, headers=html, body="ok")],
+            **({"headers": session_headers} if session_headers else {}),
+        )
+        session.post("https://pay.example/submit", form={"a": "1"}, headers=headers)
+        assert mock.last_kwargs["headers"].get("Origin") == origin
+
+    @pytest.mark.parametrize(
+        ("target", "origin"),
+        [
+            ("https://example.com/next", "https://example.com"),
+            # Firefox: https page to an http URL is "null" on a hop too.
+            ("http://example.com/next", "null"),
+        ],
+        ids=["https", "https-to-http"],
+    )
+    @patch("time.sleep")
+    def test_a_firefox_307_over_https(self, mock_sleep, target, origin):
+        # Firefox 157 (2026-12-10): a redirected form POST puts Referer just
+        # before Origin; only the http hop was tested.
+        html = {"content-type": "text/html"}
+        session, mock = self._mock_session(
+            [
+                MockResponse(307, {"location": target}, ""),
+                MockResponse(200, headers=html, body="ok"),
+            ],
+            emulation="Firefox152",
+        )
+        session.post(
+            "https://example.com/submit",
+            form={"a": "1"},
+            headers={"Referer": "https://example.com/form"},
+        )
+        _, _, hop = mock.request_log[1]
+        assert hop["headers"].get("Origin") == origin
+        names = [n.lower() for n in hop["orig_headers"]]
+        assert names.index("referer") + 1 == names.index("origin")
+
+    def test_a_firefox_post_a_302_makes_a_get_is_a_plain_navigation(self):
+        # The GET after a 302 is no redirected POST: no Origin, and
+        # Firefox's usual order (Connection before Referer on HTTP/1.1).
+        import wreq
+
+        from wafer import SyncSession
+
+        routes: dict = {}
+        srv, seen = TestRedirectHops._server(routes)
+        base = f"http://plain.example:{srv.server_address[1]}"
+        routes["/submit"] = (302, f"{base}/done")
+        try:
+            session = SyncSession(
+                max_retries=0,
+                resolve=self._PIN,
+                emulation=wreq.Emulation.Firefox152,
+            )
+            session.get(f"{base}/form")
+            session.post(f"{base}/submit", form={"a": "1"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        method, path, headers = seen[-1]
+        assert (method, path) == ("GET", "/done")
+        names = [name.lower() for name, _ in headers]
+        assert "origin" not in names
+        assert names.index("connection") < names.index("referer")
+
+    @patch("time.sleep")
+    def test_amazons_post_captcha_answer_carries_its_origin(self, mock_sleep):
+        error = (
+            "<!doctype html><html><head><title>Amazon.ca Something Went Wrong"
+            '</title></head><body><img src="https://m.media-amazon.com/images/G/'
+            '15/error/500-title._TTD_.png"></body></html>'
+        )
+        captcha = (
+            '<html><body><form method="post" action="/errors/validateCaptcha">'
+            '<input type="hidden" name="amzn" value="abc">'
+            "<button>Continue shopping</button></form></body></html>"
+        )
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [
+                MockResponse(503, headers=html, body=error),
+                MockResponse(200, headers=html, body=captcha),
+                MockResponse(200, headers=html, body="<html>ok</html>"),
+                MockResponse(200, headers=html, body="<html>results</html>"),
+            ],
+            max_retries=0,
+        )
+        session.get("https://www.amazon.ca/s?k=x")
+        [(method, answer)] = [
+            (method, kwargs["headers"]) for method, url, kwargs in mock.request_log
+            if "/errors/validateCaptcha" in url
+        ]
+        assert method == "POST"
+        assert answer["Origin"] == "https://www.amazon.ca"
+        assert answer["Sec-Fetch-Site"] == "same-origin"
+
+
+class TestRedirectHops:
+    """Chrome 159 over loopback HTTP/1.1 and HTTP/2, 2026-12-10: on every
+    redirect hop of a navigation, secure or not, the client hints come after
+    Sec-Fetch-Dest, and a form POST that a 301/302/303 turns into a GET keeps
+    its ``Cache-Control: max-age=0``. 127.0.0.1 and localhost are secure
+    contexts."""
+
+    @staticmethod
+    def _server(routes):
+        """A recording HTTP/1.1 server: *routes* maps a path to (status,
+        Location). (server, [(method, path, [(name, value)])])."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen.append((self.command, self.path, list(self.headers.items())))
+                if self.path in routes:
+                    status, location = routes[self.path]
+                    self.send_response(status)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"<html><body>page</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, seen
+
+    @staticmethod
+    def _run(session_cls, calls):
+        import asyncio
+        import inspect
+
+        import wafer
+
+        session = getattr(wafer, session_cls)(max_retries=0)
+
+        async def run_async():
+            for name, url, kwargs in calls:
+                await getattr(session, name)(url, **kwargs)
+
+        if inspect.iscoroutinefunction(session.get):
+            asyncio.run(run_async())
+        else:
+            for name, url, kwargs in calls:
+                getattr(session, name)(url, **kwargs)
+
+    @staticmethod
+    def _names(headers):
+        return [name.lower() for name, _ in headers]
+
+    @pytest.mark.parametrize("session_cls", ["SyncSession", "AsyncSession"])
+    def test_every_hop_sends_the_hints_after_fetch_metadata(
+        self, session_cls, monkeypatch
+    ):
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        routes: dict = {}
+        srv, seen = self._server(routes)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        routes["/a"] = (302, f"{base}/b")
+        routes["/b"] = (302, f"http://localhost:{srv.server_address[1]}/c")
+        try:
+            self._run(session_cls, [("get", f"{base}/a", {})])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert [path for _, path, _ in seen] == ["/a", "/b", "/c"]
+        first = self._names(seen[0][2])
+        assert first.index("sec-ch-ua") < first.index("sec-fetch-dest")
+        for _, _, headers in seen[1:]:
+            names = self._names(headers)
+            hints = [n for n in names if n.startswith("sec-ch-ua")]
+            at = names.index("sec-fetch-dest") + 1
+            assert names[at : at + len(hints)] == hints
+
+    @pytest.mark.parametrize("status", [301, 302, 303])
+    @pytest.mark.parametrize("session_cls", ["SyncSession", "AsyncSession"])
+    def test_a_form_post_turned_into_a_get_still_revalidates(
+        self, session_cls, status, monkeypatch
+    ):
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        routes: dict = {}
+        srv, seen = self._server(routes)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        routes["/submit"] = (status, f"{base}/done")
+        try:
+            self._run(
+                session_cls,
+                [
+                    ("get", f"{base}/form", {}),
+                    ("post", f"{base}/submit", {"form": {"a": "1"}}),
+                    ("get", f"{base}/next", {}),
+                ],
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        cache = {
+            path: dict((k.lower(), v) for k, v in headers).get("cache-control")
+            for method, path, headers in seen
+        }
+        assert seen[2][0] == "GET" and seen[2][1] == "/done"
+        assert cache == {
+            "/form": None,
+            "/submit": "max-age=0",
+            "/done": "max-age=0",
+            "/next": None,
+        }
+        names = self._names(seen[2][2])
+        # In the slot of a revalidating navigation: Connection, then it.
+        assert names[names.index("connection") + 1] == "cache-control"
+
+
+class TestRequestTarget:
+    """The request line's target as the browser writes it: dot segments
+    resolved and anything past ASCII percent-encoded as UTF-8, with Chrome's
+    or Firefox's escapes (Chrome 159, Firefox 157, loopback, 2026-12-10).
+    wreq sent the path as given: raw UTF-8 bytes, ``/../`` unresolved."""
+
+    @staticmethod
+    def _request_line(session_cls, path, **kwargs):
+        import asyncio
+        import inspect
+        import socket
+        import threading
+
+        import wafer
+
+        server = socket.create_server(("127.0.0.1", 0))
+        lines = []
+
+        def serve():
+            conn, _ = server.accept()
+            with conn:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += conn.recv(65536)
+                lines.append(buf.split(b"\r\n", 1)[0])
+                conn.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+
+        threading.Thread(target=serve, daemon=True).start()
+        url = f"http://127.0.0.1:{server.getsockname()[1]}{path}"
+        session = getattr(wafer, session_cls)(max_retries=0, **kwargs)
+        try:
+            if inspect.iscoroutinefunction(session.get):
+                asyncio.run(session.get(url))
+            else:
+                session.get(url)
+        finally:
+            server.close()
+        return lines[0]
+
+    @pytest.mark.parametrize(
+        ("emulation", "target"),
+        [
+            (None, b"/b/cr%C3%A8me%5E%7C?q=%C3%A9^|%27"),
+            ("Firefox152", b"/b/cr%C3%A8me%5E|?q=%C3%A9^|%27"),
+        ],
+        ids=["chrome", "firefox"],
+    )
+    @pytest.mark.parametrize("session_cls", ["SyncSession", "AsyncSession"])
+    def test_the_path_and_query_go_as_the_browser_writes_them(
+        self, session_cls, emulation, target, monkeypatch
+    ):
+        import wreq
+
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        line = self._request_line(
+            session_cls, "/a/../b/./crème^|?q=é^|'#top", **kwargs
+        )
+        assert line == b"GET " + target + b" HTTP/1.1"
+
+
+    def test_opera_mini_sends_it_as_well(self, monkeypatch):
+        # urllib raised UnicodeEncodeError (a bare ValueError) on any path
+        # past ASCII.
+        from wafer import Profile
+
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        line = self._request_line(
+            "SyncSession", "/a/../crème?q=é", profile=Profile.OPERA_MINI
+        )
+        assert line == b"GET /cr%C3%A8me?q=%C3%A9 HTTP/1.1"
+
+
+@pytest.mark.asyncio
+async def test_amazons_async_captcha_answer_is_a_post_from_its_page():
+    # The async twin of TestNavigationOrigin's Amazon test: no test sent an
+    # async session through this answer, whose every exception is caught
+    # (its pacing: tests/test_ratelimit.py).
+    error = (
+        "<!doctype html><html><head><title>Amazon.ca Something Went Wrong"
+        '</title></head><body><img src="https://m.media-amazon.com/images/G/'
+        '15/error/500-title._TTD_.png"></body></html>'
+    )
+    captcha = (
+        '<html><body><form method="post" action="/errors/validateCaptcha">'
+        '<input type="hidden" name="amzn" value="abc">'
+        "<button>Continue shopping</button></form></body></html>"
+    )
+    html = {"content-type": "text/html"}
+    session, mock = make_async_session(
+        [
+            MockResponse(503, headers=html, body=error),
+            MockResponse(200, headers=html, body=captcha),
+            MockResponse(200, headers=html, body="<html>ok</html>"),
+            MockResponse(200, headers=html, body="<html>results</html>"),
+        ],
+        max_retries=0,
+    )
+    await session.get("https://WWW.Amazon.ca:443/s?k=x")
+    [(method, answer)] = [
+        (method, kwargs["headers"]) for method, url, kwargs in mock.request_log
+        if "/errors/validateCaptcha" in url
+    ]
+    assert method == "POST"
+    # The page as the browser writes it, not the URL as it was asked for.
+    assert answer["Origin"] == "https://www.amazon.ca"
+    assert answer["Referer"] == "https://www.amazon.ca/"
+    assert answer["Sec-Fetch-Site"] == "same-origin"
+
+
+class TestThroughAnHttpProxy:
+    """An http:// URL through an HTTP proxy goes in absolute form. Chrome 159
+    sends "Proxy-Connection: keep-alive" in Connection's slot there; Firefox
+    157 keeps "Connection: keep-alive" (loopback, 2026-12-10)."""
+
+    @staticmethod
+    def _proxy():
+        import socket
+        import threading
+
+        server = socket.create_server(("127.0.0.1", 0))
+        heads: list[list[str]] = []
+
+        def serve(conn):
+            with conn:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                head = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+                heads.append(head.split("\r\n"))
+                body = b"<html>ok</html>"
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                    b"Content-Length: %d\r\n\r\n" % len(body) + body
+                )
+
+        def accept():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        return server, heads
+
+    @pytest.mark.parametrize(
+        ("emulation", "connection"),
+        [(None, "Proxy-Connection"), ("Firefox152", "Connection")],
+        ids=["chrome", "firefox"],
+    )
+    @pytest.mark.parametrize("where", ["session", "request"])
+    def test_the_connection_header_is_the_browsers(self, emulation, connection, where):
+        import wreq
+
+        from wafer import SyncSession
+
+        server, heads = self._proxy()
+        proxy = f"http://127.0.0.1:{server.getsockname()[1]}"
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        if where == "session":
+            kwargs["proxy"] = proxy
+        per_request = {"proxy": proxy} if where == "request" else {}
+        try:
+            session = SyncSession(max_retries=0, **kwargs)
+            session.get("http://plain.test/a", **per_request)
+        finally:
+            server.close()
+        [head] = heads
+        assert head[0] == "GET http://plain.test/a HTTP/1.1"
+        names = [line.split(":", 1)[0] for line in head[1:]]
+        assert f"{connection}: keep-alive" in head
+        assert not ({"Connection", "Proxy-Connection"} - {connection}) & set(names)
+        if connection == "Proxy-Connection":
+            # In Connection's slot, right after Host.
+            assert names[:2] == ["Host", connection]
+
+
+class TestCallersOwnHeaderOrder:
+    """wreq sorts a request by ``orig_headers`` with a swap-remove, then
+    drains every unlisted header in the order that leaves: a caller's own
+    X-Custom, X-Other, Authorization went out reversed or scrambled whenever
+    wafer set an order (Chrome always; Firefox from 2026-12-10). They go in
+    the caller's order, after the browser's own headers."""
+
+    @staticmethod
+    def _tls_server(tmp_path):
+        """An HTTPS (HTTP/1.1 only) recorder on 127.0.0.1, its CA's PEM, and
+        the heads it saw. Its certificate also names ``tls.test``, for a
+        request that should carry SNI (pin it with ``resolve=``), and
+        ``localhost``, a name the system resolves."""
+        import datetime
+        import socket
+        import ssl
+        import threading
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test CA")])
+        ca = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False, content_commitment=False,
+                    key_encipherment=False, data_encipherment=False,
+                    key_agreement=False, key_cert_sign=True, crl_sign=True,
+                    encipher_only=False, decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        key = ec.generate_private_key(ec.SECP256R1())
+        leaf = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "lo")]))
+            .issuer_name(ca_name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        x509.IPAddress(__import__("ipaddress").ip_address("127.0.0.1")),
+                        x509.DNSName("tls.test"),
+                        x509.DNSName("localhost"),
+                    ]
+                ),
+                critical=False,
+            )
+            .add_extension(
+                # OpenSSL's strict verification (native TLS) requires it.
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    ca_key.public_key()
+                ),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        pem = serialization.Encoding.PEM
+        (tmp_path / "leaf.pem").write_bytes(leaf.public_bytes(pem))
+        (tmp_path / "leaf.key").write_bytes(
+            key.private_bytes(
+                pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            )
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "leaf.key")
+        context.set_alpn_protocols(["http/1.1"])
+        server = socket.create_server(("127.0.0.1", 0))
+        heads: list[list[str]] = []
+
+        def serve(raw):
+            try:
+                conn = context.wrap_socket(raw, server_side=True)
+            except OSError:
+                return
+            with conn:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                head = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+                heads.append(head.split("\r\n"))
+                conn.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+
+        def accept():
+            while True:
+                try:
+                    raw, _ = server.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(raw,), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        return server, ca.public_bytes(pem), heads
+
+    @pytest.mark.parametrize("scheme", ["https", "http"])
+    @pytest.mark.parametrize(
+        "emulation", [None, "Firefox152"], ids=["chrome", "firefox"]
+    )
+    def test_a_callers_headers_go_in_the_callers_order(
+        self, emulation, scheme, tmp_path, monkeypatch
+    ):
+        import wreq
+
+        import wafer._base as base
+        from wafer import SyncSession
+
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        server, ca, heads = self._tls_server(tmp_path)
+        if scheme == "http":
+            server.close()
+            srv, seen = TestSecureContext._server()
+            port = srv.server_address[1]
+        else:
+            store = wreq.CertStore.from_pem_stack(ca)
+            monkeypatch.setattr(base, "_SYSTEM_CERT_STORE", store)
+            port = server.getsockname()[1]
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        session = SyncSession(max_retries=0, headers={"X-Session": "s"}, **kwargs)
+        try:
+            session.get(
+                f"{scheme}://127.0.0.1:{port}/a",
+                headers={"X-Custom": "1", "X-Other": "2", "Authorization": "Bearer t"},
+            )
+        finally:
+            if scheme == "http":
+                srv.shutdown()
+                srv.server_close()
+            else:
+                server.close()
+        if scheme == "http":
+            names = [name for name, _ in seen[0][1]]
+        else:
+            names = [line.split(":", 1)[0] for line in heads[0][1:]]
+        callers = ["X-Session", "X-Custom", "X-Other", "Authorization"]
+        assert [n for n in names if n in callers] == callers
+        # After every header the browser itself sends.
+        assert names[-len(callers):] == callers
+
+    @pytest.mark.parametrize("emulation", ["Firefox152", None])
+    def test_the_browsers_own_headers_keep_its_values_under_a_callers_set(
+        self, emulation, tmp_path, monkeypatch
+    ):
+        # A caller's headers= replaces wafer's envelope, and wreq's own set
+        # fills in the names it leaves out with its values: Firefox 152's
+        # "Accept-Language: en-US,en;q=0.9" (Firefox sends q=0.5), and for
+        # the default Chrome, presented as 159, an Accept without image/jxl.
+        # Until 2026-12-11 those went.
+        import wreq
+
+        import wafer._base as base
+        from wafer import SyncSession
+
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        server, ca, heads = self._tls_server(tmp_path)
+        store = wreq.CertStore.from_pem_stack(ca)
+        monkeypatch.setattr(base, "_SYSTEM_CERT_STORE", store)
+        url = f"https://127.0.0.1:{server.getsockname()[1]}/a"
+        kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+        try:
+            for headers in (None, {"X-Me": "1"}):
+                with SyncSession(max_retries=0, headers=headers, **kwargs) as session:
+                    session.get(url)
+        finally:
+            server.close()
+        own, callers = (
+            {k.lower(): v for k, v in (line.split(": ", 1) for line in head[1:])}
+            for head in heads
+        )
+        names = ("accept", "accept-language", "accept-encoding")
+        assert {n: callers.get(n) for n in names} == {n: own[n] for n in names}
+        assert callers["x-me"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("emulation", "after"),
+    [(None, "Host"), ("Firefox152", "Accept-Encoding")],
+    ids=["chrome", "firefox"],
+)
+def test_an_https_server_on_http1_gets_the_browsers_connection(
+    emulation, after, tmp_path, monkeypatch
+):
+    # Chrome 159 and Firefox 157 send "Connection: keep-alive" on every
+    # HTTP/1.1 request, https too: Chrome right after Host, Firefox after the
+    # headers it opens the request with. Until 2026-12-11 wafer sent it only
+    # to http:// URLs, so an https server answering only HTTP/1.1 got none.
+    import wreq
+
+    import wafer._base as base
+    from wafer import SyncSession
+
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv(var.lower(), raising=False)
+    server, ca, heads = TestCallersOwnHeaderOrder._tls_server(tmp_path)
+    monkeypatch.setattr(base, "_SYSTEM_CERT_STORE", wreq.CertStore.from_pem_stack(ca))
+    kwargs = {"emulation": getattr(wreq.Emulation, emulation)} if emulation else {}
+    try:
+        SyncSession(max_retries=0, **kwargs).get(
+            f"https://127.0.0.1:{server.getsockname()[1]}/a"
+        )
+    finally:
+        server.close()
+    [head] = heads
+    names = [line.split(":", 1)[0] for line in head[1:]]
+    assert "Connection: keep-alive" in head
+    assert names[names.index("Connection") - 1] == after
+
+
+class TestTrailingDotHost:
+    """``https://example.com./`` names the same host as ``example.com``.
+    Chrome 159 checks the certificate against the name without its dot and
+    loads the page; wreq and OpenSSL checked it against ``example.com.``,
+    which no certificate names, so every such request failed verification
+    (fetchaller, 2026-12-11). wafer requests the host without the dot."""
+
+    @pytest.mark.parametrize("transport", ["wreq", "native"])
+    def test_the_host_connects_and_is_named_without_the_dot(
+        self, transport, tmp_path, monkeypatch
+    ):
+        import wreq
+
+        import wafer._base as base
+        from wafer import SyncSession
+        from wafer._native_tls import NativeTLSTransport
+
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.lower(), raising=False)
+        server, ca, heads = TestCallersOwnHeaderOrder._tls_server(tmp_path)
+        port = server.getsockname()[1]
+        url = f"https://localhost.:{port}/a"
+        try:
+            if transport == "wreq":
+                monkeypatch.setattr(
+                    base, "_SYSTEM_CERT_STORE", wreq.CertStore.from_pem_stack(ca)
+                )
+                with SyncSession(max_retries=0) as session:
+                    status = session.get(url).status_code
+            else:
+                status = NativeTLSTransport(extra_ca_pems=[ca]).request(
+                    "GET", url, {}
+                )[0]
+        finally:
+            server.close()
+        assert status == 204
+        assert f"Host: localhost:{port}" in heads[0]

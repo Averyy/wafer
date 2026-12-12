@@ -204,6 +204,30 @@ def test_sync_request_replays_searchguard_handoff(monkeypatch):
     assert session.get_cookie("SG_SS", _result()[1]) == _TOKEN
 
 
+def test_the_handoff_names_the_shell_as_a_browser_writes_it(monkeypatch):
+    # The script's navigation carried the caller's URL as given (credentials,
+    # host case, a default port, a fragment) as its Referer.
+    import wafer._sync as sync_module
+
+    monkeypatch.setattr(sync_module, "solve_searchguard", lambda *_: _result())
+    monkeypatch.setattr(sync_module.time, "sleep", lambda *_: None)
+    shell = (
+        '<noscript><meta content="0;url=/httpservice/retry/enablejs"></noscript>'
+        '<script>var g="knitsail";</script>'
+        '<script>var challenge_version=1;document.cookie="SG_SS=x";</script>'
+    )
+    session, client = make_sync_session(
+        [MockResponse(200, body=shell), MockResponse(200, body="results")],
+        use_cookie_jar=True,
+        max_retries=0,
+        max_rotations=0,
+    )
+    session.get("https://WWW.Google.com:443/search?q=knits#top")
+    assert client.request_log[1][2]["headers"]["Referer"] == (
+        "https://www.google.com/search?q=knits"
+    )
+
+
 def test_async_request_replays_searchguard_handoff(monkeypatch):
     import wafer._async as async_module
 

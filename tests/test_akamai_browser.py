@@ -129,6 +129,9 @@ _REFUSAL = (
 _SPLASH = (
     Path(__file__).parent / "fixtures" / "ebay_splash_challenge_2026-11-03.html"
 ).read_text()
+_CAPTCHA = (
+    Path(__file__).parent / "fixtures" / "ebay_splash_captcha_2026-12-11.html"
+).read_text()
 
 
 class _Clock:
@@ -192,6 +195,23 @@ class TestRefusalDocument:
 
         page.reload.side_effect = reload
         assert _run_refusal(page, documents, timeout_ms=30_000) is False
+
+    def test_ebays_captcha_page_ends_the_wait(self):
+        # Akamai let the browser through, to eBay's captcha page, which does
+        # not move by itself: polled as a challenge of Akamai's, it would run
+        # out the budget and end the solve refused. The session's retry meets
+        # the captcha and gives it its own solve.
+        documents = [("u", 403)]
+        page = _page([_REFUSAL])
+
+        def reload(**kwargs):
+            documents.extend([("u", 307), ("c", 200)])
+            page.evaluate.side_effect = lambda expression: json.dumps(
+                [len(_CAPTCHA), _CAPTCHA[:10000]]
+            )
+
+        page.reload.side_effect = reload
+        assert _run_refusal(page, documents, timeout_ms=30_000) is True
 
     def test_a_refusal_that_survives_the_retry_ends_quickly(self):
         # homedepot.com's refusal polled the whole 142s budget.

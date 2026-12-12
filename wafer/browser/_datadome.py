@@ -53,13 +53,41 @@ def _is_hard_block(dd_frame) -> bool:
     return False
 
 
+# What Patchright raises from is_visible while the frame's document is being
+# replaced under the check (see _visible_now).
+_FRAME_CHANGING = ("expected boolean, got object", "Frame was detached")
+
+
+def _visible_now(locator) -> bool:
+    """Whether *locator*'s element is shown at this moment.
+
+    False while the frame's document is being replaced. When its first query
+    finds no element, Patchright 1.64's ``is_visible`` searches again by
+    another route, which answers null once the frame has lost that document,
+    and the driver's own result check rejects the null as "value: expected
+    boolean, got object"; an iframe replaced outright raises "Frame was
+    detached". On loopback a DataDome-like frame reloading every 20 ms drew
+    the first on 127 of 255 checks and one navigating every 30 ms on 45 of
+    488, with or without wafer's driver preload, and never while the button
+    was there (2026-12-10). No element was found to show either way, and the
+    next round looks again. Any other error is raised.
+    """
+    try:
+        # is_visible does not wait; the timeout only bounds a stuck call.
+        return locator.is_visible(timeout=1000) is True
+    except Exception as exc:
+        if any(marker in str(exc) for marker in _FRAME_CHANGING):
+            return False
+        raise
+
+
 def _try_click_confirm(solver, page, dd_frame, state) -> bool:
     """Click the DataDome confirm button if visible."""
     try:
         btn = dd_frame.locator(
             "button.captcha_display_button_submit"
         )
-        if btn.is_visible(timeout=1000):
+        if _visible_now(btn):
             box = btn.bounding_box(timeout=2000)
             if box:
                 target_x = box["x"] + box["width"] / 2
@@ -85,7 +113,7 @@ def _try_click_confirm(solver, page, dd_frame, state) -> bool:
             else:
                 logger.debug("DD confirm button: no bounding box")
         else:
-            logger.debug("DD confirm button not visible (1s timeout)")
+            logger.debug("DD confirm button not visible")
     except Exception as e:
         logger.debug("DD confirm check error: %s", e)
     return False

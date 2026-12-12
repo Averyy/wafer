@@ -1,7 +1,9 @@
 """Tests for the native-TLS (urllib/OpenSSL) Imperva fallback."""
 
 import gzip
+import os
 import zlib
+from ipaddress import ip_address
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -12,7 +14,12 @@ from wafer._errors import ChallengeDetected
 from wafer._fingerprint import host_user_agent
 from wafer._native_tls import _decompress, sanitize_headers
 
-from .conftest import MockResponse, make_async_session, make_sync_session
+from .conftest import (
+    FETCH_REDIRECT_METHODS,
+    MockResponse,
+    make_async_session,
+    make_sync_session,
+)
 
 # ---------------------------------------------------------------------------
 # Header sanitization
@@ -68,16 +75,82 @@ def test_host_user_agent_shape():
 # ---------------------------------------------------------------------------
 
 
-def test_extract_body_form():
-    body, ct = BaseSession._extract_native_body({"form": {"a": "1", "b": "2"}})
-    assert ct == "application/x-www-form-urlencoded"
-    assert b"a=1" in body and b"b=2" in body
+@pytest.fixture(scope="module")
+def body_recorder():
+    """A loopback HTTP server recording each POST's target and body, and a
+    bare wreq client that sends to it."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import wreq.blocking
+
+    seen: list = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            seen.append(
+                (self.path, self.headers.get("Content-Type"), self.rfile.read(size))
+            )
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/p"
+    yield wreq.blocking.Client(no_proxy=True), url, seen
+    server.shutdown()
+    server.server_close()
 
 
-def test_extract_body_json():
-    body, ct = BaseSession._extract_native_body({"json": {"a": 1}})
-    assert ct == "application/json"
-    assert body == b'{"a": 1}'
+_PARAMS = [
+    ("b", True), ("n", 7), ("big", 2**64), ("f", 1.5), ("small", 1e-5),
+    ("tiny", 2.5e-8), ("large", 1e16), ("nan", float("nan")), ("s", "a b~*é&="),
+]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"json": {"a": 1, "l": [True, None, 1e-5, 2.5e-8, 1e16, -0.0, 2**64],
+                  "s": "é \x00\x7f\"\\/", "nan": float("nan"), "t": (1, 2)}},
+        {"form": _PARAMS},
+        {"query": _PARAMS},
+        {"form": {"n": None}},
+        {"json": {1: "int key"}},
+        # body= takes containers too: form-shaped ones form-encoded, any
+        # other JSON, neither with a Content-Type.
+        {"body": {"a": 1, "b": True}},
+        {"body": [1, {"x": 2.5e-8}]},
+    ],
+    ids=[
+        "json", "form", "query", "form-none", "json-int-key", "body-form",
+        "body-json",
+    ],
+)
+def test_native_bodies_are_wreqs_bytes(body_recorder, kwargs):
+    # The native transport and a browser replay write the body (and query)
+    # wreq sent for the same request: Python's json and urlencode wrote
+    # '{"a": 1}' and 'b=True', where wreq writes '{"a":1}' and 'b=true'.
+    # What wreq refuses, they refuse too.
+    client, url, seen = body_recorder
+    seen.clear()
+    try:
+        client.post(url, **kwargs)
+    except TypeError:
+        with pytest.raises(TypeError):
+            BaseSession._extract_native_body(kwargs)
+        return
+    target, content_type, body = seen[0]
+    assert BaseSession._extract_native_body(kwargs) == (
+        body if body or content_type else None,
+        content_type,
+    )
+    native_url = BaseSession._url_with_query(url, kwargs.get("query"))
+    assert native_url[len(url) - 2:] == target
 
 
 def test_extract_body_raw_str_and_bytes():
@@ -262,6 +335,55 @@ def test_a_per_request_proxy_goes_through_wreq_even_on_a_sticky_host():
     session._native_tls = FakeNativeTransport([JSON_OK])
 
     resp = session.get(URL, headers=HDRS, proxy=Proxy.all("http://127.0.0.1:9"))
+
+    assert resp.status_code == 200
+    assert session._native_tls.calls == []
+    assert client.request_count == 1
+
+
+def wreq_only_options():
+    """A value for each per-request wreq option that no transport but wreq
+    applies, by name."""
+    import datetime
+
+    import wreq
+    import wreq.redirect
+
+    return {
+        "interface": "lo0",
+        "local_address": ip_address("127.0.0.1"),
+        "local_addresses": (ip_address("127.0.0.1"), None),
+        "multipart": wreq.Multipart(wreq.Part("field", "value")),
+        "read_timeout": datetime.timedelta(seconds=5),
+        "emulation": wreq.Profile.Chrome140,
+        "version": wreq.Version.HTTP_11,
+        "orig_headers": ["User-Agent"],
+        "default_headers": False,
+        "redirect": wreq.redirect.Policy.none(),
+        "cookie_provider": wreq.Jar(),
+        "gzip": False,
+        "brotli": False,
+        "deflate": False,
+        "zstd": False,
+    }
+
+
+@pytest.mark.parametrize("name", [*wreq_only_options(), "stream"])
+def test_options_urllib_cannot_apply_go_through_wreq_on_a_sticky_host(name):
+    # The native transport dropped them: a bound request left from the
+    # default address, a multipart= upload arrived as an empty POST, a
+    # streamed body= (it needs the length) failed every native retry, and
+    # the HTTP version, redirect policy, emulation, header order, cookie jar
+    # and encodings asked for were never applied.
+    if name == "stream":
+        option = {"body": iter([b"a", b"b"])}
+    else:
+        option = {name: wreq_only_options()[name]}
+    session, client = make_sync_session([MockResponse(200, body="ok")])
+    session._native_tls_domains.add("api2.realtor.ca")
+    session._native_tls = FakeNativeTransport([JSON_OK])
+
+    resp = session.post(URL, headers=HDRS, **option)
 
     assert resp.status_code == 200
     assert session._native_tls.calls == []
@@ -540,29 +662,78 @@ def test_sync_native_wafer_timeout_propagates():
 def test_native_redirect_chain_bounded_by_total_timeout():
     """The transport's ``timeout`` bounds the WHOLE redirect chain: a
     redirecting tarpit must raise WaferTimeout once the budget is spent,
-    not run max_redirects hops at the full timeout each."""
-    import time as _time
-
-    from wafer import WaferTimeout
+    not run max_redirects hops at the full timeout each. Each hop takes
+    0.05 s of a fake clock."""
+    from wafer import WaferTimeout, _native_tls
     from wafer._native_tls import NativeTLSTransport
 
     transport = NativeTLSTransport()
+    now = [100.0]
     hop_timeouts = []
 
     def fake_send(method, url, headers, body, timeout, max_size):
         hop_timeouts.append(timeout)
-        _time.sleep(0.05)
+        now[0] += 0.05
         return 302, {"location": "https://example.com/next"}, b"", []
 
     transport._send = fake_send
-    with pytest.raises(WaferTimeout):
-        transport.request(
-            "GET", "https://example.com/", {}, timeout=0.12
-        )
-    # The budget allowed ~3 hops, well under the 11-hop redirect cap,
-    # and each hop saw a strictly shrinking share of the budget.
-    assert len(hop_timeouts) < 11
-    assert hop_timeouts == sorted(hop_timeouts, reverse=True)
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    with patch.object(_native_tls, "time", clock), pytest.raises(WaferTimeout):
+        transport.request("GET", "https://example.com/", {}, timeout=0.12)
+    # Three hops fit, well under the 11-hop redirect cap, each with what
+    # the ones before it left.
+    assert hop_timeouts == pytest.approx([0.12, 0.07, 0.02])
+
+
+def test_native_never_follows_a_redirect_off_http():
+    """wreq refuses a hop to another scheme (BadScheme). The OpenSSL
+    transport sent it as plain HTTP, Authorization and all, past the proxy,
+    which has no slot for the scheme."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from wafer import ConnectionFailed
+    from wafer._native_tls import NativeTLSTransport
+
+    target = socket.create_server(("127.0.0.1", 0))
+    reached = []
+
+    def accept():
+        try:
+            conn, _ = target.accept()
+        except OSError:
+            return
+        with conn:
+            reached.append(conn.recv(4096))
+
+    threading.Thread(target=accept, daemon=True).start()
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"ws://127.0.0.1:{target.getsockname()[1]}/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    origin = ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(ConnectionFailed):
+            NativeTLSTransport().request(
+                "GET",
+                f"http://127.0.0.1:{origin.server_address[1]}/",
+                {"Authorization": "Bearer t"},
+                timeout=5,
+            )
+    finally:
+        origin.shutdown()
+        origin.server_close()
+        target.close()
+    assert reached == []
 
 
 def test_sync_native_multi_set_cookie_preserved():
@@ -640,6 +811,7 @@ def test_native_transport_returns_individual_set_cookies():
         assert {c.name for c in t._jar} == {"reese84", "incap_ses_1"}
     finally:
         srv.shutdown()
+        srv.server_close()
         thread.join(timeout=5)
 
 
@@ -957,7 +1129,364 @@ def test_browser_replay_descriptor():
     assert r["method"] == "POST"
     assert r["body"] == "Area=Ottawa"
     assert r["content_type"] == "application/x-www-form-urlencoded"
-    # POST json.
+    # POST json, as wreq wrote it.
     r = session._browser_replay("POST", {"json": {"a": 1}})
     assert r["content_type"] == "application/json"
-    assert r["body"] == '{"a": 1}'
+    assert r["body"] == '{"a":1}'
+    # A streamed body= was used up sending it: it cannot be remade.
+    r = session._browser_replay("POST", {"body": iter([b"a", b"b"])})
+    assert r["body_unavailable"] and r["body"] is None and r["body_b64"] is None
+
+
+# ---------------------------------------------------------------------------
+# Environment proxies
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tunnel():
+    """A loopback origin and an HTTP proxy in front of it: CONNECT tunnels,
+    an absolute-form request is forwarded. Yields the two ports and the
+    lists of proxy requests (CONNECT targets and absolute URLs) and origin
+    requests."""
+    import http.client
+    import select
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    connects: list[str] = []
+    origin_hits: list[str] = []
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            origin_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "8")
+            self.end_headers()
+            self.wfile.write(b'{"ok":1}')
+
+        def log_message(self, *args):
+            pass
+
+    class Connect(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            connects.append(self.path)
+            host, port = self.path.rsplit(":", 1)
+            upstream = socket.create_connection((host, int(port)))
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            pair = [self.connection, upstream]
+            done = False
+            while not done:
+                ready, _, _ = select.select(pair, [], [], 5)
+                if not ready:
+                    break
+                for sock in ready:
+                    data = sock.recv(65536)
+                    if not data:
+                        done = True
+                        break
+                    other = upstream if sock is self.connection else self.connection
+                    other.sendall(data)
+            upstream.close()
+
+        def do_GET(self):
+            connects.append(self.path)
+            target = urlsplit(self.path)
+            upstream = http.client.HTTPConnection(target.hostname, target.port)
+            upstream.request("GET", target.path or "/")
+            answer = upstream.getresponse()
+            body = answer.read()
+            self.send_response(answer.status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            upstream.close()
+
+        def log_message(self, *args):
+            pass
+
+    servers = [
+        ThreadingHTTPServer(("127.0.0.1", 0), Origin),
+        ThreadingHTTPServer(("127.0.0.1", 0), Connect),
+    ]
+    for srv in servers:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield (
+            servers[0].server_address[1],
+            servers[1].server_address[1],
+            connects,
+            origin_hits,
+        )
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+@pytest.mark.parametrize("bypassed", [False, True])
+def test_a_native_host_follows_the_environment_proxy(tunnel, monkeypatch, bypassed):
+    # wreq sends this host through HTTP_PROXY; the native transport went
+    # direct, from the address the proxy was hiding.
+    from wafer import SyncSession
+
+    origin_port, proxy_port, connects, origin_hits = tunnel
+    for name in [n for n in os.environ if "proxy" in n.lower()]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
+    if bypassed:
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    session = SyncSession(max_retries=0)
+    session._native_tls_domains.add("127.0.0.1")
+
+    resp = session.get(f"http://127.0.0.1:{origin_port}/api")
+
+    assert resp.status_code == 200
+    assert origin_hits == ["/api"]
+    # A plain-http URL goes to the proxy in absolute form, as wreq sends it.
+    assert connects == ([] if bypassed else [f"http://127.0.0.1:{origin_port}/api"])
+
+
+@pytest.fixture
+def recording_proxy():
+    """An HTTP proxy on loopback that records each request head verbatim and
+    answers it itself; a CONNECT is answered and the tunnel closed. Yields
+    the port and the list of heads."""
+    import socket
+    import threading
+
+    heads: list[str] = []
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def serve(conn):
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+            head = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+            heads.append(head)
+            if head.startswith("CONNECT "):
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    def accept():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        yield server.getsockname()[1], heads
+    finally:
+        server.close()
+
+
+def test_an_ipv6_host_keeps_its_brackets_in_the_host_header():
+    # The native transport sent "Host: ::1:<port>", which names no host.
+    import socket
+    import threading
+
+    from wafer._native_tls import NativeTLSTransport
+
+    server = socket.create_server(("::1", 0), family=socket.AF_INET6)
+    port = server.getsockname()[1]
+    heads: list[bytes] = []
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(65536)
+            heads.append(buf)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        NativeTLSTransport().request("GET", f"http://[::1]:{port}/x", {}, timeout=5)
+    finally:
+        server.close()
+    assert f"\r\nHost: [::1]:{port}\r\n".encode() in heads[0]
+
+
+@pytest.mark.parametrize(
+    "url", ["http://plain.test:8080/a?b=1", "https://capture.test/a"]
+)
+def test_native_reaches_an_http_proxy_as_wreq_does(recording_proxy, url):
+    # wreq sends a plain-http URL to an HTTP proxy in absolute form with the
+    # proxy's credentials last; the native transport tunnelled it with
+    # CONNECT. An https URL is a CONNECT on both, Host first (wreq 0.13 on
+    # loopback, 2026-12-10).
+    import wreq
+    import wreq.blocking
+
+    from wafer._native_tls import NativeTLSTransport
+
+    port, heads = recording_proxy
+    proxy = f"http://us%40r:p%3Ass@127.0.0.1:{port}"
+    for send in (
+        lambda: wreq.blocking.Client(proxies=[wreq.Proxy.all(proxy)]).get(url),
+        lambda: NativeTLSTransport(proxy_url=proxy).request(
+            "GET", url, {"Accept": "*/*"}, timeout=5
+        ),
+    ):
+        try:
+            send()
+        except Exception:
+            # The https tunnel closes before any TLS: only its CONNECT counts.
+            assert url.startswith("https:")
+
+    wreq_head, native_head = heads
+    if url.startswith("https:"):
+        assert native_head == wreq_head
+    else:
+        # The request line and the credentials; the rest is each transport's
+        # own header set.
+        assert native_head.split("\r\n")[0] == wreq_head.split("\r\n")[0]
+        assert native_head.split("\r\n")[-1] == wreq_head.split("\r\n")[-1]
+        assert wreq_head.endswith("proxy-authorization: Basic dXNAcjpwOnNz")
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://bücher.test/a", "http://bücher.test/a?b=1", "https://straße.test/a"],
+)
+def test_an_idn_host_reaches_the_proxy_as_wreq_names_it(recording_proxy, url):
+    # wreq names an IDN host in punycode on the CONNECT line, the Host header
+    # and the absolute-form request line, ß and all (UTS 46: straße.test is
+    # xn--strae-oqa.test, not strasse.test). The native transport sent the
+    # Unicode host as a latin-1 Host header, and failed on an http:// URL.
+    import wreq
+    import wreq.blocking
+
+    from wafer._native_tls import NativeTLSTransport
+
+    port, heads = recording_proxy
+    proxy = f"http://u:p@127.0.0.1:{port}"
+    for send in (
+        lambda: wreq.blocking.Client(proxies=[wreq.Proxy.all(proxy)]).get(url),
+        lambda: NativeTLSTransport(proxy_url=proxy).request(
+            "GET", url, {"Accept": "*/*"}, timeout=5
+        ),
+    ):
+        try:
+            send()
+        except Exception:
+            # The https tunnel closes before any TLS: only its CONNECT counts.
+            assert url.startswith("https:")
+
+    wreq_head, native_head = heads
+    assert "xn--" in wreq_head.split("\r\n")[0]
+    if url.startswith("https:"):
+        assert native_head == wreq_head
+    else:
+        native_lines, wreq_lines = native_head.split("\r\n"), wreq_head.split("\r\n")
+        assert native_lines[0] == wreq_lines[0]
+        host = next(line for line in wreq_lines if line.lower().startswith("host:"))
+        assert native_lines[1].lower() == host.lower()
+
+
+@pytest.mark.parametrize("proxied", [False, True])
+@pytest.mark.parametrize("own", [None, "Bearer mine"])
+def test_a_urls_credentials_go_as_wreq_sends_them(recording_proxy, proxied, own):
+    # wreq sends a URL's user:password as Basic credentials, percent-decoded,
+    # unless the request has its own Authorization; the native transport left
+    # them out. Neither puts them in the request line or Host.
+    import wreq
+    import wreq.blocking
+
+    from wafer._native_tls import NativeTLSTransport
+
+    port, heads = recording_proxy
+    host = "plain.test:8080" if proxied else f"127.0.0.1:{port}"
+    url = f"http://us%40r:p%3Ass@{host}/a?b=1"
+    proxy = f"http://127.0.0.1:{port}" if proxied else None
+    headers = {"Accept": "*/*", **({"Authorization": own} if own else {})}
+    route = {"proxies": [wreq.Proxy.all(proxy)]} if proxy else {"no_proxy": True}
+    wreq.blocking.Client(**route).get(url, headers=headers)
+    NativeTLSTransport(proxy_url=proxy).request("GET", url, headers, timeout=5)
+
+    def wire(head):
+        lines = head.split("\r\n")
+        named = [line.split(":", 1) for line in lines[1:]]
+        return (
+            lines[0],
+            [v.strip() for k, v in named if k.lower() == "host"],
+            [v.strip() for k, v in named if k.lower() == "authorization"],
+        )
+
+    wreq_wire, native_wire = (wire(head) for head in heads)
+    assert native_wire == wreq_wire
+    assert wreq_wire[2] == [own or "Basic dXNAcjpwOnNz"]
+
+
+@pytest.mark.parametrize("method, status, then", FETCH_REDIRECT_METHODS)
+def test_native_redirects_change_the_method_as_fetch_does(method, status, then):
+    # The native transport made every method but GET and HEAD a GET on a 301
+    # or 302, dropping the body of a PUT, DELETE or PATCH a 301 moved.
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from wafer._native_tls import NativeTLSTransport
+
+    seen = []
+
+    class Origin(BaseHTTPRequestHandler):
+        def _answer(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            seen.append((self.command, self.path, self.rfile.read(length)))
+            self.send_response(status if self.path == "/old" else 200)
+            if self.path == "/old":
+                self.send_header("Location", "/new")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _answer
+
+        def log_message(self, *args):
+            pass
+
+    origin = ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
+    try:
+        NativeTLSTransport().request(
+            method,
+            f"http://127.0.0.1:{origin.server_address[1]}/old",
+            {"Content-Type": "text/plain"},
+            body=b"x",
+            timeout=5,
+        )
+    finally:
+        origin.shutdown()
+        origin.server_close()
+    assert seen == [
+        (method, "/old", b"x"),
+        (then, "/new", b"x" if then == method else b""),
+    ]
+
+
+def test_a_cookie_earned_at_a_url_with_credentials_is_the_hosts(recording_proxy):
+    # The jar read the host of http://user:pw@host/ as "user:pw@host": a
+    # cookie the host holds (a browser-earned token included) never went to
+    # such a URL, and one it set there went nowhere else.
+    from wafer._native_tls import NativeTLSTransport
+
+    port, heads = recording_proxy
+    transport = NativeTLSTransport()
+    transport.add_cookies(
+        [{"name": "seeded", "value": "1", "domain": "127.0.0.1", "secure": False}]
+    )
+    transport.request("GET", f"http://user:pw@127.0.0.1:{port}/a", {}, timeout=5)
+
+    assert "\r\nCookie: seeded=1" in heads[0]

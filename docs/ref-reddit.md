@@ -386,6 +386,14 @@ bootstrap (`attempts`, `successes`, `last_outcome`, `last_status`,
 `has_cookie_evidence`) and the app route (`app_reads`, `app_token_mints`,
 `app_fallbacks`, `app_last_outcome`, `app_last_status`).
 
+Outcome labels: `last_outcome` is one of "established",
+"verification_status", "verification_too_large", "verification_encoding",
+"verification_structure", "submission_status", "cookie_evidence",
+"transport", "client_rotated"; `last_browser_outcome` one of "established",
+"failed", "no_time_budget", "unavailable", "interrupted";
+`app_last_outcome` one of "served", "refused", "token", "gate",
+"unauthorized", "ratelimit", "transport", "redirect".
+
 ## Live verification
 
 For contributors checking the solvers against live Reddit; not a usage rule

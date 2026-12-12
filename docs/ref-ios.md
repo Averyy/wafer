@@ -50,6 +50,25 @@ the device. The profile defaults to a direct top-level navigation
 (`Sec-Fetch-Site: none`) and wafer's normal referer/embed logic supplies
 context-specific headers.
 
+## Plain http
+
+To an `http://` URL that is not loopback the profile sends what the iOS
+Simulator's Safari 26.5 sent to a LAN address on 2026-12-10, over HTTP/1.1: no
+`Sec-Fetch-*`, `Accept-Encoding: gzip, deflate`, `Upgrade-Insecure-Requests: 1`,
+`Priority: u=0, i`, `Host` first and `Connection: keep-alive` last, with
+`Upgrade-Insecure-Requests` before `Accept` on its GET navigations (typed, from
+a page, redirect target; the form POST puts `Accept` first), and the form
+POST's `Origin` (the page's). Its favicon (`Priority: u=3, i`) is the order
+wafer gives its same-origin embed fetch. The orders are in
+`docs/ref-sec-fetch.md` ("Secure contexts only"); wafer's requests matched
+them name for name. Only the headers were taken from the Simulator: its UA
+(`Version/26.5`) is not this profile's, and its TLS was not measured (the
+Simulator uses the host's stack). Loopback, 307 hops, other embed requests,
+Akamai's verify XHR and the proxy's `Proxy-Connection` follow macOS WebKit
+26.6.2 (2026-12-11), since iOS was not measured there. Over https a form POST
+and its 307/308 hops carry `Origin` as on macOS, and an https server that
+answers only HTTP/1.1 gets `Host` first.
+
 ## Runtime identity
 
 `session.fingerprint_envelope()` reports:

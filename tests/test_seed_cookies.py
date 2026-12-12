@@ -18,7 +18,7 @@ import pytest
 
 from wafer import AsyncSession, SyncSession
 from wafer._brave import BRAVE_COOKIES
-from wafer._cookies import is_waf_cookie
+from wafer._cookies import WAF_COOKIE_PREFIXES, is_waf_cookie
 from wafer._solvers import POW_COOKIE_NAME
 from wafer.browser import BrowserSolver, CapturedResponse, SolveResult
 from wafer.browser._solver import _seed_context_cookies
@@ -173,6 +173,7 @@ class TestSeedSelection:
             "x5sec=caller; Domain=.shop.test; Path=/",
             "__uzma=caller; Domain=.shop.test; Path=/",
             "KP_UIDz=caller; Domain=.shop.test; Path=/",
+            "_fs_ch_st_FSBmUei20MqUiJb9=caller; Domain=.shop.test; Path=/",
         ],
     )
     def test_waf_cookies_are_never_seeded(self, raw):
@@ -487,6 +488,24 @@ class TestSolverEntryPointsForwardCookies:
 # ---------------------------------------------------------------------------
 
 
+# The imported package's, so a run against an installed wheel scans it too.
+_HANDLERS = Path(_seed_context_cookies.__code__.co_filename).resolve().parent
+
+
+def _is_name_read(node) -> bool:
+    """``c["name"]`` or ``c.get("name")``."""
+    if isinstance(node, ast.Subscript):
+        return isinstance(node.slice, ast.Constant) and node.slice.value == "name"
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "name"
+    )
+
+
 def _handler_cookie_names() -> set[str]:
     """Cookie names a browser handler compares against, read from its source.
 
@@ -495,26 +514,13 @@ def _handler_cookie_names() -> set[str]:
     name fails here until the name is listed in ``WAF_COOKIE_NAMES``.
     """
 
-    def is_name_read(node) -> bool:
-        if isinstance(node, ast.Subscript):
-            return isinstance(node.slice, ast.Constant) and node.slice.value == "name"
-        return (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and node.args[0].value == "name"
-        )
-
     names: set[str] = set()
-    root = Path(__file__).resolve().parent.parent / "wafer" / "browser"
-    for path in root.glob("*.py"):
+    for path in _HANDLERS.glob("*.py"):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare):
                 sides = [node.left, *node.comparators]
-                if any(is_name_read(side) for side in sides):
+                if any(_is_name_read(side) for side in sides):
                     names.update(
                         side.value
                         for side in sides
@@ -543,13 +549,71 @@ def _handler_cookie_names() -> set[str]:
     return names
 
 
+def _handler_cookie_prefixes() -> set[str]:
+    """Cookie-name prefixes a browser handler matches with ``startswith``.
+
+    On a name read, on a variable called ``name``, or on the variable of a
+    comprehension over ``names``; the prefix a string, a tuple of them or a
+    module-level string constant. A handler that starts matching a new prefix
+    fails here until a ``WAF_COOKIE_PREFIXES`` entry covers it.
+    """
+
+    prefixes: set[str] = set()
+    for path in _HANDLERS.glob("*.py"):
+        tree = ast.parse(path.read_text())
+        constants = {
+            target.id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        name_variables = {"name"} | {
+            loop.target.id
+            for loop in ast.walk(tree)
+            if isinstance(loop, ast.comprehension)
+            and isinstance(loop.target, ast.Name)
+            and isinstance(loop.iter, ast.Name)
+            and "name" in loop.iter.id
+        }
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "startswith"
+                and node.args
+            ):
+                continue
+            receiver = node.func.value
+            if not (
+                _is_name_read(receiver)
+                or isinstance(receiver, ast.Name) and receiver.id in name_variables
+            ):
+                continue
+            arg = node.args[0]
+            for value in arg.elts if isinstance(arg, ast.Tuple) else [arg]:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    prefixes.add(value.value)
+                elif isinstance(value, ast.Name) and value.id in constants:
+                    prefixes.add(constants[value.id])
+    return prefixes
+
+
 class TestWafCookieList:
     def test_every_cookie_a_handler_polls_is_listed(self):
         names = _handler_cookie_names()
+        prefixes = _handler_cookie_prefixes()
         # The scan must see the handlers it guards, or it proves nothing.
         assert {"cf_clearance", "aws-waf-token", "datadome", "_abck",
                 "_px3", "_pxhd", "reese84", "x5sec"} <= names
+        assert {"cf_chl", "incap_ses_", "_fs_ch_cp_"} <= prefixes
         assert sorted(n for n in names if not is_waf_cookie(n)) == []
+        # Every name a prefix matches, not only the prefix itself.
+        assert sorted(
+            p for p in prefixes if not p.startswith(WAF_COOKIE_PREFIXES)
+        ) == []
 
     def test_wafer_gate_and_brave_tokens_are_listed(self):
         assert all(is_waf_cookie(name) for name in BRAVE_COOKIES)

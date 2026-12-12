@@ -15,11 +15,13 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from dataclasses import replace
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from html import unescape
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
+import wreq.exceptions
 from wreq import CertStore, Emulation, Method
 
 from wafer import _psl
@@ -49,13 +51,25 @@ from wafer._fingerprint import (
     emulation_major_version,
     emulation_user_agent,
     family_headers,
+    firefox_navigation_order,
     presented_chrome_version,
+    safari_http1_order,
+    safari_https_drops,
+    safari_https_hop,
+    safari_https_order,
+    safari_sync_xhr_order,
     wreq_emulation,
 )
 from wafer._ios import IOSSafariIdentity
 from wafer._kasada import get_session as get_kasada_session  # noqa: F401
 from wafer._opera_mini import OperaMiniIdentity
 from wafer._profiles import Profile
+from wafer._proxy import (
+    UNKNOWN,
+    EnvProxies,
+    proxy_read_alike,
+    wreq_resolves_for_proxy,
+)
 from wafer._ratelimit import RateLimiter
 from wafer._reddit_app import (
     REDDIT_APP_API_HOST,
@@ -99,7 +113,13 @@ from wafer._tmd import (
     find_tmd_punish_target,
     is_tmd_host,
 )
-from wafer._urls import valid_browser_url
+from wafer._urls import (
+    ascii_host,
+    is_potentially_trustworthy,
+    split_userinfo,
+    url_for_log,
+    valid_browser_url,
+)
 
 logger = logging.getLogger("wafer")
 
@@ -152,6 +172,27 @@ _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization
 _PER_REQUEST_SESSION_HEADERS = _CREDENTIAL_HEADERS | {"referer"}
 _FETCH_SITE_RANK = {"same-origin": 0, "same-site": 1, "cross-site": 2}
 
+# Names WebKit writes on a request itself, never the page's own: a Safari
+# fetch() carrying any other name goes in an order of its own
+# (BaseSession._safari_fetch_with_own_headers).
+_SAFARI_OWN_NAMES = frozenset({
+    "host", "accept", "accept-encoding", "accept-language", "user-agent",
+    "referer", "origin", "content-type", "content-length", "priority",
+    "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
+    "upgrade-insecure-requests", "x-requested-with", "cookie", "connection",
+})
+
+
+@dataclass(frozen=True)
+class _RequestProxy:
+    """A request's own ``proxy=``: what wreq is given, and its URL when the
+    caller passed one (a ``wreq.Proxy`` cannot be read back). wafer's own
+    follow-up requests for the request leave through it too."""
+
+    wreq: Any = field(repr=False)
+    # Kept out of repr: a proxy URL can carry credentials.
+    url: str | None = field(repr=False)
+
 
 def _credential_kwarg_headers(kwargs: dict) -> dict[str, str]:
     """The headers wreq makes of ``auth=``, ``bearer_auth=``, ``basic_auth=``
@@ -174,6 +215,374 @@ def _credential_kwarg_headers(kwargs: dict) -> dict[str, str]:
             else "; ".join(f"{k}={v}" for k, v in cookies.items())
         )
     return headers
+
+
+def _headers_over(base: dict[str, str], over) -> dict[str, str]:
+    """*base* with *over* laid on it, names matched case-insensitively: a
+    name in both keeps *base*'s slot and takes *over*'s spelling and value,
+    and the rest of *over* follows in its order. ``update`` kept both
+    spellings of a name, and both went out (native TLS)."""
+    if not over:
+        return dict(base)
+    spelled = {name.lower(): name for name in over}
+    out = {}
+    for name, value in base.items():
+        own = spelled.get(name.lower())
+        if own is None:
+            out[name] = value
+        else:
+            out[own] = over[own]
+    for name, value in over.items():
+        if name not in out:
+            out[name] = value
+    return out
+
+
+# The options wreq writes Authorization from, in the order the transports that
+# are not wreq apply them: the last one given wins (_credential_kwarg_headers).
+_AUTHORIZATION_OPTIONS = ("auth", "bearer_auth", "basic_auth")
+
+
+def _one_wreq_authorization(
+    url: str, request_kwargs: dict, own_headers
+) -> tuple[str, dict]:
+    """The URL and options wreq is handed for a request, such that one
+    Authorization goes, chosen as native TLS and Opera Mini choose it: the
+    request's own header (*own_headers*, the caller's headers for this hop;
+    an empty one keeps Authorization off the wire, as ``""`` does any
+    header), else a credential option (``basic_auth=`` over ``bearer_auth=``
+    over ``auth=``; an empty ``auth=`` or ``bearer_auth=`` is none), else the
+    session's header, else the URL's userinfo. wreq sent every one it was
+    given, in that slot, and an empty option as ``""`` or ``"Bearer "``
+    (wreq 0.13.0 and 0.13.1, loopback, 2026-12-11). Only the losers are left
+    out, so the one that goes keeps its slot on the wire. *request_kwargs*
+    is not changed: it can be the request's own kwargs, which every later
+    hop reuses."""
+    own = any(name.lower() == "authorization" for name in own_headers or ())
+    given = [name for name in _AUTHORIZATION_OPTIONS if request_kwargs.get(name)]
+    winner = None if own else (given[-1] if given else None)
+    losers = [
+        name
+        for name in _AUTHORIZATION_OPTIONS
+        if name != winner and request_kwargs.get(name) is not None
+    ]
+    headers = request_kwargs.get("headers") or {}
+    # Without a header of the request's own, an Authorization in the headers
+    # is the session's, which an option outranks.
+    session_loses = winner is not None and any(
+        name.lower() == "authorization" for name in headers
+    )
+    if losers or session_loses:
+        request_kwargs = {k: v for k, v in request_kwargs.items() if k not in losers}
+        if session_loses:
+            request_kwargs["headers"] = {
+                k: v for k, v in headers.items() if k.lower() != "authorization"
+            }
+    if (
+        own
+        or winner is not None
+        or any(name.lower() == "authorization" for name in headers)
+    ):
+        url = _without_userinfo(url)
+    return url, request_kwargs
+
+
+def _with_authorization_slot(headers, value: str | None):
+    """*headers* to build a request's header set and order from: with an
+    ``Authorization`` of *value* when wreq writes it itself (see
+    ``BaseSession._wreq_written_authorization``), so that it is ordered and
+    spelled as a header of the request's own; else *headers* as they are."""
+    if value is None:
+        return headers
+    return {**(headers or {}), "Authorization": value}
+
+
+def _without_authorization_slot(headers: dict, value: str | None) -> dict:
+    """*headers* as built, without the ``Authorization`` that
+    ``_with_authorization_slot`` added: wreq writes its value itself (from
+    the option or the URL), as sensitive (HPACK never-indexed on HTTP/2),
+    in the slot and spelling the order now gives it."""
+    if value is None:
+        return headers
+    return {k: v for k, v in headers.items() if k.lower() != "authorization"}
+
+
+def _without_userinfo(url: str) -> str:
+    """*url* with nothing between its ``scheme://`` and the last ``@`` of
+    its authority; anything else unchanged, byte for byte."""
+    if "@" not in url:
+        return url
+    scheme_end = url.find("://")
+    if scheme_end <= 0:
+        return url
+    start = scheme_end + 3
+    end = len(url)
+    for mark in "/?#":
+        index = url.find(mark, start)
+        if index != -1:
+            end = min(end, index)
+    at = url.rfind("@", start, end)
+    return url if at == -1 else url[:start] + url[at + 1 :]
+
+
+def _caller_cookie_jar(
+    url: str, request_kwargs: dict, http1_only: bool = False
+) -> tuple[dict, bool]:
+    """*request_kwargs* with the caller's cookies handed to wreq in a jar of
+    their own when they would go as more than one ``Cookie`` value (a
+    ``Cookie`` header and ``cookies=``, or several ``cookies=``) or as a
+    lone value of several cookies (a ``Cookie`` header, the request's or the
+    session's, or a ``cookies=`` string), and whether they were. wreq wrote
+    each value as its own ``Cookie`` line over HTTP/1.1 and its own field
+    over HTTP/2, where
+    Chrome sends one line and one field per cookie (Chrome 159, loopback,
+    2026-12-11), as wreq writes a jar's. The pairs keep their order
+    (native TLS sends the same line). wreq stores the response's
+    ``Set-Cookie`` in the jar it used, so a caller handed True must store
+    them in the session's (``_store_set_cookies``). Left as they are with
+    the caller's own ``cookie_provider=`` or ``redirect=`` (wreq would
+    follow with that jar), or a pair a jar cannot hold as written: no name
+    or ``=``, a name given twice, a control character. A profile that
+    speaks only HTTP/1.1 (*http1_only*, Dart) gets several values as one
+    ``Cookie`` header instead, in that header's slot, where wreq would put
+    a jar's after ``Host``, and a lone header as it is."""
+    if "cookie_provider" in request_kwargs or "redirect" in request_kwargs:
+        return request_kwargs, False
+    headers = request_kwargs.get("headers") or {}
+    values = [v for k, v in headers.items() if k.lower() == "cookie" and v]
+    cookies = request_kwargs.get("cookies")
+    if isinstance(cookies, str):
+        values += [cookies] if cookies else []
+    elif cookies:
+        values += [f"{name}={value}" for name, value in cookies.items()]
+    lone = len(values) == 1
+    if len(values) < 2 and not (lone and not http1_only):
+        return request_kwargs, False
+    pairs: list[tuple[str, str]] = []
+    for value in values:
+        for piece in value.split(";"):
+            piece = piece.strip(" \t")
+            if not piece:
+                continue
+            name, eq, rest = piece.partition("=")
+            if not eq or not name.strip(" \t") or any(n == name for n, _ in pairs):
+                return request_kwargs, False
+            if any(ord(c) < 0x20 and c != "\t" or ord(c) == 0x7F for c in piece):
+                return request_kwargs, False
+            pairs.append((name, rest))
+    if lone and len(pairs) < 2:
+        return request_kwargs, False
+    out = {k: v for k, v in request_kwargs.items() if k != "cookies"}
+    if http1_only:
+        name = next((k for k in headers if k.lower() == "cookie"), "Cookie")
+        out["headers"] = {
+            **{k: v for k, v in headers.items() if k.lower() != "cookie"},
+            name: "; ".join(f"{n}={v}" for n, v in pairs),
+        }
+        return out, False
+    from wreq.cookie import Cookie, Jar
+
+    jar = Jar()
+    for name, value in pairs:
+        jar.add(Cookie(name, value), url)
+    out["headers"] = {k: v for k, v in headers.items() if k.lower() != "cookie"}
+    out["cookie_provider"] = jar
+    return out, True
+
+
+def _store_set_cookies(jar, resp, url: str) -> None:
+    """Store *resp*'s ``Set-Cookie`` in *jar*, the session's, as wreq does
+    for the jar a request goes with (``_caller_cookie_jar``)."""
+    try:
+        raw_cookies = list(resp.headers.get_all("set-cookie"))
+    except Exception:
+        return
+    for raw in raw_cookies:
+        try:
+            jar.add(as_text(raw), url)
+        except Exception:
+            logger.debug("Set-Cookie not stored for %s", url_for_log(url))
+
+
+# The proxy schemes wreq connects through, matched in lowercase only.
+_PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+
+
+def _wreq_proxy_url(proxy: str) -> str:
+    """A ``proxy=`` URL as wreq is handed it, its scheme in lowercase.
+
+    ``wreq.Proxy.all`` accepts a URL with any other scheme, a known one in
+    capitals included (``SOCKS5://``), and wreq then sent every request
+    direct, from the address the proxy was meant to hide (wreq 0.13.0 and
+    0.13.1, loopback, 2026-12-11). Such a scheme raises ValueError, and so
+    does a URL wreq and urllib.parse read as different proxies
+    (``proxy_read_alike``), since every other transport reads it with the
+    latter; no message quotes the URL, which can carry credentials."""
+    scheme, sep, rest = proxy.partition("://")
+    if sep and scheme.lower() not in _PROXY_SCHEMES:
+        raise ValueError(
+            "proxy= must be an http://, https://, socks4://, socks4a://, "
+            "socks5:// or socks5h:// URL"
+        )
+    if not proxy_read_alike(proxy):
+        raise ValueError(
+            "proxy= is not a plain scheme://[user:password@]host:port URL: "
+            "wreq and the other transports would read it as different "
+            "proxies (a backslash, whitespace, a control character, "
+            "non-ASCII, a %-encoded host, or no // after the scheme)"
+        )
+    return f"{scheme.lower()}://{rest}"
+
+
+# The per-request options of _WREQ_REQUEST_KWARGS each transport that is not
+# wreq applies itself. It drops any other one (a source-address binding, a
+# per-request proxy=, version=, redirect=, emulation=, orig_headers=,
+# default_headers=, cookie_provider=, read_timeout=, the encoding flags,
+# multipart=): the request would leave from the default address, over another
+# HTTP version, without the upload. Native TLS and the Reddit app route step
+# aside for such a request and wreq sends it; Opera Mini refuses it.
+# headers= and timeout= are wafer's own (the request loops set both on every
+# attempt) and every transport takes them. On the Reddit app route form= and
+# the credentials send the request to the web path (_reddit_app_target), and
+# json= or a byte body= is its GraphQL payload.
+_NATIVE_TLS_OPTIONS = frozenset(
+    {"headers", "timeout", "json", "form", "query", "body",
+     "cookies", "auth", "bearer_auth", "basic_auth"}
+)
+_REDDIT_APP_OPTIONS = frozenset(
+    {"headers", "timeout", "json", "form", "body",
+     "cookies", "auth", "bearer_auth", "basic_auth"}
+)
+_OPERA_MINI_OPTIONS = frozenset(
+    {"headers", "timeout", "query", "cookies", "auth", "bearer_auth", "basic_auth"}
+)
+
+
+def _option_not_applied(kwargs: dict, applied: frozenset) -> str | None:
+    """The first per-request wreq option in *kwargs* that a transport which
+    applies only *applied* would drop, or None."""
+    for name, value in kwargs.items():
+        if name in _WREQ_REQUEST_KWARGS and name not in applied and value is not None:
+            return name
+    return None
+
+
+class _StreamedBody:
+    """A caller's iterator ``body=``, handed to the transport as it is and
+    noting whether one has read from it. wreq reads it as it uploads it
+    (Tokio's blocking pool), so an attempt that failed before sending the
+    body left it whole, and one that sent it left it spent: a retry, a
+    rotation or a 307/308 hop then went out with an empty chunked body and
+    the server answered as for one (wreq 0.13.1, loopback, 2026-12-11)."""
+
+    __slots__ = ("_source", "read")
+
+    def __init__(self, source):
+        self._source = source
+        self.read = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.read = True
+        return next(self._source)
+
+
+class _AsyncStreamedBody:
+    """``_StreamedBody`` for an async generator. wreq starts forwarding one
+    on the event loop as soon as it is handed over and closes it after the
+    attempt, so it is read whenever the attempt got that far. It keeps
+    ``asend``, which is how wreq tells one from a plain iterator."""
+
+    __slots__ = ("_source", "read")
+
+    def __init__(self, source):
+        self._source = source
+        self.read = False
+
+    def __aiter__(self):
+        return self
+
+    def __anext__(self):
+        self.read = True
+        return self._source.__anext__()
+
+    def asend(self, value):
+        self.read = True
+        return self._source.asend(value)
+
+    def athrow(self, *args):
+        return self._source.athrow(*args)
+
+    def aclose(self):
+        return self._source.aclose()
+
+
+def _watch_streamed_body(kwargs: dict) -> None:
+    """Wrap a stream ``body=`` (an iterator, or an async generator) so the
+    request loop can tell whether a transport has read it
+    (``_streamed_body_read``)."""
+    body = kwargs.get("body")
+    if isinstance(body, (_StreamedBody, _AsyncStreamedBody)):
+        return
+    if isinstance(body, Iterator):
+        kwargs["body"] = _StreamedBody(body)
+    elif not isinstance(body, (str, bytes, bytearray, dict, list, tuple)) and hasattr(
+        body, "asend"
+    ):
+        kwargs["body"] = _AsyncStreamedBody(body)
+
+
+def _streamed_body_read(kwargs: dict) -> bool:
+    """Whether the request's stream ``body=`` was read by an attempt: sending
+    the request again would send what is left of it (nothing), and the
+    server would answer as for an empty upload. The request loops then end
+    the request where they would have sent it again, as when its retries
+    are spent (``RetryState``)."""
+    body = kwargs.get("body")
+    return isinstance(body, (_StreamedBody, _AsyncStreamedBody)) and body.read
+
+
+# Why the request loops never send a read stream body= again. Every path
+# that sends the request again checks first, so this is a last guard.
+_SPENT_BODY_REASON = (
+    "its streamed body= was read by an earlier attempt and cannot be sent "
+    "again (pass bytes to allow that)"
+)
+
+
+def _reddit_app_declined_option(kwargs: dict) -> str | None:
+    """The first per-request option the Reddit app route does not apply
+    (see ``_REDDIT_APP_OPTIONS``), or None."""
+    return _option_not_applied(kwargs, _REDDIT_APP_OPTIONS)
+
+
+def _reddit_gql_payload_body(kwargs: dict) -> bool:
+    """Whether a GraphQL POST's body is one the Reddit app route sends: no
+    ``form=``, and a ``body=`` (if any) of text or bytes. wreq sends a dict or
+    pairs ``body=`` as a form and streams an iterator; the app route's
+    payload writer raised TypeError for either. Such a request goes out on
+    the web path as asked, as a ``form=`` one does."""
+    body = kwargs.get("body")
+    return "form" not in kwargs and (
+        body is None or isinstance(body, (str, bytes, bytearray, memoryview))
+    )
+
+
+def _check_opera_mini_options(kwargs: dict) -> None:
+    """Refuse a per-request option Opera Mini's transport (urllib) would
+    drop (see ``_OPERA_MINI_OPTIONS``). It has no wreq to step aside for,
+    and the caller would believe the request bound, proxied or carrying a
+    body it never had."""
+    name = _option_not_applied(kwargs, _OPERA_MINI_OPTIONS)
+    if name == "proxy":
+        raise ValueError(
+            "Opera Mini does not take a per-request proxy=; set the "
+            "session's proxy="
+        )
+    if name is not None:
+        raise ValueError(f"Opera Mini does not take {name}=")
 
 
 def _is_page_content_type(content_type: str) -> bool:
@@ -602,6 +1011,17 @@ def _to_method(method: str) -> Method:
         raise ValueError(f"Unknown HTTP method: {method}") from None
 
 
+def _redirect_changes_method(method: str, status: int) -> bool:
+    """Whether following a *status* redirect makes a *method* request a GET
+    with no body, as Fetch (and so every browser) has it: a POST on a 301 or
+    302, and any method but GET and HEAD on a 303. Every other hop keeps its
+    method and body: a PUT a 301 moved is still a PUT."""
+    verb = method.upper()
+    if status in (301, 302):
+        return verb == "POST"
+    return status == 303 and verb not in ("GET", "HEAD")
+
+
 # Ceiling on how long a concurrent caller waits for another thread's chase.
 # The holder's own work is deadline-capped, so this only matters if that
 # thread dies outright.
@@ -664,6 +1084,24 @@ def is_certificate_verify_failure(error: BaseException) -> bool:
     return any(marker in text for marker in _CERT_VERIFY_MARKERS)
 
 
+# What wreq raises for a header it cannot put on the wire (a line break or
+# NUL in a value, a space in a name), measured on wreq 0.13.0 and 0.13.1.
+_UNSENDABLE_HEADER_ERRORS = ("Invalid header value", "Invalid header name")
+
+
+def is_unbuildable_request(error: BaseException) -> bool:
+    """Whether wreq refused to build the request at all: a host with no
+    IDNA form, a scheme it does not speak, a header it cannot send. Nothing
+    was sent, and no retry, rotation or backoff changes the request, so the
+    error is final on its first attempt."""
+
+    if isinstance(error, wreq.exceptions.BuilderError):
+        return True
+    return isinstance(error, RuntimeError) and str(error).startswith(
+        _UNSENDABLE_HEADER_ERRORS
+    )
+
+
 def _load_system_cert_pems() -> bytes | None:
     """Read the system CA certificates as a PEM stack.
 
@@ -705,9 +1143,47 @@ def _load_system_cert_pems() -> bytes | None:
                 return f.read()
         except ImportError:
             pass
+        if platform.system() == "Windows":
+            return _windows_root_pems()
     except Exception:
         logger.debug("Failed to load system certs", exc_info=True)
     return None
+
+
+# What a Windows store marks a certificate trusted for: TLS server auth.
+_SERVER_AUTH_OID = "1.3.6.1.5.5.7.3.1"
+
+
+def _windows_root_pems() -> bytes | None:
+    """The Windows ROOT store as a PEM stack: each certificate trusted for
+    server authentication, less any the Disallowed store lists.
+
+    Without it (Windows with no certifi) wafer had no stack, so
+    ``_without_distrusted_roots`` had nothing to filter: native TLS and Opera
+    Mini took Python's default context, which reads this store unfiltered,
+    and wreq its bundled roots, which still hold emSign ECC Root CA - G3 on
+    0.13.0. Read as Python's ``load_default_certs`` reads it
+    (``ssl.enum_certificates``), but the ROOT store only: the CA store holds
+    intermediates, and one there would be a trust anchor the root filter
+    cannot see (an intermediate under a distrusted root carries its name,
+    not its key). AIA chasing completes a chain an intermediate is missing
+    from. Not measured on a Windows machine; the tests use a fake store."""
+    import ssl
+
+    enum = getattr(ssl, "enum_certificates", None)
+    if enum is None:
+        return None
+    disallowed = {
+        cert for cert, encoding, _trust in enum("Disallowed") if encoding == "x509_asn"
+    }
+    blocks = []
+    for cert, encoding, trust in enum("ROOT"):
+        if encoding != "x509_asn" or cert in disallowed:
+            continue
+        if trust is not True and _SERVER_AUTH_OID not in trust:
+            continue
+        blocks.append(ssl.DER_cert_to_PEM_cert(cert).encode("ascii"))
+    return b"".join(blocks) or None
 
 
 def _cert_store_from_pems(pem_stack: bytes | None) -> CertStore | None:
@@ -731,13 +1207,35 @@ def _cert_store_from_pems(pem_stack: bytes | None) -> CertStore | None:
 # 2026.10.18 and NSS (2026-10-20) dropped it (RUSTSEC-2026-0383). macOS 26.6
 # still ships it in SystemRootCertificates.keychain (2026-12-09), and wreq
 # checks no revocation, so the revoked intermediates would still verify.
-# Windows, where wafer passes no store, gets wreq's bundled roots, which carry
-# it until wreq ships webpki-root-certs >= 1.0.10 and chromium-roots >= 0.1.3.
+# Windows reads certifi's bundle when certifi is installed, else its ROOT store
+# (_windows_root_pems), filtered here like any other. With no stack at all
+# wafer passes no store and wreq uses its bundled roots, which no longer carry
+# it from wreq 0.13.1 (webpki-root-certs 1.0.12 and chromium-roots 0.1.3,
+# wreq-python #679).
+#
+# AAA Certificate Services (Sectigo, SPKI SHA-256 bd153ed7...ecbd6f3): it
+# cross-certified the same compromised emSign ECDSA intermediates on
+# 2025-05-14, certificates valid to 2028 that Sectigo revoked on 2026-10-19,
+# which wreq does not check. Mozilla trusts this root for email only, so
+# Firefox already refuses those chains; macOS 26.6 ships it for TLS, so a
+# chain through one of those cross-certificates verified in wafer (loopback,
+# 2026-12-10). Sectigo's current chains end at USERTrust or its R46/E46 roots,
+# which stay, and a server still sending USERTrust's AAA cross-certificate
+# verifies against the self-signed USERTrust root.
 _DISTRUSTED_ROOT_KEYS = (
     base64.b64decode(
         "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEI6UMuC0S9SjzsbLd4gISgJ45X0lNn8kl"
         "NFl07LsGHOfAcq/ori/hQVSHFKhKsuh8guZbarXcs3XOiwbQhiO/RtWODz8E9Ncc"
         "kn72pWPC9V+OLk+hGBkCKzIKgmR9FpPR"
+    ),
+    base64.b64decode(
+        "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvkCd9G7h6naHHE1FRI6+"
+        "RsiDBp3BKv4YH47kAvrzq11QihYxC5oG0MVwIs1JLVRjzLZuaEYLU+rLTCTAvHJO"
+        "6vEVrvRUmhIKw3qyM2Di2olV8yJY897cz++DhqKMlE+faPKYkEaEJ8d2v+PMNSyL"
+        "XgdkZYLASLCokflhn3YgUKiRx2a163hiA1bwihoT6jGjHqCZ/Tj29icyWG8H9Wu4"
+        "+xQrr7eqzNZjX3OM2gWZqDioyxd4NlGs6Z70eDqNzw/ZQuKYDKsvnw4B3u+fmUnx"
+        "Ld+sdE0bmLVHxeUp0fmQGMdinL6DxyZ7Poolx8DdneY1aBAgnY/Y3tLDhJwNXugv"
+        "yQIDAQAB"
     ),
 )
 _PEM_CERT_RE = re.compile(
@@ -788,7 +1286,8 @@ def _system_ssl_context():
     which reads OpenSSL's own bundle (/etc/ssl/cert.pem on macOS) and so still
     trusted the roots _without_distrusted_roots leaves out. Roots load one at
     a time: a single root OpenSSL refuses must not empty the store. Without a
-    system stack (Windows) it is the default context.
+    system stack (no OS bundle, certifi or Windows ROOT store was readable)
+    it is the default context.
     """
     import ssl
 
@@ -1031,7 +1530,7 @@ def _host_mismatch_note(host: str, names: list[str]) -> str:
 
 
 def _connection_failure_reason(
-    url: str, error: Exception, note: str | None = None
+    url: str, error: Exception, note: str | None = None, *, lookup: bool = True
 ) -> str:
     """Explain a connect failure, naming a sinkholed DNS answer when that is it.
 
@@ -1042,11 +1541,17 @@ def _connection_failure_reason(
     0.0.0.0 surfaces as a refused connection to ``[::]:443`` -- which reads
     like the host is down when the host was never looked up successfully.
     Resolving once here, on the failure path only, tells the two apart.
+    *lookup* False skips it: the request's host was never the local
+    resolver's to look up (a proxy resolves it, or ``resolve=`` pins it),
+    and asking it would hand the name to the resolver the route keeps it
+    from (``BaseSession._resolves_locally``).
     """
 
     reason = str(error)
     if note:
         reason = f"{note}: {reason}"
+    if not lookup:
+        return reason
     host = urlparse(url).hostname
     if not host:
         return reason
@@ -1066,6 +1571,11 @@ def _connection_failure_reason(
     )
 
 
+# Characters IDNA 2003 maps away and UTS 46 (wreq, Chrome) keeps: sharp s
+# (and its capital, which lowercases to it), final sigma, and the joiners.
+_IDNA_DEVIATIONS = frozenset("\u00df\u1e9e\u03c2\u200c\u200d")
+
+
 def _canonical_host(host: str) -> str:
     """Normalize a hostname for resolve-map keys and lookups.
 
@@ -1076,25 +1586,195 @@ def _canonical_host(host: str) -> str:
     case/dot variant -which would fall through to real DNS and reopen the
     SSRF window the pin exists to close.
 
-    IDN hosts are folded to their punycode (IDNA/ToASCII) form, matching what
-    wreq puts on the wire, so a Unicode pin key isn't silently missed either.
-    Already-ASCII hosts (incl. underscore/`xn--` labels the IDNA codec rejects
-    or leaves alone) fall back to the lowercased form -no behavior change.
-
-    Uses Python's stdlib IDNA (IDNA2003), which is weaker than UTS-46 (e.g. it
-    folds `faß` -> `fass`). This is applied to BOTH the pin key and the request
-    URL host, so the two never diverge and the pin can't miss inside wafer (the
-    security-critical property; empirically verified). The only residual is a
-    narrow FUNCTIONAL one: an exotic IDN a UTS-46 caller resolved differently
-    would fail CLOSED here (cert mismatch on the wrong-cased host), never open.
-    A stronger IDNA needs the `idna` PyPI lib; not worth a dep for this.
+    IDN hosts are folded to the punycode form wreq puts on the wire
+    (``_urls.ascii_host``, UTS 46: ``faß.de`` is ``xn--fa-hia.de``, never
+    ``fass.de``), so a Unicode pin key isn't silently missed either. A host
+    with no such form keeps its lowercased spelling, which never equals an
+    ASCII one. This is applied to BOTH the pin key and the request URL host,
+    so the two never diverge and the pin can't miss inside wafer.
     """
-    h = host.strip().rstrip(".").lower()
+    h = host.strip().rstrip(".")
     try:
-        h = h.encode("idna").decode("ascii")
+        return ascii_host(h)
     except (UnicodeError, ValueError):
-        pass  # already-ASCII or un-encodable: keep the lowercased form
-    return h
+        return h.lower()  # un-encodable: keep the lowercased form
+
+
+def _browser_host(host: str) -> str:
+    """*host* as a browser serializes it in a URL or origin: lowercase, an
+    IDN in punycode as Chrome reports and sends it (``_urls.ascii_host``),
+    and a trailing dot kept, since ``example.com.`` is another origin to a
+    browser. A host with no punycode form keeps its lowercased spelling, as
+    in _canonical_host.
+    """
+    try:
+        return ascii_host(host)
+    except (UnicodeError, ValueError):
+        return host.lower()
+
+
+def _without_trailing_dot(url: str) -> str:
+    """*url*, an http(s) URL, with the trailing dot off its host
+    (``https://example.com./x`` is ``https://example.com/x``); anything else
+    unchanged, byte for byte.
+
+    A fully qualified name is the same host. Chrome 159 sends it with the dot
+    in SNI and ``:authority`` and checks the certificate against the name
+    without it (loopback, 2026-12-11). wreq and OpenSSL check the name as
+    given, which no certificate names, and wreq takes SNI, the certificate
+    name and ``:authority`` all from the URL's host, so wafer cannot split
+    them as Chrome does: it requests the host without the dot on every
+    transport, so Host, cookies, and the Referer and Origin it writes from
+    the request's URL name that host too.
+    """
+    if not isinstance(url, str):
+        return url
+    scheme_end = url.find("://")
+    if scheme_end <= 0 or url[:scheme_end].strip().lower() not in ("http", "https"):
+        return url
+    start = scheme_end + 3
+    end = len(url)
+    for mark in "/?#":
+        index = url.find(mark, start)
+        if index != -1:
+            end = min(end, index)
+    userinfo, at, hostport = url[start:end].rpartition("@")
+    if hostport.startswith("["):  # an IPv6 literal has no dot to drop
+        return url
+    host, colon, port = hostport.partition(":")
+    bare = host.rstrip(".")
+    if bare == host or not bare:
+        return url
+    return url[:start] + userinfo + at + bare + colon + port + url[end:]
+
+
+# What Chrome percent-encodes in an http(s) URL's path and query besides
+# controls, space and anything past ASCII (as UTF-8), measured with every
+# printable ASCII character in both (Chrome 159 on loopback, 2026-12-10). An
+# escape already in the URL is kept as written, a malformed one too. Firefox
+# 157 leaves "|" in a path as it is and escapes the same query characters
+# (loopback, 2026-12-10).
+_CHROME_PATH_ESCAPES = frozenset('"<>^`{|}')
+_FIREFOX_PATH_ESCAPES = frozenset('"<>^`{}')
+_CHROME_QUERY_ESCAPES = frozenset("\"'<>")
+_DOT_SEGMENTS = frozenset((".", "%2e"))
+_DOUBLE_DOT_SEGMENTS = frozenset(("..", ".%2e", "%2e.", "%2e%2e"))
+
+
+def _chrome_escape(text: str, escapes: frozenset) -> str:
+    return "".join(
+        "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        if char <= " " or char >= "\x7f" or char in escapes
+        else char
+        for char in text
+    )
+
+
+def _chrome_path(path: str, escapes: frozenset = _CHROME_PATH_ESCAPES) -> str:
+    """*path* with its dot segments resolved (``%2e`` counts as a dot) and
+    escaped as Chrome writes it (or with another browser's *escapes*)."""
+    segments = path.split("/")[1:] if path.startswith("/") else path.split("/")
+    out: list[str] = []
+    for index, segment in enumerate(segments):
+        last = index == len(segments) - 1
+        lowered = segment.lower()
+        if lowered in _DOUBLE_DOT_SEGMENTS:
+            if out:
+                out.pop()
+            if last:
+                out.append("")
+        elif lowered in _DOT_SEGMENTS:
+            if last:
+                out.append("")
+        else:
+            out.append(_chrome_escape(segment, escapes))
+    return "/" + "/".join(out)
+
+
+def _request_target(
+    path: str, query: str | None, path_escapes: frozenset = _CHROME_PATH_ESCAPES
+) -> str:
+    """The origin-form request target a browser sends for *path* and *query*
+    (None when the URL has no ``?`` at all): dot segments resolved, and what
+    the browser escapes percent-encoded, anything past ASCII as UTF-8.
+
+    wreq writes a path as it is given: ``/crème?q=é`` went out as raw UTF-8
+    bytes and ``/a/../b`` unresolved, where Chrome and Firefox send
+    ``/cr%C3%A8me?q=%C3%A9`` and ``/b`` (wreq 0.13, Chrome 159, Firefox 157,
+    loopback, 2026-12-10).
+    """
+    target = _chrome_path(path or "/", path_escapes)
+    if query is not None:
+        target += "?" + _chrome_escape(query, _CHROME_QUERY_ESCAPES)
+    return target
+
+
+def _browser_wire_url(url: str, path_escapes: frozenset = _CHROME_PATH_ESCAPES) -> str:
+    """*url*, an http(s) URL, with its path and query as a browser requests
+    them (``_request_target``); scheme, credentials and port as given, the
+    host too but for a trailing dot (``_without_trailing_dot``), no
+    fragment. Anything else is returned unchanged."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return url
+    query = parts.query if "?" in url.split("#", 1)[0] else None
+    return _without_trailing_dot(f"{parts.scheme}://{parts.netloc}") + (
+        _request_target(parts.path, query, path_escapes)
+    )
+
+
+def _ascii_wire_url(url: str, path_escapes: frozenset = _CHROME_PATH_ESCAPES) -> str:
+    """``_browser_wire_url`` with an IDN host in the ASCII form wreq connects
+    to (``ascii_host``), for a transport that is not wreq: urllib and
+    http.client refuse a path past ASCII and encode a Unicode host by IDNA
+    2003, which made straße.test strasse.test. Raises UnicodeError for a host
+    with no such form."""
+    wire = _browser_wire_url(url, path_escapes)
+    parts = urlsplit(wire)
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if hostport.isascii() or hostport.startswith("["):
+        return wire
+    userinfo = parts.netloc[: len(parts.netloc) - len(hostport)]
+    host, colon, port = hostport.partition(":")
+    netloc = userinfo + ascii_host(host) + colon + port
+    return urlunsplit(parts._replace(netloc=netloc))
+
+
+def _chrome_url(
+    url: str, path_escapes: frozenset = _CHROME_PATH_ESCAPES
+) -> str | None:
+    """*url*, an http(s) URL, as Chrome writes it once it navigates there
+    (with Firefox's *path_escapes*, as Firefox does), which is also the
+    Referer a page there gives the next request:
+    the scheme and host lowercase, an IDN in punycode, no default port, dot
+    segments resolved, the path and query percent-encoded as Chrome does, no
+    credentials and no fragment. An empty query keeps its ``?``, as Chrome
+    keeps it (``/x?`` is requested as such, and is not ``/x``). Two spellings
+    of one page compare equal in this form (``/crème/?q=é`` and
+    ``/cr%C3%A8me/?q=%C3%A9``, ``HTTP://`` and ``http://``, ``:80`` and
+    none), and a URL Chrome reported is unchanged by it but for its fragment.
+    None for another scheme, no host, or a port that does not parse.
+    """
+    try:
+        whatwg = _whatwg_url(url)
+        parts = urlsplit(whatwg)
+        port = parts.port
+    except (TypeError, ValueError, AttributeError):
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = _browser_host(parts.hostname)
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None or port == {"http": 80, "https": 443}[scheme] else (
+        f"{host}:{port}"
+    )
+    query = parts.query if "?" in whatwg.split("#", 1)[0] else None
+    return f"{scheme}://{netloc}" + _request_target(parts.path, query, path_escapes)
 
 
 def _canonicalize_url_host(url: str) -> str:
@@ -1171,15 +1851,168 @@ def _check_request_url(url) -> None:
     """Refuse a request URL that does not parse at all (an unclosed ``[``
     host): no transport can send it, and every step that reads its host used
     to raise its own bare ValueError. A URL that parses but has a port out of
-    range goes to the transport, which refuses it (ConnectionFailed)."""
+    range, or one that is not a number, raises ConnectionFailed before
+    anything is sent: wreq sends ``https://h:99999/`` to h:443 (wreq 0.13.0
+    and 0.13.1), where Chrome refuses the URL."""
     try:
-        urlsplit(url)
+        parts = urlsplit(url)
     except (TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"{url!r} is not a URL ({exc})") from None
+    try:
+        parts.port  # noqa: B018 - raises for a malformed port
+    except ValueError as exc:
+        from wafer._errors import ConnectionFailed
+
+        raise ConnectionFailed(url, f"the URL's port is not usable: {exc}") from None
+
+
+# What request() takes: wafer's own options, and the per-request options of
+# wreq 0.13.1 (``Request`` in wreq/wreq.py), which it hands on. wreq 0.13.1+
+# raises TypeError for any other name (0.13.0 dropped it silently: data= sent
+# an empty body). Checking here refuses one on every route alike before
+# anything is sent, the native-TLS and Opera Mini ones that never reach wreq
+# and the Reddit app one that sends options of its own included; wreq's
+# TypeError reached the retry loop as a network error and came out as
+# ConnectionFailed.
+_WAFER_REQUEST_KWARGS = frozenset(
+    {"headers", "params", "timeout", "attempt_timeout", "max_response_size", "proxy"}
+)
+_WREQ_REQUEST_KWARGS = frozenset(
+    {
+        "json", "form", "query", "headers", "timeout", "read_timeout", "cookies",
+        "auth", "bearer_auth", "basic_auth", "emulation", "proxy",
+        "local_address", "local_addresses", "interface", "version",
+        "orig_headers", "default_headers", "redirect", "cookie_provider",
+        "gzip", "brotli", "deflate", "zstd", "body", "multipart",
+    }
+)
+
+
+def _check_request_kwargs(kwargs) -> None:
+    """Refuse a request keyword neither wafer nor wreq takes, ``headers=``
+    that are no mapping of str to str, a credential option of a type wreq
+    refuses (``_check_credential_kwargs``), a ``local_address`` that is no IP
+    address and a ``max_response_size`` that is no byte count."""
+    for name in kwargs:
+        if name not in _WAFER_REQUEST_KWARGS and name not in _WREQ_REQUEST_KWARGS:
+            hint = " (the raw body is body=)" if name == "data" else ""
+            raise TypeError(
+                f"request() got an unexpected keyword argument {name!r}{hint}"
+            )
+    _check_headers(kwargs.get("headers"))
+    _check_credential_kwargs(kwargs)
+    _check_local_address(kwargs.get("local_address"))
+    _check_max_response_size(kwargs.get("max_response_size"))
+
+
+def _check_headers(headers) -> None:
+    """Raise TypeError for ``headers=`` (session or request) that is not
+    None or a mapping of str to str, before anything is sent. wreq takes
+    only str names and values; a list of pairs or a str raised
+    AttributeError or ValueError from inside wafer, and a None value went
+    out over native TLS again and again until the timeout. No name or value
+    is quoted: headers carry credentials."""
+    if headers is None:
+        return
+    if not isinstance(headers, Mapping):
+        raise TypeError(
+            "headers= takes a mapping of str to str (a dict), not "
+            f"{type(headers).__name__}"
+        )
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            bad = value if isinstance(name, str) else name
+            raise TypeError(
+                f"headers= names and values must be str, not {type(bad).__name__}"
+            )
+
+
+def _check_local_address(value) -> None:
+    """Raise for a ``local_address`` wreq cannot bind to, before anything is
+    sent: TypeError for a type other than str, ``ipaddress.IPv4Address`` and
+    ``IPv6Address``, ValueError for a str that is no IP address. wreq reads
+    any other object with str(), and its "invalid IP address syntax" was
+    retried and raised as ConnectionFailed (wreq 0.13.0 and 0.13.1)."""
+    if value is None:
+        return
+    from ipaddress import IPv4Address, IPv6Address, ip_address
+
+    if isinstance(value, (IPv4Address, IPv6Address)):
+        return
+    if not isinstance(value, str):
+        raise TypeError(
+            "local_address= takes an IP address (str or ipaddress), not "
+            f"{type(value).__name__}"
+        )
+    try:
+        ip_address(value)
+    except ValueError:
+        raise ValueError("local_address= is not an IP address") from None
+
+
+def _check_max_response_size(value) -> None:
+    """Raise for a ``max_response_size`` that is not None or a whole number
+    of bytes: TypeError for another type (a bool included), ValueError for a
+    negative one. ``"5000"`` was sent and raised TypeError on the answer,
+    and the native-TLS route sent the request again until the timeout."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            "max_response_size= takes an int (bytes) or None, not "
+            f"{type(value).__name__}"
+        )
+    if value < 0:
+        raise ValueError("max_response_size= must not be negative")
+
+
+def _check_credential_kwargs(kwargs) -> None:
+    """Raise TypeError for ``auth=``, ``bearer_auth=``, ``basic_auth=`` or
+    ``cookies=`` of a type wreq refuses, before anything is sent: the
+    transports that are not wreq (native TLS, Opera Mini) wrote them as
+    headers anyway (``auth=("u", "p")`` as ``Authorization: ('u', 'p')``,
+    ``basic_auth="up"`` as ``Basic dTpw``), and a ``basic_auth`` tuple of
+    the wrong length reached wreq's ValueError and the retry loop. wreq
+    0.13.0 and 0.13.1 take a str for the first two, a ``(user, password)``
+    tuple of str (the password may be None) and a str or a dict of str to
+    str for cookies (loopback, 2026-12-11)."""
+    for name in ("auth", "bearer_auth"):
+        value = kwargs.get(name)
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"{name}= takes a str, not {type(value).__name__}")
+    basic = kwargs.get("basic_auth")
+    if basic is not None and not (
+        isinstance(basic, tuple)
+        and len(basic) == 2
+        and isinstance(basic[0], str)
+        and (basic[1] is None or isinstance(basic[1], str))
+    ):
+        raise TypeError(
+            "basic_auth= takes a (user, password) tuple of str (the password "
+            f"may be None), not {type(basic).__name__}"
+        )
+    cookies = kwargs.get("cookies")
+    if cookies is not None and not (
+        isinstance(cookies, str)
+        or (
+            isinstance(cookies, dict)
+            and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in cookies.items()
+            )
+        )
+    ):
+        raise TypeError(
+            "cookies= takes a str or a dict of str to str, not "
+            f"{type(cookies).__name__}"
+        )
 
 
 class BaseSession:
     """Shared logic for sync and async sessions. No I/O."""
+
+    # Why the browser solver could not be put on the environment's proxy, or
+    # None (see _align_browser_solver).
+    _browser_route_mismatch: str | None = None
 
     def __init__(
         self,
@@ -1215,6 +2048,8 @@ class BaseSession:
         # behavior byte-identical to before. Enforced via Content-Length
         # short-circuit + streamed early-abort in the request loop; a
         # per-request ``max_response_size=`` overrides this session value.
+        _check_max_response_size(max_response_size)
+        _check_headers(headers)
         self.max_response_size = max_response_size
         self._om_identity = (
             OperaMiniIdentity() if profile is Profile.OPERA_MINI else None
@@ -1408,7 +2243,7 @@ class BaseSession:
         # AsyncSession: one token mint at a time (created on first use).
         self._reddit_app_mint_lock = None
 
-        # Referer chain tracking: last URL fetched per hostname
+        # Referer chain tracking: last page fetched or rendered per hostname
         self._last_url: dict[str, str] = {}
         # Every host a request was answered from, pages or not (host-only
         # cookie attribution); _last_url holds only pages, for the Referer.
@@ -1531,15 +2366,33 @@ class BaseSession:
 
         # Proxy
         self._proxy = None
-        self._proxy_url = proxy  # raw URL, for the native-TLS transport
+        if isinstance(proxy, str) and proxy:
+            proxy = _wreq_proxy_url(proxy)
+        self._proxy_url = proxy  # the URL, for the transports that are not wreq
         if proxy:
             from wreq import Proxy
 
-            self._proxy = Proxy.all(proxy)
+            try:
+                self._proxy = Proxy.all(proxy)
+            except Exception:
+                # wreq's message quotes the URL, credentials and all.
+                raise ValueError("proxy= is not a valid proxy URL") from None
+        # The environment's proxies, read once: every transport of the
+        # session (each wreq client, rotations and the Reddit app's included,
+        # native TLS, the AIA chase, Opera Mini and the browser solver, which
+        # is put on its route now) leaves by this one reading for the
+        # session's life. Reading it again at a rotation moved wreq onto a
+        # proxy the browser and the app clients never took (2026-12-11).
+        self._env_proxies = (
+            EnvProxies() if proxy or self._resolve else EnvProxies.from_environ()
+        )
         if self._om_identity is not None:
             # Opera Mini goes out over urllib, not wreq; it gets the same
-            # proxy and pins (and refuses a proxy urllib cannot reach).
-            self._om_identity.use_transport(proxy, self._resolve)
+            # proxy, environment proxies and pins (and refuses a proxy urllib
+            # cannot reach).
+            self._om_identity.use_transport(
+                proxy, self._resolve, self._env_proxies
+            )
 
         # Optional browser solver for JS challenges. The session closes
         # a solver only if it created the solver itself (_owns_solver);
@@ -1548,6 +2401,7 @@ class BaseSession:
         # solver creates one and sets _owns_solver.
         self._browser_solver = browser_solver
         self._owns_solver = False
+        self._browser_route_mismatch = None
         if profile is Profile.IOS_SAFARI and (
             browser_solver is not None or solve_origin is not None
         ):
@@ -1561,7 +2415,7 @@ class BaseSession:
             # session; the proxy alignment can configure a shared solver, so
             # it runs once nothing else can refuse.
             self._align_preflight_browser_identity()
-            self._align_browser_proxy(proxy)
+            self._align_browser_solver()
 
         # Per-session origin page for the AUTO-SOLVE browser path. When the
         # session's request URL is a JSON/XHR API that can't be top-navigated
@@ -1628,24 +2482,105 @@ class BaseSession:
                 self.timeout,
             )
 
-    def _align_browser_proxy(self, proxy: str | None) -> None:
+    def _browser_egress(self):
+        """The proxy the browser solver must use: the session's ``proxy=``,
+        else the environment's HTTPS proxy, which wreq uses for https URLs
+        (none on a ``resolve=`` session). Chrome reads one proxy for every
+        host, so ``NO_PROXY`` hosts and a different ``HTTP_PROXY`` go through
+        this one too: through a proxy either way, never around it. With no
+        HTTPS proxy, a URL wreq still proxies (an http:// one under
+        ``HTTP_PROXY`` alone) is not loaded at all (``_browser_proxy_refusal``)."""
+        if self._proxy_url:
+            return self._proxy_url
+        if self._resolve:
+            return None
+        return self._env_proxies.https
+
+    def _align_browser_solver(self) -> None:
+        """Put the browser solver on the session's egress
+        (``_align_browser_proxy``).
+
+        A solver that cannot take the environment's HTTPS proxy (one behind
+        an egress guard, one already launched without it, one with another
+        proxy, or a proxy value wafer cannot read) does not refuse the
+        session: the caller never passed that proxy, and the session works
+        without the browser. Instead every browser solve and render of a URL
+        wreq sends by a route the browser does not take is refused
+        (``_browser_proxy_refusal``), never loaded by another one. A
+        mismatch with ``proxy=``, or with a session that goes direct, is the
+        caller's configuration and raises ``ValueError``."""
+        egress = self._browser_egress()
+        try:
+            self._align_browser_proxy(egress)
+        except ValueError as exc:
+            if self._proxy_url or egress is None:
+                raise
+            self._browser_route_mismatch = str(exc)
+            # INFO: a caller building a session per fetch would log this on
+            # every one; each refused solve logs a WARNING with the reason.
+            logger.info(
+                "Browser solves and renders of URLs wreq sends through the "
+                "environment's proxy will be refused: %s",
+                exc,
+            )
+
+    def _browser_route(self):
+        """The proxy URL the solver's pages leave through, None when they
+        connect from this machine (no proxy, or an egress guard), or
+        ``UNKNOWN`` when that cannot be read off the solver."""
+        solver = self._browser_solver
+        proxy = getattr(solver, "proxy_server", None)
+        if proxy is not None:
+            return proxy
+        if getattr(solver, "egress_guard_proxy", None) is not None:
+            return None
+        return UNKNOWN
+
+    def _browser_takes_route(self, route) -> bool:
+        """Whether the browser solver leaves by *route* (a proxy URL, or None
+        for a direct connection), as read by ``_browser_route``."""
+        browser = self._browser_route()
+        if browser is UNKNOWN or route is UNKNOWN:
+            return False
+        if browser is None or route is None:
+            return browser is None and route is None
+        matches = getattr(self._browser_solver, "proxy_matches", None)
+        return matches(route) if callable(matches) else browser == route
+
+    def _align_browser_proxy(self, proxy) -> None:
         """Require the HTTP and browser solve paths to use one egress.
 
         WAF cookies are commonly bound to the source IP. Allowing the wreq
         request through a proxy while Chrome connects directly (or vice versa)
         both leaks the caller's direct IP and guarantees incoherent replay.
+        *proxy* is the session's egress (``_browser_egress``), the
+        environment's included: Chrome reads no environment on macOS and
+        Windows. With none, the solver is told so (``configure_direct``): a
+        solver no session configured follows the environment's proxy (it
+        takes the HTTPS one on macOS and Windows, Linux Chrome reads the
+        variables), and a ``resolve=`` session takes none.
         """
 
         solver = self._browser_solver
         configured = getattr(solver, "proxy_server", None)
         matches = getattr(solver, "proxy_matches", None)
+        source = "proxy=" if self._proxy_url else "the environment's HTTPS proxy"
 
+        if proxy is UNKNOWN:
+            raise ValueError(
+                f"the environment's HTTPS proxy ({self._env_proxies.https_from}) "
+                "is a value wafer cannot read, so browser solves could not be "
+                "kept on it; pass proxy= explicitly"
+            )
         if proxy is None:
             if configured is not None:
                 raise ValueError(
                     "browser_solver uses a proxy but the session does not; "
                     "configure the same proxy= on both paths"
                 )
+            direct = getattr(solver, "configure_direct", None)
+            if callable(direct):
+                direct()
             return
 
         if callable(matches) and matches(proxy):
@@ -1655,25 +2590,261 @@ class BaseSession:
         if configured is None:
             configure = getattr(solver, "configure_proxy", None)
             if callable(configure):
-                configure(proxy)
+                try:
+                    configure(proxy)
+                except ValueError as exc:
+                    # Say where the proxy came from: an environment variable
+                    # the caller never passed to wafer is otherwise a mystery.
+                    raise ValueError(
+                        f"browser_solver cannot use the session's proxy "
+                        f"({source}): {exc}"
+                    ) from None
+                except RuntimeError:
+                    # BrowserSolver takes a proxy only before it launches, and
+                    # never beside an egress guard. A shared solver already
+                    # running direct would solve from the address the proxy
+                    # hides. Neither the proxy URL nor its credentials go in
+                    # the message.
+                    if getattr(solver, "egress_guard_proxy", None) is not None:
+                        raise ValueError(
+                            f"browser_solver has an egress guard, which cannot "
+                            f"be combined with the session's proxy ({source})"
+                        ) from None
+                    raise ValueError(
+                        f"browser_solver has already launched without the "
+                        f"session's proxy ({source}) and cannot take it now; "
+                        "build the solver with that proxy "
+                        "(BrowserSolver(proxy=...))"
+                    ) from None
                 if callable(matches) and not matches(proxy):
-                    raise ValueError("browser_solver did not accept the session proxy")
+                    raise ValueError(
+                        f"browser_solver did not accept the session's proxy ({source})"
+                    )
                 return
 
         raise ValueError(
-            "proxy= and browser_solver= must use the same proxy; the solver "
-            "must expose configure_proxy(proxy), or an identical proxy_server, "
-            "so browser solves cannot bypass the session proxy"
+            f"the session's proxy ({source}) and browser_solver= must be the "
+            "same proxy; the solver must expose configure_proxy(proxy), or an "
+            "identical proxy_server, so browser solves cannot bypass it"
         )
+
+    def _egress_for(self, url: str, request_proxy: "_RequestProxy | None" = None):
+        """The proxy URL a request to *url* leaves through, None for a direct
+        connection, or ``UNKNOWN``: the request's own ``proxy=``, else the
+        session's, else the environment's as wreq applies it. A transport
+        that is not wreq connects through this or not at all."""
+        if request_proxy is not None:
+            return request_proxy.url if request_proxy.url is not None else UNKNOWN
+        if self._proxy_url:
+            return self._proxy_url
+        if self._resolve:
+            # Pinned sessions never take a proxy from the environment.
+            return None
+        return self._env_proxies.for_url(url)
+
+    def _resolves_locally(
+        self, url: str, request_proxy: "_RequestProxy | None" = None
+    ) -> bool:
+        """Whether a request to *url* looks its host up through the local
+        resolver: no proxy on its route (which resolves the target itself, or
+        is told the name) and no ``resolve=`` pin for it."""
+        if self._egress_for(url, request_proxy) is not None:
+            return False
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            return False
+        if not host:
+            return False
+        return not (self._resolve and _canonical_host(host) in self._resolve)
+
+    def _unreadable_proxy_note(
+        self, url: str, request_proxy: "_RequestProxy | None" = None
+    ) -> str | None:
+        """Why a request to *url* is not sent, or None: its scheme's
+        environment proxy is a value wafer cannot read and NO_PROXY does not
+        send its host direct. wreq would be sent to a proxy that refuses every
+        connection (``EnvProxies.wreq_proxy_kwargs``), the same way every
+        time, so the request loops refuse it before the call instead of
+        retrying it with backoff."""
+        if request_proxy is not None or self._proxy_url or self._resolve:
+            return None
+        try:
+            scheme = urlsplit(url).scheme.lower()
+        except ValueError:
+            return None
+        env = self._env_proxies
+        slot = {"http": env.http, "https": env.https}
+        if slot.get(scheme) is not UNKNOWN or env.for_url(url) is None:
+            return None
+        source = env.http_from if scheme == "http" else env.https_from
+        return (
+            f"the environment's proxy for {scheme}:// URLs ({source}) is a value "
+            "wafer cannot read and NO_PROXY does not exempt this host, so the "
+            "request was not sent"
+        )
+
+    def _request_proxy(self, kwargs: dict) -> "_RequestProxy | None":
+        """Read a request's ``proxy=`` and hand wreq a ``wreq.Proxy``.
+
+        A URL string is converted with ``Proxy.all`` (as the session's
+        ``proxy=`` is) and its URL kept, so the follow-ups that are not wreq
+        (the AIA chase, a browser solve) can use it too; a ``wreq.Proxy`` is
+        opaque, so those are skipped for it. Anything else is refused here: a
+        wrong type used to fail inside wreq, be retried as a network error,
+        and surface as ``ConnectionFailed``.
+        """
+        proxy = kwargs.get("proxy")
+        if proxy is None:
+            return None
+        from wreq import Proxy
+
+        if isinstance(proxy, str):
+            proxy = _wreq_proxy_url(proxy)
+            try:
+                request_proxy = _RequestProxy(Proxy.all(proxy), proxy)
+            except Exception:
+                # wreq's message quotes the URL, credentials and all.
+                raise ValueError("proxy= is not a valid proxy URL") from None
+        elif isinstance(proxy, Proxy):
+            request_proxy = _RequestProxy(proxy, None)
+        else:
+            raise TypeError(
+                "proxy= takes a proxy URL string or a wreq.Proxy, "
+                f"not {type(proxy).__name__}"
+            )
+        kwargs["proxy"] = request_proxy.wreq
+        return request_proxy
+
+    def _path_escapes(self) -> frozenset:
+        """What the emulated browser percent-encodes in a URL's path."""
+        if self._wafer_header_kind() == "firefox":
+            return _FIREFOX_PATH_ESCAPES
+        return _CHROME_PATH_ESCAPES
+
+    def _page_url(self, url: str) -> str | None:
+        """*url* as the emulated browser writes a page's URL, and so its
+        Referer (``_chrome_url``); None for one it could not have loaded."""
+        return _chrome_url(url, self._path_escapes())
+
+    def _pinned_url(self, url: str) -> str:
+        """*url* as wreq is handed it, for the session's requests and its own
+        follow-ups: the path and query as the emulated browser requests them
+        (``_browser_wire_url``), and on a ``resolve=`` session the host
+        canonicalized. wreq matches the pins against the URL's host
+        verbatim, so a host spelled in another case, or with a trailing dot,
+        would go to real DNS (see ``_canonicalize_url_host``)."""
+        wire = _browser_wire_url(url, self._path_escapes())
+        return _canonicalize_url_host(wire) if self._resolve else wire
+
+    @staticmethod
+    def _proxy_kwargs(request_proxy: "_RequestProxy | None") -> dict:
+        """The ``proxy=`` a follow-up wreq request is sent with: the
+        request's own, so wreq routes it exactly as it routed the request."""
+        return {} if request_proxy is None else {"proxy": request_proxy.wreq}
+
+    @staticmethod
+    def _paced_timeout(url: str, deadline: float | None) -> dict:
+        """The ``timeout=`` of a request of wafer's own, read after its
+        rate-limit wait (``_paced``), which can spend the budget: what is
+        left of it. Raises ``WaferTimeout`` when nothing is."""
+        if deadline is None:
+            return {}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            from wafer._errors import WaferTimeout
+
+            raise WaferTimeout(url, 0.0)
+        return {"timeout": datetime.timedelta(seconds=remaining)}
+
+    def _record_paced(self, url: str) -> None:
+        """Record a request of wafer's own to *url* with the rate limiter
+        once its response is in, as the request loop records its own."""
+        if self._rate_limiter:
+            from wafer._cookies import extract_domain
+
+            self._rate_limiter.record(extract_domain(url) or url)
+
+    def _browser_proxy_refusal(
+        self, request_proxy: "_RequestProxy | None", targets=()
+    ) -> str | None:
+        """Why the browser solver cannot load *targets* (the URLs it would
+        navigate) for a request with the given ``proxy=``, or None when
+        nothing stands in the way. A solve from any other address shows the
+        origin the address the proxy hides, and earns IP-bound clearance that
+        is then replayed from another IP.
+
+        Without a ``proxy=`` the browser has the session's egress
+        (``_browser_egress``), the environment's HTTPS proxy. With none, a
+        target wreq sends through a proxy anyway (an http:// URL under
+        HTTP_PROXY alone) would be loaded directly, and a shared solver that
+        another session has since put on a proxy would load through it what
+        wreq sends directly. A solver that could not be put on the
+        environment's proxy (``_align_browser_solver``) loads only targets
+        wreq sends by the route it takes itself."""
+        if request_proxy is None:
+            if self._browser_route_mismatch is not None:
+                for target in targets:
+                    if target and not self._browser_takes_route(
+                        self._egress_for(target)
+                    ):
+                        return (
+                            "wreq sends this URL by a route the browser does "
+                            "not take, since the browser could not be put on "
+                            "the environment's proxy: "
+                            f"{self._browser_route_mismatch}"
+                        )
+                return None
+            egress = self._browser_egress()
+            if egress is not None:
+                # The browser must be on that proxy itself, not merely have
+                # been meant to be: one that is not would load the URL from
+                # another address.
+                if self._browser_takes_route(egress):
+                    return None
+                return (
+                    "the browser solver is not on the session's proxy ("
+                    + ("proxy=" if self._proxy_url else "the environment's HTTPS proxy")
+                    + "), so it would load the URL by another route"
+                )
+            for target in targets:
+                if target and self._egress_for(target) is not None:
+                    return (
+                        "the environment's proxy for this URL is not the "
+                        "browser's (Chrome takes HTTPS_PROXY or ALL_PROXY "
+                        "only), and the browser would connect directly"
+                    )
+            if getattr(self._browser_solver, "proxy_server", None) is not None:
+                return (
+                    "the browser solver has a proxy (another session sharing "
+                    "it set one since), and this session sends the URL "
+                    "directly"
+                )
+            return None
+        if request_proxy.url is None:
+            return (
+                "the request's proxy= is a wreq.Proxy, whose URL wafer cannot "
+                "read; pass the proxy URL as a string"
+            )
+        solver = self._browser_solver
+        matches = getattr(solver, "proxy_matches", None)
+        if callable(matches):
+            same = matches(request_proxy.url)
+        else:
+            same = getattr(solver, "proxy_server", None) == request_proxy.url
+        if same:
+            return None
+        return "the request's proxy= is not the browser solver's proxy"
 
     def _ensure_browser_solver(self):
         """Return this session's browser solver, creating one if needed.
 
         Only a render calls this. A solver created here is owned by the
         session (closed on exit); one passed in via ``browser_solver=`` is
-        shared and its lifecycle stays with the caller. The session proxy is
-        applied to a solver we create, so the browser and the transport can
-        never egress from different addresses.
+        shared and its lifecycle stays with the caller. The session's proxy
+        (``proxy=`` or the environment's, see ``_browser_egress``) is applied
+        to a solver we create, so the browser and the transport can never
+        egress from different addresses.
         """
 
         if self._browser_solver is not None:
@@ -1690,7 +2861,7 @@ class BaseSession:
         self._browser_solver = solver
         self._owns_solver = True
         try:
-            self._align_browser_proxy(self._proxy_url)
+            self._align_browser_solver()
         except Exception:
             self._browser_solver = None
             self._owns_solver = False
@@ -1835,27 +3006,22 @@ class BaseSession:
         UA in self.headers; Emulation-based sessions get the UA from wreq,
         which we reconstruct from the current Emulation.
         """
-        # User-supplied headers fully replace an identity profile's defaults,
-        # so consult the actual header set before the identity object. This
-        # also handles ordinary Emulation sessions with an explicit UA.
+        if self._om_identity is not None:
+            # Opera Mini's own transport sends its set; the session's
+            # headers= never reaches it.
+            return self._om_identity.user_agent
+        # A caller's headers= User-Agent (or "", which leaves none) wins. One
+        # that names none keeps the identity's (_under_callers_headers), and
+        # an Emulation session gets the profile's from wreq.
         for k, v in self.headers.items():
             if k.lower() == "user-agent":
                 return v or None
-        if self._user_headers and self._fingerprint is None:
-            # An identity profile's UA lives only in the headers it installs,
-            # so a caller set that replaced them left no UA on the wire. An
-            # Emulation session is different: wreq still supplies the profile
-            # UA (DEFAULT_HEADERS never carried one), so fall through to it
-            # rather than reporting None for every headers= caller.
-            return None
         if self._ios_safari_identity is not None:
             return self._ios_safari_identity.user_agent
         if self._safari_identity is not None:
             return self._safari_identity.user_agent
         if self._dart_identity is not None:
             return self._dart_identity.user_agent
-        if self._om_identity is not None:
-            return self._om_identity.user_agent
         if self._fingerprint is not None:
             # A browser solve pins the solving browser's exact UA (see
             # FingerprintManager.pin_to_browser); it's what's on the wire.
@@ -1981,13 +3147,22 @@ class BaseSession:
                 logger.debug("Failed to drop cookie %s before injection", name)
 
     def _browser_passthrough_response(self, result):
-        """The WaferResponse for the document a browser result captured."""
-        from wafer._response import WaferResponse
+        """The WaferResponse for the document a browser result captured.
 
-        return WaferResponse(
+        Its ``history`` is the redirects the browser followed; the request
+        loop puts its own hops before them."""
+        from wafer._response import HistoryEntry, WaferResponse
+
+        response = WaferResponse(
             status_code=result.response.status,
             headers=result.response.headers,
             url=result.response.url,
+            history=[
+                HistoryEntry(int(status), str(hop_url))
+                for status, hop_url in (
+                    getattr(result.response, "history", None) or ()
+                )
+            ],
             content=result.response.body,
             was_retried=True,
             emulation=self._serving_emulation_repr(),
@@ -1996,6 +3171,11 @@ class BaseSession:
             # "; ", which is lossy for Set-Cookie). Mirrors native-TLS.
             raw_set_cookie=getattr(result.response, "set_cookie", None) or None,
         )
+        page_url = getattr(result.response, "_page_url", None)
+        if isinstance(page_url, str) and page_url:
+            response._page_url = page_url
+        response._another_page = getattr(result.response, "_another_page", None)
+        return response
 
     @staticmethod
     def _cap_browser_body(result, max_size: int | None) -> None:
@@ -2088,6 +3268,11 @@ class BaseSession:
         both levels on the HTTP/2 wire.
         """
         headers = dict(self.headers)
+        identity = (
+            self._safari_identity or self._ios_safari_identity or self._dart_identity
+        )
+        if identity is not None and self._user_headers:
+            headers = self._under_callers_headers(identity.client_headers(), headers)
         if self._fingerprint is not None:
             # After a browser solve, replay the solving browser's exact UA so
             # UA-bound WAF cookies (cf_clearance, ...) validate. wreq derives
@@ -2160,27 +3345,139 @@ class BaseSession:
             # wreq's own header set is off in this mode (_build_client_kwargs),
             # so everything it used to fill in comes from here. Session headers
             # win, and one set to "" is left off (see _wire_client_headers).
-            present = {k.lower() for k in headers}
-            current = self._fingerprint.current
-            if "user-agent" not in present:
-                headers["User-Agent"] = emulation_user_agent(current)
-            fallback = family_headers(emulation_family(current)) or {}
-            if emulation_family(current) == "chrome" and "Accept" in fallback:
-                fallback["Accept"] = chrome_navigation_accept(
-                    self._fingerprint.presented_version
-                )
-            for name in ("Accept", "Accept-Language", "Accept-Encoding"):
-                if name.lower() not in present and name in fallback:
-                    headers[name] = fallback[name]
-            if self._embed == "iframe" and "upgrade-insecure-requests" not in present:
-                headers["Upgrade-Insecure-Requests"] = "1"
-            priority = embed_priority(kind, self._embed)
-            if priority is not None and "priority" not in present:
-                headers["Priority"] = priority
-            if kind == "firefox" and "te" not in present:
-                headers["TE"] = "trailers"
+            self._fill_family_defaults(headers, kind, self._embed)
 
         return headers
+
+    @staticmethod
+    def _under_callers_headers(
+        own: dict[str, str], callers: dict[str, str]
+    ) -> dict[str, str]:
+        """A Safari or Dart identity's client headers when the caller's
+        ``headers=`` replaced its set: theirs, plus the identity's User-Agent
+        and Accept-Encoding where they set none.
+
+        Nothing of wreq's sits beneath these identities, so their set alone
+        went without a User-Agent (a Chrome or Edge session keeps its
+        emulation's) and with wreq's own ``Accept-Encoding:
+        zstd,gzip,deflate,br``, which neither Safari nor Dart sends. The names
+        the identity sends go in its order, the caller's others after them in
+        theirs.
+        """
+        present = {k.lower() for k in callers}
+        missing = [
+            k
+            for k in own
+            if k.lower() in ("user-agent", "accept-encoding")
+            and k.lower() not in present
+        ]
+        if not missing:
+            return callers
+        by_name = {k.lower(): k for k in callers}
+        out = {}
+        for name in own:
+            if name in missing:
+                out[name] = own[name]
+            elif name.lower() in by_name:
+                key = by_name[name.lower()]
+                out[key] = callers[key]
+        for key, value in callers.items():
+            out.setdefault(key, value)
+        return out
+
+    def _add_connection(
+        self, url: str, headers: dict[str, str], kind: str, request_proxy=None
+    ) -> None:
+        """Add the "Connection: keep-alive" Chrome, Firefox and Safari send on
+        every HTTP/1.1 request (in the slot their order gives it,
+        _fingerprint), which wreq never sends, to a request for an http:// URL
+        (always HTTP/1.1). Through an HTTP proxy (the absolute form) Chrome
+        and Edge send "Proxy-Connection: keep-alive" in that slot instead;
+        Firefox keeps Connection (Chrome 159, Firefox 157, loopback,
+        2026-12-10); Apple's network stack, which Safari's requests go
+        through, sends both, Proxy-Connection after Host (CFNetwork
+        3860.700.1 through URLSession, macOS 26.6.2, 2026-12-11; Safari itself
+        was not driven through a proxy).
+
+        To an https URL it goes too, from Chrome, Edge, Firefox and the macOS
+        Safari identity (*kind* "chromium", "firefox" or "safari"), as
+        Connection inside a CONNECT tunnel: an https server that answers
+        only HTTP/1.1 gets it in the browser's slot (``_https_connection``).
+        HTTP/2 drops it with a swap-remove before the ``orig_headers`` sort
+        (docs/ref-wreq.md), which these requests' orders undo: they list
+        every name the request carries. Not from the iOS identity, whose
+        https order was never measured. A Connection or Proxy-Connection the
+        caller or session set, "" too, is kept. *kind*: the request's shape
+        (``_whole_set``). *request_proxy*: the request's own ``proxy=``."""
+        if any(k.lower() in ("connection", "proxy-connection") for k in headers):
+            return
+        try:
+            scheme = urlsplit(url).scheme.lower()
+        except ValueError:
+            return
+        if scheme == "https":
+            if kind in ("chromium", "firefox", "safari"):
+                headers["Connection"] = "keep-alive"
+            return
+        if scheme != "http":
+            return
+        proxied = False
+        if kind in ("chromium", "safari", "ios_safari"):
+            egress = self._egress_for(url, request_proxy)
+            try:
+                proxied = isinstance(egress, str) and urlsplit(
+                    egress
+                ).scheme.lower() in ("http", "https")
+            except ValueError:
+                pass
+        if proxied:
+            headers["Proxy-Connection"] = "keep-alive"
+            if kind == "chromium":
+                return
+        headers["Connection"] = "keep-alive"
+
+    def _https_connection(
+        self, url: str, headers: dict[str, str], kind: str, extra
+    ) -> None:
+        """``_add_connection`` for a Chrome, Edge or Firefox request to an
+        https URL on wreq's client-level set, whose *headers* are only the
+        per-request delta: none when the session's headers or the caller's
+        (*extra*) name a Connection or Proxy-Connection, "" included."""
+        names = {k.lower() for k in (*self._client_headers, *(extra or {}))}
+        if names.isdisjoint(("connection", "proxy-connection")):
+            self._add_connection(url, headers, kind)
+
+    def _fill_family_defaults(
+        self, headers: dict[str, str], kind: str, shape: str | None
+    ) -> None:
+        """Add to *headers* what wreq's own header set supplies and they lack,
+        for a request that goes with that set off (embed mode, plain http,
+        wafer's own script requests).
+
+        *kind* is ``_wafer_header_kind()``; *shape* is the request's: None for
+        a navigation, else an embed mode. A name present under any casing is
+        kept, so a session header set to "" still keeps it off. Fetch Metadata
+        is the request's own and is not filled.
+        """
+        present = {k.lower() for k in headers}
+        current = self._fingerprint.current
+        if "user-agent" not in present:
+            headers["User-Agent"] = emulation_user_agent(current)
+        fallback = family_headers(emulation_family(current)) or {}
+        if emulation_family(current) == "chrome" and "Accept" in fallback:
+            fallback["Accept"] = chrome_navigation_accept(
+                self._fingerprint.presented_version
+            )
+        for name in ("Accept", "Accept-Language", "Accept-Encoding"):
+            if name.lower() not in present and name in fallback:
+                headers[name] = fallback[name]
+        if shape in (None, "iframe") and "upgrade-insecure-requests" not in present:
+            headers["Upgrade-Insecure-Requests"] = "1"
+        priority = "u=0, i" if shape is None else embed_priority(kind, shape)
+        if priority is not None and "priority" not in present:
+            headers["Priority"] = priority
+        if kind == "firefox" and "te" not in present:
+            headers["TE"] = "trailers"
 
     def _desktop_emulation_ua(self) -> str | None:
         """wafer's UA for a desktop Chrome/Edge/Firefox emulation, else None."""
@@ -2217,13 +3514,44 @@ class BaseSession:
         (``_build_headers`` reads it to skip that auto-header) but must not
         reach wreq, which would send it with an empty value. Leaving it out
         removes it from the wire, except for a header wreq's own navigation
-        set supplies outside embed mode, which then keeps wreq's value.
+        set supplies outside embed mode, which then keeps the profile's value
+        (``_envelope_under_callers``).
         """
-        return {
+        wire = {
             k: v
             for k, v in self._client_headers.items()
             if v != "" and k.lower() not in _PER_REQUEST_SESSION_HEADERS
         }
+        for name, value in self._envelope_under_callers().items():
+            if not any(k.lower() == name.lower() for k in wire):
+                wire[name] = value
+        return wire
+
+    def _envelope_under_callers(self) -> dict[str, str]:
+        """wafer's navigation envelope for a Chrome, Edge, Firefox or wreq
+        Safari Emulation session whose caller's ``headers=`` replaced it, else
+        {}: the values a name the caller left out (or set to "") goes with.
+
+        wreq's own set fills those names in outside embed mode, and its
+        values are not the browser's for every profile: Firefox 152's
+        ``Accept-Language: en-US,en;q=0.9`` (Firefox sends ``q=0.5``), and an
+        ``Accept`` without ``image/jxl`` for a Chrome presented as 156 or
+        later (measured 2026-12-11, wreq 0.13.0, plain http).
+        """
+        if (
+            not self._user_headers
+            or self._fingerprint is None
+            or self._embed
+            or self._safari_header_kind() is not None
+        ):
+            return {}
+        family = emulation_family(self._fingerprint.current)
+        envelope = family_headers(family) or {}
+        if family == "chrome" and "Accept" in envelope:
+            envelope["Accept"] = chrome_navigation_accept(
+                self._fingerprint.presented_version
+            )
+        return envelope
 
     def _sub_request_headers(
         self, headers: dict[str, str] | None, drop_credentials: bool
@@ -2281,15 +3609,15 @@ class BaseSession:
     @staticmethod
     def _hint_origin(url: str) -> str | None:
         """Origin key for Accept-CH, or None outside a secure context, where
-        Chrome ignores Accept-CH."""
+        Chrome ignores Accept-CH (and sends no client hints at all)."""
         try:
             parsed = urlparse(url)
             explicit_port = parsed.port
         except ValueError:
             return None
-        host = (parsed.hostname or "").lower().rstrip(".")
-        if parsed.scheme != "https" and host not in ("localhost", "127.0.0.1", "::1"):
+        if not is_potentially_trustworthy(url):
             return None
+        host = (parsed.hostname or "").lower().rstrip(".")
         port = explicit_port or (443 if parsed.scheme == "https" else 80)
         return f"{parsed.scheme}://{host}:{port}"
 
@@ -2339,7 +3667,19 @@ class BaseSession:
         wafer's Safari, iOS Safari and Dart identities already send only
         wafer's headers, and any other Emulation keeps wreq's own.
         """
-        if not self._embed or self._fingerprint is None:
+        return self._wafer_header_kind() if self._embed else None
+
+    def _wafer_header_kind(self) -> str | None:
+        """"chromium" or "firefox" when wafer can send this session's whole
+        header set itself, with wreq's own set off, else None.
+
+        Desktop Chrome, Edge and Firefox emulations, whose request shapes
+        wafer has captured. wafer's Safari, iOS Safari, Dart and Opera Mini
+        identities send only wafer's headers already, and any other Emulation
+        (Opera, wreq's Safari, mobile, OkHttp) keeps wreq's set, whose UA and
+        hints wafer cannot rebuild.
+        """
+        if self._fingerprint is None:
             return None
         if (
             self._dart_identity is not None
@@ -2348,6 +3688,21 @@ class BaseSession:
         ):
             return None
         return embed_header_family(self._fingerprint.current)
+
+    def _safari_header_kind(self) -> str | None:
+        """"safari" (macOS) or "ios_safari" for wafer's own Safari identities
+        (a profile or the rotation ladder's Safari rung), embed mode
+        included, else None.
+
+        Over https the iOS identity's set is its client-level headers and the
+        macOS one's a whole set per request (``_safari_https_headers``); an
+        http:// URL gets Safari's HTTP/1.1 shape (``_safari_http1_headers``).
+        """
+        if self._safari_identity is not None:
+            return "safari"
+        if self._ios_safari_identity is not None:
+            return "ios_safari"
+        return None
 
     def _compute_sec_fetch_site(self, url: str) -> str:
         """Compute Sec-Fetch-Site based on embed_origin vs request URL.
@@ -2393,8 +3748,9 @@ class BaseSession:
             # The request URL itself is not one wreq can send; it fails there
             # with ConnectionFailed, as it does with no Referer at all.
             return "cross-site"
-        origin_host = origin.hostname or ""
-        request_host = request.hostname or ""
+        # As a browser reads both: an IDN named in Unicode is its punycode.
+        origin_host = _browser_host(origin.hostname or "")
+        request_host = _browser_host(request.hostname or "")
 
         # Same origin: same scheme + host + port
         origin_port = origin_port or (443 if origin.scheme == "https" else 80)
@@ -2423,6 +3779,9 @@ class BaseSession:
         method: str = "GET",
         drop_credentials: bool = False,
         chain_fetch_site: str | None = None,
+        *,
+        chain_origin: tuple[str, bool] | None = None,
+        revalidate: bool = False,
     ) -> dict[str, str]:
         """Build per-request headers as a delta over client-level headers.
 
@@ -2449,16 +3808,564 @@ class BaseSession:
             out.update(extra or {})
             return {k: v for k, v in out.items() if v != ""}
 
-        # Use cached client-level headers (refreshed on rotation/rebuild)
-        client_headers = self._client_headers
+        merged = self._merged_headers(
+            url, extra, method, drop_credentials, chain_fetch_site,
+            chain_origin=chain_origin, revalidate=revalidate,
+        )
 
-        # Full merged headers (same logic as before)
-        merged = dict(client_headers)
+        # Return only the delta: headers not already at client level, or with
+        # a different value (e.g. user per-request override). The client-level
+        # comparison is also case-insensitive, so an override that differs
+        # only in casing is not re-sent alongside the client's own copy.
+        # Strip empty-string values (suppression mechanism).
+        # Compared against what is on the wreq client: the session's
+        # credentials are not (see _wire_client_headers), so they always go
+        # per request, where a redirect can leave them out.
+        folded_client = {
+            k.lower(): (k, v) for k, v in self._wire_client_headers().items()
+        }
+        delta = {}
+        for k, v in merged.items():
+            if v == "":
+                continue
+            canonical, existing = folded_client.get(k.lower(), (k, _MISSING))
+            if existing is _MISSING or existing != v:
+                # Emit under the CLIENT's spelling when the header already
+                # exists there, so each name is one field whatever wreq's merge
+                # does. (0.12.3 replaces in any case; older builds sent a
+                # differently-cased copy as a second HTTP/2 field.)
+                delta[canonical] = v
+        return delta
+
+    def _request_headers(
+        self,
+        url: str,
+        extra: dict[str, str] | None = None,
+        method: str = "GET",
+        drop_credentials: bool = False,
+        chain_fetch_site: str | None = None,
+        *,
+        redirected: bool = False,
+        revalidate: bool = False,
+        callers: bool = False,
+        chain_origin: tuple[str, bool] | None = None,
+        request_proxy=None,
+        chain: tuple[str, ...] = (),
+    ) -> tuple[dict[str, str], dict]:
+        """Headers for one request to *url*, and the wreq options they need.
+
+        A browser decides per request URL, and again on every redirect hop,
+        whether it is a secure context (``is_potentially_trustworthy``): only
+        there does it send Fetch Metadata (``Sec-Fetch-*``) and UA Client
+        Hints, and offer br and zstd. wreq's navigation set and wafer's
+        low-entropy hints sit at the client level, where a per-request header
+        cannot remove them, so a URL outside one gets the whole set with
+        wreq's set off: ``Accept-Encoding: gzip, deflate``, Firefox's
+        ``Priority`` but no ``TE``, in the browser's measured order. So does
+        any http:// URL (loopback too), since HTTP/1.1 carries Host first,
+        ``Connection: keep-alive`` and neither Chrome's Priority nor
+        Firefox's TE (``_whole_set``). Only for the shapes wafer can rebuild
+        (``_wafer_header_kind``) and wafer's Safari identities on http://
+        (``_safari_http1_headers``); any other identity is unchanged.
+
+        *redirected*: this request is a hop of a redirect chain, where a
+        Chrome/Edge navigation sends its hints after ``Sec-Fetch-Dest`` (only
+        the order changes, so the usual delta goes with it), and a Safari
+        one to plain http in its typed order. *revalidate*: the chain began
+        with a navigation POST (PUT, ...), whose ``Cache-Control:
+        max-age=0`` Chrome keeps on a hop that a 301/302/303 made a GET
+        (Chrome 159, loopback, 2026-12-10). *callers*: *extra* is the
+        caller's own per-request ``headers=``, so a Fetch Metadata header,
+        client hint or Accept-Encoding in it is sent as given, as one in the
+        session's ``headers=`` always is. The returned options belong to this
+        request alone: never store them in the loop's kwargs, which every
+        later hop and retry reuses. *chain_origin*: see ``_redirect_origin``.
+        *request_proxy*: the request's own ``proxy=`` (``_add_connection``).
+        *chain*: the URLs of this request's redirect chain before *url*, which
+        decide a Safari hop's order over https (``_safari_https_headers``).
+        """
+        kind = self._wafer_header_kind()
+        # A Firefox form POST a 307/308 sent on puts Referer before Origin.
+        firefox_hop = chain_origin is not None and kind == "firefox" and not self._embed
+        try:
+            http1 = urlsplit(url).scheme.lower() == "http"
+        except ValueError:
+            http1 = False
+        safari = self._safari_header_kind() if kind is None else None
+        if safari is not None and http1:
+            return self._safari_http1_headers(
+                url, extra, method, drop_credentials, chain_fetch_site,
+                kind=safari, redirected=redirected, callers=callers,
+                chain_origin=chain_origin, request_proxy=request_proxy,
+            )
+        if safari == "safari":
+            return self._safari_https_headers(
+                url, extra, method, drop_credentials, chain_fetch_site,
+                callers=callers, chain_origin=chain_origin, chain=chain,
+                request_proxy=request_proxy,
+            )
+        # An http:// URL is HTTP/1.1, whose shape wreq's own set cannot give
+        # (_whole_set), so it goes as a whole set even to loopback.
+        if kind is None or (is_potentially_trustworthy(url) and not http1):
+            headers = self._build_headers(
+                url, extra, method, drop_credentials, chain_fetch_site,
+                chain_origin=chain_origin, revalidate=revalidate,
+            )
+            if (
+                (self._fingerprint is None and self._om_identity is None)
+                or self._embed_header_kind() is not None
+            ) and not any(
+                k.lower() == "accept-encoding"
+                for k in (*self._wire_client_headers(), *headers)
+            ):
+                # The caller's "" left the profile's off a client with no wreq
+                # set beneath it (iOS Safari over https, Dart, embed mode),
+                # where wreq writes its own instead.
+                value = self._profile_accept_encoding(url, None)
+                if value:
+                    headers["Accept-Encoding"] = value
+            if kind is not None and not http1:
+                self._https_connection(url, headers, kind, extra)
+            order = None
+            if redirected and self._is_chromium_navigation():
+                order = chromium_navigation_order(hints_after_fetch=True)
+            elif firefox_hop:
+                order = firefox_navigation_order(redirected_post=True)
+            base = order if order is not None else self._client_order()
+            if base is None:
+                return headers, {}
+            client = self._safari_tail(
+                self._with_unlisted(base, self._wire_client_headers())
+            )
+            full = self._safari_tail(self._with_unlisted(client, headers))
+            if order is None and len(full) == len(client):
+                # The client's own order already places every header.
+                return headers, {}
+            return headers, {"orig_headers": full}
+
+        self._validate_browser_request_identity(extra)
+        merged = self._merged_headers(
+            url, extra, method, drop_credentials, chain_fetch_site,
+            chain_origin=chain_origin, revalidate=revalidate,
+        )
+        self._fill_family_defaults(merged, kind, self._embed)
+        if not self._embed and is_potentially_trustworthy(url):
+            # Loopback http: the navigation Fetch Metadata wreq's own set
+            # would have added (_fill_family_defaults leaves it out). One the
+            # Referer or the redirect chain set, or the caller's, stands.
+            for name, value in (
+                ("Sec-Fetch-Site", "none"),
+                ("Sec-Fetch-Mode", "navigate"),
+                ("Sec-Fetch-User", "?1"),
+                ("Sec-Fetch-Dest", "document"),
+            ):
+                self._set_default(merged, name, value)
+        if self._embed:
+            order = embed_header_order(
+                kind,
+                self._embed,
+                hints=is_potentially_trustworthy(url),
+                body=method.upper() not in ("GET", "HEAD")
+                or any(k.lower() == "content-type" and v for k, v in merged.items()),
+            )
+        elif kind == "chromium":
+            order = chromium_navigation_order(hints_after_fetch=redirected)
+        else:
+            order = firefox_navigation_order(redirected_post=firefox_hop)
+        return self._whole_set(
+            url, merged, kind, order, self._callers_names(extra if callers else None),
+            request_proxy,
+        )
+
+    def _safari_http1_headers(
+        self,
+        url: str,
+        extra: dict[str, str] | None,
+        method: str,
+        drop_credentials: bool,
+        chain_fetch_site: str | None,
+        *,
+        kind: str,
+        redirected: bool,
+        callers: bool,
+        chain_origin: tuple[str, bool] | None,
+        request_proxy=None,
+    ) -> tuple[dict[str, str], dict]:
+        """(headers, wreq options) for a request from a Safari identity to an
+        http:// URL, which goes over HTTP/1.1, as a whole set.
+
+        What Safari 26.6.2 (macOS) and 26.5 (iOS) send there, and the WebKit
+        26.6.2 Safari runs on where Safari was not measured
+        (``_fingerprint.safari_http1_order``): ``Accept-Encoding: gzip,
+        deflate`` (loopback too), Fetch Metadata only to loopback, a secure
+        context, ``Upgrade-Insecure-Requests: 1`` on every navigation (a
+        frame's too), ``Priority: u=0, i`` on a navigation and ``u=3, i`` on a
+        fetch() or XHR (embed mode), Host first, the caller's own headers
+        after Safari's, then Cookie and ``Connection: keep-alive``. A form
+        POST also names its page in ``Origin`` (``_add_navigation_origin``).
+        *kind*: ``_safari_header_kind()``; the rest as for
+        ``_request_headers``.
+        """
+        self._validate_browser_request_identity(extra)
+        merged = self._merged_headers(
+            url, extra, method, drop_credentials, chain_fetch_site,
+            chain_origin=chain_origin,
+        )
+        keep = self._callers_names(extra if callers else None)
+        request = self._safari_request(
+            merged, body=method.upper() not in ("GET", "HEAD"),
+            redirected=redirected, chain_origin=chain_origin,
+        )
+        navigation = not request.startswith("fetch")
+        if navigation:
+            self._set_default(merged, "Upgrade-Insecure-Requests", "1")
+        self._replace_unless(
+            merged, "Priority", "u=0, i" if navigation else "u=3, i", keep
+        )
+        self._replace_unless(merged, "Accept-Encoding", "gzip, deflate", keep)
+        order = safari_http1_order(
+            kind, request, secure=is_potentially_trustworthy(url)
+        )
+        return self._whole_set(
+            url, merged, kind, self._before_cookie(order, merged), keep,
+            request_proxy,
+        )
+
+    def _safari_https_headers(
+        self,
+        url: str,
+        extra: dict[str, str] | None,
+        method: str,
+        drop_credentials: bool,
+        chain_fetch_site: str | None,
+        *,
+        callers: bool,
+        chain_origin: tuple[str, bool] | None,
+        chain: tuple[str, ...],
+        request_proxy=None,
+    ) -> tuple[dict[str, str], dict]:
+        """(headers, wreq options) for a request from the macOS Safari
+        identity over https, as a whole set in WebKit 26.6.2's order for its
+        kind (``_fingerprint.safari_https_order``): ``Priority: u=0, i`` on a
+        navigation or frame and ``u=3, i`` on a fetch() or XHR (embed mode),
+        ``Upgrade-Insecure-Requests: 1`` on a navigation whose redirect chain
+        went through plain http (WebKit adds it there and keeps it), what
+        WebKit leaves off a fetch()/XHR redirect hop left off
+        (``_fingerprint.safari_https_drops``), the caller's own headers before
+        Cookie, and ``Connection: keep-alive`` last, which HTTP/1.1 carries
+        and HTTP/2 drops. *chain*: see ``_request_headers``; the rest as
+        there.
+
+        The iOS identity keeps its client-level set over https: WebKit's
+        orders there were measured on macOS only.
+        """
+        self._validate_browser_request_identity(extra)
+        merged = self._merged_headers(
+            url, extra, method, drop_credentials, chain_fetch_site,
+            chain_origin=chain_origin,
+        )
+        keep = self._callers_names(extra if callers else None)
+        body = method.upper() not in ("GET", "HEAD")
+        mode = next(
+            (v for k, v in merged.items() if k.lower() == "sec-fetch-mode" and v),
+            "navigate",
+        ).lower()
+        fetch = self._embed in ("xhr", "xhr-jquery") or mode != "navigate"
+        request = self._safari_https_request(
+            merged, url, body=body, chain=chain, fetch=fetch
+        )
+        if chain and self._embed:
+            self._safari_embed_hop(merged, url, chain, keep)
+        if not fetch and request.startswith("upgraded"):
+            self._set_default(merged, "Upgrade-Insecure-Requests", "1")
+        self._replace_unless(merged, "Priority", "u=3, i" if fetch else "u=0, i", keep)
+        for name in safari_https_drops(request):
+            if name not in keep:
+                for key in [k for k in merged if k.lower() == name]:
+                    del merged[key]
+        self._set_default(merged, "Connection", "keep-alive")
+        referer = any(k.lower() == "referer" and v for k, v in merged.items())
+        order = [*safari_https_order(request, referer=referer), "Connection"]
+        if request.startswith("fetch"):
+            order = self._safari_fetch_with_own_headers(
+                order, merged, request, referer, first=not chain
+            )
+        order = self._before_cookie(order, merged)
+        return self._whole_set(url, merged, "safari", order, keep, request_proxy)
+
+    @staticmethod
+    def _safari_fetch_with_own_headers(
+        order: list[str],
+        merged: dict[str, str],
+        request: str,
+        referer: bool,
+        *,
+        first: bool,
+    ) -> list[str]:
+        """*order* for a Safari fetch() of kind *request* that carries names
+        of its own (a caller's header): WebKit puts them in the slot its
+        jQuery-style XHR gives X-Requested-With, and on a first request sends
+        the rest in that XHR's order too. Measured for X-Custom on a GET, a
+        POST and a redirect hop, and for X-Other, which went after
+        Sec-Fetch-Mode instead: the slot depends on the name (WebKit 26.6.2,
+        WKWebView, 2026-12-11), so a name not measured goes in X-Custom's."""
+        listed = {name.lower() for name in order} | _SAFARI_OWN_NAMES
+        own = [
+            k for k, v in merged.items() if v != "" and k.lower() not in listed
+        ]
+        if not own:
+            return order
+        xhr = safari_https_order("xhr" + request[len("fetch"):], referer=referer)
+        names = [name.lower() for name in xhr]
+        if "x-requested-with" not in names:
+            return order
+        if first:
+            at = names.index("x-requested-with")
+            return [*xhr[:at], *own, *xhr[at + 1:-1], "Cookie", *order[-1:]]
+        before = names[names.index("x-requested-with") - 1]
+        lowered = [name.lower() for name in order]
+        if before not in lowered:
+            return order
+        at = lowered.index(before) + 1
+        return [*order[:at], *own, *order[at:]]
+
+    def _safari_https_request(
+        self,
+        merged: dict[str, str],
+        url: str,
+        *,
+        body: bool,
+        chain: tuple[str, ...],
+        fetch: bool,
+    ) -> str:
+        """The kind of an https request from the macOS Safari identity
+        (``_fingerprint._SAFARI_HTTPS_ORDERS``). *fetch*: an embed fetch() or
+        XHR (jQuery's, with X-Requested-With), or a request the caller marked
+        with its own non-navigation ``Sec-Fetch-Mode``; else a navigation or
+        a frame. *chain*: the URLs of its redirect chain before *url*.
+
+        A first request goes by its Sec-Fetch-Site (a fetch()) and body. A
+        redirect hop goes by how Sec-Fetch-Site moved: the relation of the
+        page (the Referer's, a fetch()'s or frame's ``embed_origin``) to each
+        URL of the chain, the worst so far for a navigation or frame (as
+        ``_chain_fetch_site``), the URL's own for a fetch(). WebKit 26.6.2,
+        fresh WKWebView per chain, 2026-12-11 (docs/ref-sec-fetch.md).
+        """
+        def value(name: str) -> str:
+            return next(
+                (v for k, v in merged.items() if k.lower() == name and v), ""
+            ).lower()
+
+        kind = ("xhr" if value("x-requested-with") else "fetch") if fetch else ""
+        if body and fetch:
+            kind += "-post"
+        if not chain:
+            if fetch:
+                same = value("sec-fetch-site") == "same-origin"
+                return kind if same else kind + "-cross"
+            return "post" if body else "navigate"
+        urls = (*chain, url)
+        if fetch:
+            prev, now = (
+                self._safari_page_relation(merged, u) == "same-origin"
+                for u in urls[-2:]
+            )
+            if prev and now:
+                if body and kind == "fetch-post":
+                    return safari_https_hop(["within"] * len(chain))
+                return kind + "-hop"
+            if prev or now:
+                return kind + ("-hop-out" if prev else "-hop-back")
+            return kind + "-hop-cors"
+        sites = self._safari_chain_sites(merged, urls)
+        events = [
+            "into"
+            if _FETCH_SITE_RANK.get(b, 2) > _FETCH_SITE_RANK.get(a, 2)
+            else "across"
+            if self._url_origin(x) != self._url_origin(y)
+            else "within"
+            for (a, b), (x, y) in zip(zip(sites, sites[1:]), zip(urls, urls[1:]))
+        ]
+        upgraded = any(u.lower().startswith("http:") for u in chain)
+        if body:
+            return "upgraded-hop" if upgraded else safari_https_hop(events)
+        if self._embed == "iframe":
+            if sites[0] == "same-origin":
+                return "redirect"
+            page = self._url_origin(self._embed_origin or "")
+            return "frame-home" if self._url_origin(url) == page else "redirect-into"
+        kind = "upgraded" if upgraded else "redirect"
+        return kind + "-into" if events[-1] == "into" else kind
+
+    def _safari_page_relation(self, merged: dict[str, str], url: str) -> str:
+        """The relation of the page a Safari request comes from to *url*: its
+        ``embed_origin`` in embed mode, else its Referer's origin; ``none``
+        for a request no page made."""
+        if self._embed:
+            return self._compute_sec_fetch_site(url)
+        referer = next(
+            (v for k, v in merged.items() if k.lower() == "referer" and v), None
+        )
+        return self._sec_fetch_relation(referer, url) if referer else "none"
+
+    def _safari_chain_sites(
+        self, merged: dict[str, str], urls: tuple[str, ...]
+    ) -> list[str]:
+        """Sec-Fetch-Site of each request of a navigation's or frame's redirect
+        chain to *urls*: the worst relation of its page to the URLs so far."""
+        sites: list[str] = []
+        for url in urls:
+            site = self._safari_page_relation(merged, url)
+            if sites and _FETCH_SITE_RANK.get(sites[-1], 2) > _FETCH_SITE_RANK.get(
+                site, 2
+            ):
+                site = sites[-1]
+            sites.append(site)
+        return sites
+
+    def _safari_embed_hop(
+        self,
+        merged: dict[str, str],
+        url: str,
+        chain: tuple[str, ...],
+        keep: set[str],
+    ) -> None:
+        """What a redirect hop of a Safari embed request carries that its
+        first request did not (WebKit 26.6.2, WKWebView, 2026-12-11).
+
+        A frame's Sec-Fetch-Site is the chain's worst, as a navigation's (a
+        frame on another origin sent back to the page's is ``cross-site``).
+        A fetch()/XHR that has been at another origin is CORS on every hop:
+        it carries ``Origin``, ``null`` once a hop left an origin other than
+        the page's (Fetch's tainted origin, the page's otherwise). Names the
+        caller set stay theirs.
+        """
+        urls = (*chain, url)
+        if self._embed == "iframe":
+            if "sec-fetch-site" not in keep:
+                key = next((k for k in merged if k.lower() == "sec-fetch-site"), None)
+                merged[key or "Sec-Fetch-Site"] = self._safari_chain_sites(
+                    merged, urls
+                )[-1]
+            return
+        if (
+            not self._embed_origin
+            or "origin" in keep
+            or all(self._safari_page_relation(merged, u) == "same-origin" for u in urls)
+        ):
+            return
+        page = self._url_origin(self._embed_origin or "")
+        tainted = any(
+            self._url_origin(a) != self._url_origin(b) and self._url_origin(a) != page
+            for a, b in zip(urls, urls[1:])
+        )
+        for key in [k for k in merged if k.lower() == "origin"]:
+            del merged[key]
+        merged["Origin"] = "null" if tainted else page
+
+    def _safari_request(
+        self,
+        merged: dict[str, str],
+        *,
+        body: bool,
+        redirected: bool,
+        chain_origin: tuple[str, bool] | None,
+    ) -> str:
+        """The kind of request (``_fingerprint.safari_http1_order``) a Safari
+        session makes with *merged*: an embed fetch()/XHR or frame, a fetch()
+        the caller marked with its own non-navigation ``Sec-Fetch-Mode``, or
+        a navigation. A 307/308 hop that has left its origin (its Origin is
+        tainted, ``_redirect_origin``) is a cross-origin one."""
+        mode = next(
+            (v for k, v in merged.items() if k.lower() == "sec-fetch-mode"),
+            "navigate",
+        ).lower()
+        if self._embed in ("xhr", "xhr-jquery") or mode not in ("navigate", ""):
+            if body:
+                return "fetch-post"
+            site = next(
+                (v for k, v in merged.items() if k.lower() == "sec-fetch-site"), ""
+            )
+            return "fetch" if site.lower() == "same-origin" else "fetch-cross"
+        if self._embed == "iframe":
+            return "post" if body else "iframe"
+        if body:
+            if not redirected:
+                return "post"
+            return "hop-cross" if chain_origin and chain_origin[1] else "hop"
+        if redirected:
+            return "redirect"
+        page = any(k.lower() == "referer" and v for k, v in merged.items())
+        return "page" if page else "typed"
+
+    @staticmethod
+    def _replace_unless(
+        headers: dict[str, str], name: str, value: str, keep: set[str]
+    ) -> None:
+        """Set *name* to *value*, replacing it under any casing, unless it is
+        the caller's own (*keep*, lowercase names)."""
+        if name.lower() in keep:
+            return
+        for key in [k for k in headers if k.lower() == name.lower()]:
+            del headers[key]
+        headers[name] = value
+
+    @staticmethod
+    def _before_cookie(order: list[str], headers: dict[str, str]) -> list[str]:
+        """*order* with the names in *headers* it lacks (the caller's own and
+        any wafer adds) placed before its Cookie, which Safari's network stack
+        writes after every header on the request, as it does Connection."""
+        listed = {name.lower() for name in order}
+        extra = [k for k, v in headers.items() if v != "" and k.lower() not in listed]
+        at = next(
+            (i for i, name in enumerate(order) if name.lower() == "cookie"),
+            len(order),
+        )
+        return order[:at] + extra + order[at:]
+
+    def _callers_names(self, extra: dict[str, str] | None = None) -> set[str]:
+        """Lowercase names the caller set: in *extra* (its per-request
+        ``headers=``) and in the session's ``headers=``."""
+        names = {k.lower() for k in extra or {}}
+        names |= {k.lower() for k in self._callers_session_headers()}
+        return names
+
+    def _callers_session_headers(self) -> dict[str, str]:
+        """The caller's own session ``headers=``, or {} when it passed none.
+
+        A session the rotation ladder moved to Safari holds Safari's envelope
+        with the caller's set over it in ``self.headers``
+        (``_switch_to_safari``); only the caller's set is theirs.
+        """
+        if not self._user_headers:
+            return {}
+        if self._safari_identity is not None and self._chrome_headers is not None:
+            return self._chrome_headers
+        return self.headers
+
+    def _merged_headers(
+        self,
+        url: str,
+        extra: dict[str, str] | None,
+        method: str,
+        drop_credentials: bool,
+        chain_fetch_site: str | None,
+        *,
+        chain_origin: tuple[str, bool] | None = None,
+        revalidate: bool = False,
+    ) -> dict[str, str]:
+        """Every header a request to *url* means to send, the client-level
+        ones included ("" marks a suppressed one); see ``_build_headers`` and
+        ``_request_headers`` (*revalidate*)."""
+        # The cached client-level headers (refreshed on rotation/rebuild).
+        merged = dict(self._client_headers)
         if drop_credentials:
             # A redirect left the host the session's credentials are for.
             for name in [k for k in merged if k.lower() in _CREDENTIAL_HEADERS]:
                 del merged[name]
         auto_referer: str | None = None
+        # The page the automatic Referer names, before the policy trims it.
+        auto_page: str | None = None
 
         parsed = urlparse(url)
         domain = parsed.hostname or ""
@@ -2489,13 +4396,13 @@ class BaseSession:
             if kind is not None and merged["Sec-Fetch-Site"] == "cross-site":
                 merged["Sec-Fetch-Storage-Access"] = embed_storage_access(kind)
             if self._embed_referers:
-                merged["Referer"] = random.choice(self._embed_referers)
+                merged["Referer"] = self._embed_referer(url)
             logger.debug(
                 "Embed mode (%s): Origin=%s, Sec-Fetch-Site=%s, Referer=%s",
                 self._embed,
                 self._embed_origin,
                 merged["Sec-Fetch-Site"],
-                merged.get("Referer", "(none)"),
+                url_for_log(merged["Referer"]) if merged.get("Referer") else "(none)",
             )
         elif self._embed == "iframe":
             # Iframe navigation impersonation
@@ -2515,18 +4422,27 @@ class BaseSession:
                 if kind == "chromium":
                     self._set_default(merged, "Cache-Control", "max-age=0")
             if self._embed_referers:
-                merged["Referer"] = random.choice(self._embed_referers)
+                merged["Referer"] = self._embed_referer(url)
             logger.debug(
                 "Embed mode (iframe): Sec-Fetch-Site=%s, Referer=%s",
                 merged["Sec-Fetch-Site"],
-                merged.get("Referer", "(none)"),
+                url_for_log(merged["Referer"]) if merged.get("Referer") else "(none)",
             )
         else:
-            # Normal referer chain: auto-set from last URL on same hostname
-            if domain in self._last_url and not any(
+            # Normal referer chain: the last page on this hostname. A hostname
+            # is not an origin, so it goes through the browser default policy
+            # as any Referer does: nothing from https to http, the origin
+            # alone to another port. Keyed by the canonical host, so
+            # Example.com., example.com and an IDN's Unicode and punycode
+            # forms find the same page.
+            key = _canonical_host(domain) if domain else ""
+            if key in self._last_url and not any(
                 k.lower() == "referer" for k in merged
             ):
-                merged["Referer"] = auto_referer = self._last_url[domain]
+                auto_page = self._last_url[key]
+                trimmed = self._redirect_referer(auto_page, url)
+                if trimmed:
+                    merged["Referer"] = auto_referer = trimmed
             if self._is_chromium_navigation():
                 # High-entropy hints only to an origin that asked for them
                 # with Accept-CH, as Chrome does.
@@ -2535,8 +4451,9 @@ class BaseSession:
                     for name, value in self._fingerprint.sec_ch_ua_headers().items():
                         if name in requested:
                             merged[name] = value
-                # A form-POST navigation revalidates; a plain one does not.
-                if method.upper() not in ("GET", "HEAD"):
+                # A form-POST navigation revalidates, and so does every hop of
+                # its redirect chain; a plain one does not.
+                if revalidate or method.upper() not in ("GET", "HEAD"):
                     self._set_default(merged, "Cache-Control", "max-age=0")
 
         # Kasada: CT+CD headers require x-kpsdk-h HMAC to be valid.
@@ -2569,40 +4486,157 @@ class BaseSession:
                 (v for k, v in merged.items() if k.lower() == "referer"), ""
             )
             if sent == auto_referer:
-                logger.debug("Auto-Referer: %s", auto_referer)
+                logger.debug("Auto-Referer: %s", url_for_log(auto_referer))
             else:
                 logger.debug(
                     "Referer: %s (caller's; auto would have been %s)",
-                    sent or "(suppressed)",
-                    auto_referer,
+                    url_for_log(sent) if sent else "(suppressed)",
+                    url_for_log(auto_referer),
                 )
 
         if not self._embed:
             self._align_sec_fetch_site(merged, url, extra, chain_fetch_site)
+            if method.upper() not in ("GET", "HEAD"):
+                self._add_navigation_origin(
+                    merged, url, extra, auto_page, chain_origin
+                )
+        return merged
 
-        # Return only the delta: headers not already at client level, or with
-        # a different value (e.g. user per-request override). The client-level
-        # comparison is also case-insensitive, so an override that differs
-        # only in casing is not re-sent alongside the client's own copy.
-        # Strip empty-string values (suppression mechanism).
-        # Compared against what is on the wreq client: the session's
-        # credentials are not (see _wire_client_headers), so they always go
-        # per request, where a redirect can leave them out.
-        folded_client = {
-            k.lower(): (k, v) for k, v in self._wire_client_headers().items()
-        }
-        delta = {}
-        for k, v in merged.items():
-            if v == "":
-                continue
-            canonical, existing = folded_client.get(k.lower(), (k, _MISSING))
-            if existing is _MISSING or existing != v:
-                # Emit under the CLIENT's spelling when the header already
-                # exists there, so each name is one field whatever wreq's merge
-                # does. (0.12.3 replaces in any case; older builds sent a
-                # differently-cased copy as a second HTTP/2 field.)
-                delta[canonical] = v
-        return delta
+    def _add_navigation_origin(
+        self,
+        merged: dict[str, str],
+        url: str,
+        extra: dict[str, str] | None,
+        auto_page: str | None,
+        chain_origin: tuple[str, bool] | None,
+    ) -> None:
+        """Give a navigation POST (PUT, ...) the Origin Chrome and Firefox send.
+
+        Its value is the origin of the page the request comes from: the
+        caller's Referer, else the session's, else the automatic one, taken
+        before the Referer policy trims it. ``"null"`` when that page is https
+        and *url* is not, or names no origin, and on a redirect hop as the
+        browser's rule has it (``_redirect_origin``). A request no page made
+        (no Referer at all, or one set to "") gets none: a browser cannot send
+        it (docs/ref-sec-fetch.md). An Origin the caller or the session set is
+        theirs, "" included. Desktop Chrome, Edge and Firefox, and wafer's
+        Safari identities (Safari 26.6.2 and iOS 26.5 on plain http,
+        2026-12-10; WebKit 26.6.2 over https, HTTP/2 and HTTP/1.1,
+        2026-12-11).
+        """
+        if any(k.lower() == "origin" for k in merged):
+            return
+        kind = self._wafer_header_kind() or self._safari_header_kind()
+        if kind is None:
+            return
+        if chain_origin is not None:
+            merged["Origin"] = self._origin_on_hop(chain_origin, url, kind)
+            return
+        page = next(
+            (v for k, v in (extra or {}).items() if k.lower() == "referer"), None
+        )
+        if page is None:
+            page = next(
+                (
+                    v
+                    for k, v in self._client_headers.items()
+                    if k.lower() == "referer"
+                ),
+                None,
+            )
+        if page is None:
+            page = auto_page
+        if page:
+            merged["Origin"] = self._navigation_origin(page, url)
+
+    @staticmethod
+    def _url_origin(url: str) -> str:
+        """The origin of *url* as a browser serializes it, or ``"null"`` for
+        one with none (not http(s), no host, a port that does not parse)."""
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            return "null"
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https") or not parts.hostname:
+            return "null"
+        host = _browser_host(parts.hostname)
+        if ":" in host:
+            host = f"[{host}]"
+        if port is None or port == (443 if scheme == "https" else 80):
+            return f"{scheme}://{host}"
+        return f"{scheme}://{host}:{port}"
+
+    @classmethod
+    def _navigation_origin(cls, page: str, url: str) -> str:
+        """Origin of a navigation POST from *page* to *url*: the page's
+        origin, or ``"null"`` from https down to http (Fetch, default
+        referrer policy; Chrome 159 measured)."""
+        origin = cls._url_origin(page)
+        if origin.startswith("https:") and not url.lower().startswith("https:"):
+            return "null"
+        return origin
+
+    def _redirect_origin(
+        self,
+        chain: tuple[str, bool] | None,
+        sent: dict[str, str],
+        method: str,
+        status: int,
+        current_url: str,
+        new_url: str,
+    ) -> tuple[str, bool] | None:
+        """What a redirect hop carries forward of a navigation's Origin:
+        ``(first request's Origin, tainted)``, or None when the hop sends none
+        (it becomes a GET, or the chain started with no Origin).
+
+        Chrome sets Origin to ``"null"`` on any hop that changes origin, and
+        it stays so. Firefox follows Fetch's tainted-origin rule: only a hop
+        that leaves an origin other than the page's taints it (a POST from
+        page A to A that redirects to B keeps ``A``). Both measured 2026-12-10
+        on a 307 from http://plain.test to https://capture.test (Chrome 159,
+        Firefox 157). WebKit 26.6.2 (the engine of wafer's Safari identities)
+        takes Chrome's rule: ``null`` after a 307 that left the origin, from
+        plain http to another LAN host, from http to https and between two
+        https origins (WKWebView, 2026-12-11). *sent* is the headers the hop's
+        request went with.
+        """
+        if method.upper() in ("GET", "HEAD") or _redirect_changes_method(
+            method, status
+        ):
+            return None
+        if chain is None:
+            first = next(
+                (v for k, v in sent.items() if k.lower() == "origin"), None
+            )
+            if not first:
+                return None
+            chain = (first, False)
+        first, tainted = chain
+        cross = self._url_origin(current_url) != self._url_origin(new_url)
+        if (
+            self._wafer_header_kind() == "chromium"
+            or self._safari_header_kind() is not None
+        ):
+            tainted = tainted or cross
+        else:
+            tainted = tainted or (cross and first != self._url_origin(current_url))
+        return first, tainted
+
+    @staticmethod
+    def _origin_on_hop(chain: tuple[str, bool], url: str, kind: str) -> str:
+        """The Origin a redirect hop to *url* sends (see ``_redirect_origin``)."""
+        first, tainted = chain
+        if tainted:
+            return "null"
+        if (
+            kind != "chromium"
+            and first.startswith("https:")
+            and not url.lower().startswith("https:")
+        ):
+            return "null"
+        return first
 
     def _reddit_leg_headers(
         self, url: str, page_url: str | None = None
@@ -2617,9 +4651,12 @@ class BaseSession:
         off. Other profiles get the same Referer and Sec-Fetch-Site.
         """
         if page_url is None:
-            return self._build_headers(url, {"Referer": ""}), {}
+            return self._request_headers(url, {"Referer": ""})
+        # The page as the browser writes it (the shell a caller named with
+        # credentials, a default port or a fragment is not sent that way).
+        page_url = self._page_url(page_url) or page_url
         if not self._is_chromium_navigation():
-            return self._build_headers(url, {"Referer": page_url}), {}
+            return self._request_headers(url, {"Referer": page_url})
         headers = dict(self._client_headers)
         requested = self._accept_ch.get(self._hint_origin(url) or "")
         if requested:
@@ -2635,37 +4672,107 @@ class BaseSession:
                 "Priority": "u=0, i",
             }
         )
-        return {k: v for k, v in headers.items() if v != ""}, {
-            "default_headers": False
-        }
+        self._fill_family_defaults(headers, "chromium", None)
+        return self._whole_set(
+            url, headers, "chromium", chromium_navigation_order(),
+            self._callers_names(),
+        )
 
     def _page_xhr_headers(
-        self, url: str, page_url: str, extra: dict[str, str]
+        self, url: str, page_url: str, extra: dict[str, str], request_proxy=None
     ) -> tuple[dict[str, str], dict]:
         """Headers (and extra wreq kwargs) for an XHR a page's script sends to
         its own origin (Akamai's interstitial verify POST).
 
-        A Chromium navigation client carries navigation-only headers
-        (Upgrade-Insecure-Requests, Sec-Fetch-User) that a per-request header
-        cannot remove, so the full set goes with wreq's defaults off, as for
-        a Reddit bootstrap leg. *extra* (Content-Type and the like) is added.
+        A navigation client carries navigation-only headers
+        (Upgrade-Insecure-Requests, Sec-Fetch-User, Priority: u=0, i) that a
+        per-request header cannot remove, so the full set goes with wreq's
+        defaults off, as for a Reddit bootstrap leg, in the browser's XHR
+        shape. *extra* (Content-Type and the like) is added.
         """
-        page = urlparse(page_url)
+        # The page as the browser holds it: no credentials, host case,
+        # default port or fragment of the URL it was asked for as.
         fetch = {
             "Accept": "*/*",
-            "Origin": f"{page.scheme}://{page.netloc}",
-            "Referer": page_url,
+            "Origin": self._url_origin(page_url),
+            "Referer": self._page_url(page_url) or "",
             "Sec-Fetch-Site": self._sec_fetch_relation(page_url, url),
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Dest": "empty",
             **extra,
         }
+        safari = self._safari_header_kind()
+        if safari is not None:
+            # WebKit's synchronous XMLHttpRequest, any session mode: no Fetch
+            # Metadata even in a secure context, "Priority: u=5, i", and its
+            # own order; over plain http gzip and deflate alone, Host first
+            # and Connection last. Measured 2026-12-11 from WebKit 26.6.2 (the
+            # engine Safari 26.6.2 runs on, in a WKWebView on macOS 26.6.2)
+            # over HTTP/2, HTTP/1.1 with TLS, loopback and a LAN address;
+            # iOS's was not measured. wafer sent the navigation's Priority
+            # with Sec-Fetch-Dest/Site/Mode.
+            headers = {
+                k: v
+                for k, v in self._client_headers.items()
+                if not k.lower().startswith("sec-fetch-")
+                and k.lower()
+                not in (
+                    "upgrade-insecure-requests", "cache-control",
+                    "x-requested-with", "priority",
+                )
+            }
+            headers.update(
+                {
+                    k: v
+                    for k, v in fetch.items()
+                    if not k.lower().startswith("sec-fetch-")
+                }
+            )
+            headers["Priority"] = "u=5, i"
+            keep = self._callers_names()
+            try:
+                http1 = urlsplit(url).scheme.lower() == "http"
+            except ValueError:
+                http1 = False
+            if http1:
+                self._replace_unless(headers, "Accept-Encoding", "gzip, deflate", keep)
+                order = safari_http1_order(
+                    safari, "sync-xhr", secure=is_potentially_trustworthy(url)
+                )
+            else:
+                order = safari_sync_xhr_order()
+            return self._whole_set(
+                url, headers, safari, self._before_cookie(order, headers), keep,
+                request_proxy,
+            )
+        if self._wafer_header_kind() == "firefox":
+            # Firefox's XMLHttpRequest, any session mode: no Priority, TE over
+            # HTTP/2, in its XHR order (the xhr-jquery shape less
+            # X-Requested-With). Measured 2026-12-10 from Firefox 157 running
+            # the interstitial's own synchronous call; wafer sent a navigation
+            # (Upgrade-Insecure-Requests, Priority: u=0, i) with the Referer,
+            # Origin and the body's headers after TE.
+            headers = {
+                k: v
+                for k, v in self._client_headers.items()
+                if k.lower()
+                not in (
+                    "upgrade-insecure-requests", "sec-fetch-user",
+                    "cache-control", "x-requested-with", "priority",
+                )
+            }
+            headers.update(fetch)
+            self._fill_family_defaults(headers, "firefox", "xhr-jquery")
+            return self._whole_set(
+                url, headers, "firefox", embed_header_order("firefox", "xhr-jquery"),
+                self._callers_names(), request_proxy,
+            )
         # Any desktop Chrome/Edge session, embed modes included: an iframe
         # session's client headers are an iframe navigation's, and its order.
         if not self._is_chromium_navigation() and not (
             self._embed and self._embed_header_kind() == "chromium"
         ):
-            return self._build_headers(url, fetch), {}
+            return self._request_headers(url, fetch, request_proxy=request_proxy)
         headers = {
             k: v
             for k, v in self._client_headers.items()
@@ -2682,12 +4789,164 @@ class BaseSession:
                     headers[name] = value
         headers.update(fetch)
         headers["Priority"] = "u=1, i"
+        self._fill_family_defaults(headers, "chromium", "xhr")
         # Chrome's captured fetch()/XHR order (docs/ref-sec-fetch.md); the
         # script sets only Content-Type, as a fetch() with a JSON body does.
-        return {k: v for k, v in headers.items() if v != ""}, {
+        return self._whole_set(
+            url, headers, "chromium", embed_header_order("chromium", "xhr"),
+            self._callers_names(), request_proxy,
+        )
+
+    def _whole_set(
+        self,
+        url: str,
+        headers: dict[str, str],
+        kind: str,
+        order: list[str],
+        keep: set[str],
+        request_proxy=None,
+    ) -> tuple[dict[str, str], dict]:
+        """(headers, wreq options) for a request that sends *headers* as its
+        whole set, wreq's own set off, in *order*.
+
+        Outside a secure context (``is_potentially_trustworthy``) the headers
+        a browser sends only inside one come off: Fetch Metadata and client
+        hints, and Accept-Encoding offers gzip and deflate alone. An http://
+        URL, loopback included, always goes over HTTP/1.1, which carries
+        neither Firefox's TE nor Chrome's Priority (both browsers send them
+        only over HTTP/2 and 3; Firefox's and Safari's Priority go either
+        way) and does carry "Connection: keep-alive" (``_add_connection``,
+        which *request_proxy* goes to; through an HTTP proxy Chrome's
+        Proxy-Connection takes Connection's slot, and Safari's goes after
+        Host with Connection kept). *kind*: "chromium", "firefox",
+        "safari" or "ios_safari". Names in *keep* (lowercase, the caller's
+        own) are sent as given. A "" value marks a suppressed header and is
+        left off, but for Accept-Encoding, which keeps the profile's
+        (``_profile_accept_encoding``).
+        """
+        self._add_connection(url, headers, kind, request_proxy)
+        if any(k.lower() == "proxy-connection" for k in headers):
+            if kind in ("safari", "ios_safari"):
+                order = [n for n in order if n.lower() != "proxy-connection"]
+                at = 1 if order and order[0].lower() == "host" else 0
+                order = [*order[:at], "Proxy-Connection", *order[at:]]
+            else:
+                order = [
+                    "Proxy-Connection" if name.lower() == "connection" else name
+                    for name in order
+                ]
+        trustworthy = is_potentially_trustworthy(url)
+        try:
+            http1 = urlsplit(url).scheme.lower() == "http"
+        except ValueError:
+            http1 = False
+        out = {}
+        for name, value in headers.items():
+            lower = name.lower()
+            dropped = (
+                not trustworthy and lower.startswith(("sec-fetch-", "sec-ch-ua"))
+            ) or (
+                http1
+                and (lower == "te" or (lower == "priority" and kind == "chromium"))
+            )
+            if value != "" and (lower in keep or not dropped):
+                out[name] = value
+        if not trustworthy and "accept-encoding" not in keep:
+            for name in [k for k in out if k.lower() == "accept-encoding"]:
+                del out[name]
+            out["Accept-Encoding"] = "gzip, deflate"
+        if not any(k.lower() == "accept-encoding" for k in out):
+            # A "" cannot leave it off: wreq writes its own
+            # "zstd,gzip,deflate,br", which no browser sends, into a request
+            # that has none (and decompresses by it), so the profile's goes.
+            value = self._profile_accept_encoding(url, kind)
+            if value:
+                out["Accept-Encoding"] = value
+        return out, {
             "default_headers": False,
-            "orig_headers": embed_header_order("chromium", "xhr"),
+            "orig_headers": self._with_unlisted(order, out),
         }
+
+    def _profile_accept_encoding(self, url: str, kind: str | None) -> str | None:
+        """The Accept-Encoding this session's profile sends to *url*: gzip
+        and deflate alone outside a secure context (and from Safari to any
+        http:// URL), else the identity's or the browser family's; Dart's
+        everywhere. *kind*:
+        the request's shape (``_whole_set``), None for a request on wreq's
+        client-level set."""
+        if self._dart_identity is not None:
+            return self._dart_identity.client_headers().get("Accept-Encoding")
+        try:
+            http1 = urlsplit(url).scheme.lower() == "http"
+        except ValueError:
+            http1 = False
+        safari = kind in ("safari", "ios_safari") or self._safari_header_kind()
+        if not is_potentially_trustworthy(url) or (safari and http1):
+            return "gzip, deflate"
+        identity = self._safari_identity or self._ios_safari_identity
+        if identity is not None:
+            return identity.client_headers().get("Accept-Encoding")
+        if self._fingerprint is None:
+            return None
+        envelope = family_headers(emulation_family(self._fingerprint.current))
+        return (envelope or {}).get("Accept-Encoding")
+
+    def _client_order(self) -> list[str] | None:
+        """The header order wafer gives this session's wreq client, before
+        the session's own headers (``_with_unlisted``), or None when it
+        leaves the order to wreq's emulation."""
+        kind = self._embed_header_kind()
+        if kind is not None:
+            return embed_header_order(kind, self._embed)
+        if self._is_chromium_navigation():
+            # Chrome's navigation order, which places requested high-entropy
+            # hints inside the sec-ch-ua block.
+            return chromium_navigation_order()
+        if self._wafer_header_kind() == "firefox":
+            # Firefox's: wreq's own order covers only its defaults and put
+            # Referer, Cookie and a form's headers after TE.
+            return firefox_navigation_order()
+        if self._safari_header_kind() is not None:
+            # Safari's own headers in their order, which is HTTP/2's; over
+            # HTTP/1.1 (an https server that answers only that) WebKit sends
+            # the same with Host first and its names as written, where wreq
+            # alone put a lowercase host last (WebKit 26.6.2, 2026-12-11).
+            # Host never reaches HTTP/2.
+            return ["Host"]
+        return None
+
+    def _safari_tail(self, order: list[str]) -> list[str]:
+        """For a Safari identity over https, *order* with the headers wreq
+        adds itself (a body's Content-Type, Cookie, Content-Length) last, in
+        the order wreq left them when wafer gave it none: an order that does
+        not list them gets them shuffled by its swap-remove. Unchanged for
+        any other session."""
+        if self._safari_header_kind() is None:
+            return order
+        tail = ("Content-Type", "Cookie", "Content-Length")
+        lowered = {name.lower() for name in tail}
+        return [n for n in order if n.lower() not in lowered] + list(tail)
+
+    @staticmethod
+    def _with_unlisted(order: list[str], *header_sets) -> list[str]:
+        """*order* with every name in *header_sets* that it lacks appended, in
+        the order given and spelled as given.
+
+        wreq sorts a request by its order with a swap-remove per listed name,
+        then sends the unlisted rest in whatever order that left: a caller's
+        X-Custom, X-Other, Authorization went out reversed, or scrambled
+        (wreq 0.13, loopback and HTTP/2, 2026-12-10). Listed, they go in the
+        caller's order after the browser's own headers, where a request with
+        no order sent them.
+        """
+        listed = {name.lower() for name in order}
+        out = list(order)
+        for headers in header_sets:
+            for name in headers:
+                if name.lower() not in listed:
+                    listed.add(name.lower())
+                    out.append(name)
+        return out
 
     def _script_navigation_headers(
         self, url: str, page_url: str, extra: dict[str, str] | None = None
@@ -2704,9 +4963,12 @@ class BaseSession:
             key: value for key, value in (extra or {}).items()
             if key.lower() not in navigation_headers
         }
+        page_url = self._page_url(page_url) or page_url
+        if not self._is_chromium_navigation():
+            return self._request_headers(
+                url, {**extra, "Referer": page_url}, callers=True
+            )
         headers, options = self._reddit_leg_headers(url, page_url)
-        if not options:
-            return self._build_headers(url, {**extra, "Referer": page_url}), {}
         # default_headers=False also removes wreq's client headers. Merge the
         # normal request delta into the complete navigation set so per-request
         # overrides still apply to the SearchGuard handoff.
@@ -2737,8 +4999,8 @@ class BaseSession:
         """
         if extra and any(k.lower() == "sec-fetch-site" for k in extra):
             return
-        if self._user_headers and any(
-            k.lower() == "sec-fetch-site" for k in self.headers
+        if any(
+            k.lower() == "sec-fetch-site" for k in self._callers_session_headers()
         ):
             return
         if chain_fetch_site is not None:
@@ -2774,19 +5036,28 @@ class BaseSession:
         )
 
     @staticmethod
-    def _shows_a_page(status: int) -> bool:
+    def _shows_a_page(status: int, empty: bool = False) -> bool:
         """Whether a response with *status* leaves a page on screen: not a
         redirect (follow_redirects=False) or an empty 204/205. A 304 shows
-        the cached page."""
+        the cached page. An HTTP error (4xx/5xx) whose body is *empty* shows
+        Chrome's own error page (chrome-error://chromewebdata/), which has
+        no link to follow; a body of even one space is the site's page
+        (loopback, Chrome 159, 2026-12-10)."""
         if status in (204, 205):
+            return False
+        if status >= 400 and empty:
             return False
         return status == 304 or not 300 <= status < 400
 
-    def _record_page(self, url: str, status: int, content_type: str) -> None:
-        """Record *url* as the next Referer if its response shows a page. A
-        304 carries no content type of its own, so it counts only when one
-        says HTML: a revalidated API read is no page."""
-        if not self._shows_a_page(status):
+    def _record_page(
+        self, url: str, status: int, content_type: str, *, empty: bool = False
+    ) -> None:
+        """Record *url* as the next Referer if its response shows a page
+        (*empty*: its body has no bytes). A 304 carries no content type of
+        its own, so it counts only when one says HTML: a revalidated API read
+        is no page. Its host is a requested one either way."""
+        self._record_requested_host(url)
+        if not self._shows_a_page(status, empty):
             return
         if status == 304 and not _is_page_content_type(content_type or "x/none"):
             return
@@ -2794,12 +5065,28 @@ class BaseSession:
 
     def _record_response_url(self, url: str, response) -> None:
         """``_record_url`` for a response wafer returns (a browser's page, a
-        native-TLS read): its final URL, if it is a page."""
+        native-TLS read), if it is a page: at the address a browser's page
+        shows, which its script can have changed from the URL its bytes
+        answered (``resp.url``), else at its final URL."""
         self._record_page(
-            getattr(response, "url", None) or url,
+            getattr(response, "_page_url", None)
+            or getattr(response, "url", None)
+            or url,
             response.status_code,
             (response.headers or {}).get("content-type", ""),
+            empty=not response.content,
         )
+
+    def _record_requested_host(self, url: str) -> str | None:
+        """Note *url*'s host among those a request was answered from (host-only
+        cookie attribution); return it, or None when it names none."""
+        try:
+            domain = urlsplit(url).hostname
+        except ValueError:
+            return None
+        if domain:
+            self._requested_hosts[domain] = None
+        return domain
 
     def _record_url(self, url: str, content_type: str | None = None) -> None:
         """Record a page as the Referer of the session's next request to its host.
@@ -2813,17 +5100,21 @@ class BaseSession:
         None means the caller knows the URL is a page (a rendered document, a
         homepage visited on purpose); an empty one is taken as a page too.
         """
-        parts = urlsplit(url)
-        domain = parts.hostname
+        domain = self._record_requested_host(url)
         if not domain:
             return
-        self._requested_hosts[domain] = None
         if content_type is not None and not _is_page_content_type(content_type):
             return
-        # A browser's Referer never carries credentials or a fragment.
-        self._last_url[domain] = urlunsplit(
-            (parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, parts.query, "")
-        )
+        # Keyed by the canonical host (_merged_headers looks it up the same
+        # way): a page Chrome rendered reports an IDN in punycode, and a later
+        # get() may name it in Unicode, or as Example.com. for example.com.
+        # The value is the URL as a browser's Referer carries it: punycode,
+        # lowercase, no credentials or fragment, the path and query
+        # percent-encoded (wafer sent a Unicode host and path as raw UTF-8
+        # bytes, and a space as one).
+        page = self._page_url(url)
+        if page is not None:
+            self._last_url[_canonical_host(domain)] = page
 
     def _record_failure(self, domain: str) -> bool:
         """Record a 403/429 failure for a hostname.
@@ -2868,7 +5159,15 @@ class BaseSession:
         self._safari_identity = SafariIdentity(locale=self._safari_locale)
         self._fingerprint = None
         self._tried_safari = True
+        # Safari's envelope, with a caller's own headers= over it (their set
+        # rides every rotated family; _callers_session_headers tells them
+        # apart). No wreq set fills in under Safari, so theirs alone would
+        # leave no User-Agent.
         self.headers = self._safari_identity.client_headers()
+        for name, value in self._callers_session_headers().items():
+            for key in [k for k in self.headers if k.lower() == name.lower()]:
+                del self.headers[key]
+            self.headers[name] = value
         logger.info("Rotation fallback: switched to Safari profile")
 
     def _switch_to_chrome(self) -> None:
@@ -3139,16 +5438,16 @@ class BaseSession:
     @staticmethod
     def _url_with_query(url: str, query) -> str:
         """*url* with wreq's ``query=`` applied (it replaces the URL's own
-        query), for the transports that are not wreq."""
-        if not query:
+        query), for the transports that are not wreq. Written as wreq writes
+        it (``wafer._body``); an empty one leaves the URL's own, as wreq does."""
+        if query is None:
             return url
-        parts = urlsplit(url)
-        items = query.items() if isinstance(query, dict) else query
-        # As wreq writes them: booleans in lowercase.
-        pairs = [
-            (k, str(v).lower() if isinstance(v, bool) else v) for k, v in items
-        ]
-        return parts._replace(query=urlencode(pairs)).geturl()
+        from wafer._body import encode_params
+
+        text = encode_params(query)
+        if not text:
+            return url
+        return urlsplit(url)._replace(query=text).geturl()
 
     @staticmethod
     def _is_cross_origin(old_url: str, new_url: str) -> bool:
@@ -3158,7 +5457,8 @@ class BaseSession:
         return old_host != new_host
 
     def _wire_url(self, url: str) -> str:
-        """The request URL as wreq reads it (see ``_whatwg_url``).
+        """The request URL as wreq reads it (see ``_whatwg_url``), its host
+        without a trailing dot (``_without_trailing_dot``).
 
         On a resolve= session a URL whose host reads differently to Python's
         urlparse is refused: a caller's SSRF check that vetted the urlparse
@@ -3166,7 +5466,22 @@ class BaseSession:
         """
         wire = _whatwg_url(url)
         if not self._resolve:
-            return wire
+            return _without_trailing_dot(wire)
+        # A host IDNA 2003 and UTS 46 spell differently (faß is fass to the
+        # first, xn--fa-hia to wreq and Chrome): a caller's SSRF check built
+        # on the older codec pins one host while the request resolves the
+        # other, past its pin. Refused here, like a URL two parsers read
+        # differently below.
+        try:
+            raw_host = urlparse(url).hostname or ""
+        except ValueError:
+            raw_host = ""
+        if _IDNA_DEVIATIONS.intersection(raw_host):
+            raise ValueError(
+                f"{url!r} names a host IDNA 2003 and UTS 46 spell differently "
+                "(it holds \u00df, \u03c2 or a joiner); refused on a resolve= "
+                "session"
+            )
         if wire != url:
             try:
                 before, after = urlparse(url).hostname, urlparse(wire).hostname
@@ -3185,17 +5500,18 @@ class BaseSession:
                 f"{url!r} has no plain scheme://host form; refused on a "
                 "resolve= session"
             )
-        return wire
+        return _without_trailing_dot(wire)
 
     @staticmethod
     def _redirect_referer(original: str, new_url: str) -> str:
-        """The Referer a redirect hop sends, given the first request's.
+        """The Referer a request to *new_url* sends from the page *original*.
 
-        A browser keeps a request's referrer across its redirects and applies
-        the default policy (strict-origin-when-cross-origin) to each hop: the
-        full URL to the same origin, the origin alone to another, nothing
-        from https down to http. wafer used to send the redirecting URL
-        instead, which no browser does. "" means none.
+        A browser applies the default policy (strict-origin-when-cross-origin)
+        to every request: the full URL to the same origin, the origin alone to
+        another, nothing from https down to http. It keeps a request's
+        referrer across its redirects and trims it again on each hop; wafer
+        used to send the redirecting URL instead, which no browser does. The
+        automatic Referer goes through it too. "" means none.
         """
         if not original:
             return ""
@@ -3214,7 +5530,9 @@ class BaseSession:
             except ValueError:
                 port = None
             default = 443 if scheme == "https" else 80 if scheme == "http" else None
-            return scheme, (parts.hostname or "").lower(), port or default
+            # An IDN in Unicode is the same origin as its punycode, and the
+            # origin a browser sends names the punycode.
+            return scheme, _browser_host(parts.hostname or ""), port or default
 
         if origin(ref) == origin(new):
             return original
@@ -3225,6 +5543,15 @@ class BaseSession:
         if ":" in host:
             host = f"[{host}]"
         return f"{scheme}://{host}/" if port in (None, default) else f"{scheme}://{host}:{port}/"
+
+    def _embed_referer(self, url: str) -> str:
+        """The Referer an embed-mode request to *url* sends: one of
+        ``embed_referers`` at random, as the page's browser sends its URL
+        under the default policy (``_redirect_referer``): in full to the
+        page's own origin, the origin alone to another, none ("") from https
+        to http. Chrome and Firefox trim it so; wafer sent the whole URL to
+        every origin."""
+        return self._redirect_referer(random.choice(self._embed_referers), url)
 
     @staticmethod
     def _sent_referer(request_headers: dict[str, str]) -> str:
@@ -3238,7 +5565,15 @@ class BaseSession:
         self, initiator: str, urls: tuple[str, ...], current: str | None
     ) -> str:
         """Sec-Fetch-Site for a redirect hop: the worst relation between the
-        chain's initiator page and any URL the chain has visited."""
+        chain's initiator page and any URL the chain has visited, the first
+        request's included. *urls*: the hop's (from, to) URLs.
+
+        Chrome's rule, and WebKit 26.6.2's in a fresh view (WKWebView,
+        2026-12-11): a page on A that navigates to B, which redirects back to
+        A, sends ``cross-site`` there. A WebKit view that had earlier shown a
+        page on B sent ``same-origin`` on that hop instead, on its existing
+        connection to A (docs/ref-sec-fetch.md, "WebKit over https").
+        """
         worst = current
         for url in urls:
             relation = self._sec_fetch_relation(initiator, url)
@@ -3252,8 +5587,9 @@ class BaseSession:
         """True when credentials the caller gave must not follow a redirect.
 
         They stay with the origin they were given to: not another host, not
-        another port (a different service on a shared host), and never from
-        https down to http, where they would cross the network in cleartext.
+        another port (a different service on a shared host), not another
+        scheme than http(s), and never from https to anything else, where they
+        would cross the network in cleartext (``ws://`` on port 443 kept them).
         An http to https upgrade on the default ports keeps them, as requests
         does.
         """
@@ -3261,7 +5597,9 @@ class BaseSession:
         if (old.hostname or "") != (new.hostname or ""):
             return True
         old_scheme, new_scheme = old.scheme.lower(), new.scheme.lower()
-        if old_scheme == "https" and new_scheme == "http":
+        if new_scheme not in ("http", "https"):
+            return True
+        if old_scheme == "https" and new_scheme != "https":
             return True
         try:
             old_port, new_port = old.port, new.port
@@ -3351,7 +5689,8 @@ class BaseSession:
         parsed.port  # noqa: B018 - raises for a malformed port
         if not parsed.path:
             resolved = parsed._replace(path="/").geturl()
-        return resolved
+        # A host the request names without its trailing dot, as every other.
+        return _without_trailing_dot(resolved)
 
     @classmethod
     def bulk(cls, **kwargs):
@@ -3485,8 +5824,19 @@ class BaseSession:
                 )
             return self._aia_cert_store or _SYSTEM_CERT_STORE
 
-    def _complete_chain_via_aia(self, url: str, timeout: float | None = None) -> bool:
+    def _complete_chain_via_aia(
+        self,
+        url: str,
+        timeout: float | None = None,
+        request_proxy: "_RequestProxy | None" = None,
+    ) -> bool:
         """Try once to complete a host's certificate chain, returning success.
+
+        Every connection the chase makes leaves the way the request did
+        (``_egress_for``: its own ``proxy=``, the session's, or the
+        environment's). One whose route cannot be followed (a ``wreq.Proxy``,
+        a socks or https proxy) skips the chase without claiming the origin,
+        so a later request on a route it can follow still chases it.
 
         Returns True only when new, verified intermediates were added, which
         is the caller's signal to rebuild the client and retry. One attempt
@@ -3518,7 +5868,16 @@ class BaseSession:
         # so of cryptography, and a failure here after claiming would leave an
         # origin whose event is never set, making every later request to it
         # wait the full timeout and then fail.
-        from wafer._aia import ChaseInconclusive
+        from wafer._aia import ChaseInconclusive, proxy_supports_chasing
+
+        # Decided before the claim: skipping is no verdict on the chain.
+        if not proxy_supports_chasing(self._egress_for(url, request_proxy)):
+            logger.debug(
+                "Skipping AIA chase for %s: cannot follow this request's "
+                "proxy without leaking around it",
+                host,
+            )
+            return False
 
         with self._aia_lock:
             state = self._aia_attempted.get(key)
@@ -3578,7 +5937,9 @@ class BaseSession:
         # Every exit from here must release the waiters, or a concurrent
         # request for this host blocks for the full wait.
         try:
-            state.succeeded = self._run_aia_chase(url, host, timeout, state)
+            state.succeeded = self._run_aia_chase(
+                url, host, timeout, state, request_proxy
+            )
             return state.succeeded
         except ChaseInconclusive as exc:
             # The chain was never examined, so there is no verdict to record.
@@ -3621,21 +5982,13 @@ class BaseSession:
         host: str,
         timeout: float | None,
         state: "_AiaChase | None" = None,
+        request_proxy: "_RequestProxy | None" = None,
     ) -> bool:
         """Do the chase for a host this caller has claimed."""
 
         if not _SYSTEM_CERT_PEMS:
             # Without a known trust store there is nothing to verify a
             # fetched intermediate against, and unverified is not usable.
-            return False
-        from wafer._aia import proxy_supports_chasing
-
-        if not proxy_supports_chasing(self._proxy_url):
-            logger.debug(
-                "Skipping AIA chase for %s: cannot tunnel through the "
-                "configured proxy without leaking around it",
-                host,
-            )
             return False
         from wafer._aia import ChaseInconclusive, resolve_missing_intermediates
 
@@ -3646,7 +5999,9 @@ class BaseSession:
                 _SYSTEM_CERT_PEMS,
                 timeout=timeout,
                 diagnosis=diagnosis,
-                proxy_url=self._proxy_url,
+                # The probe, each issuer fetch and the confirmation leave the
+                # way wreq would send a request to that URL.
+                proxy_for=lambda target: self._egress_for(target, request_proxy),
                 # The probe honors this session's DNS pin, so a pinned host is
                 # reached at exactly the pre-validated address. The issuer
                 # fetch goes to a host the pin never covered, and is guarded
@@ -3691,6 +6046,24 @@ class BaseSession:
         self._rebuild_client(keep_cookies=True)
         return True
 
+    def _wreq_proxy_kwargs(self) -> dict:
+        """Where every wreq client of this session sends its requests, always
+        stated outright: given neither ``proxies`` nor ``no_proxy``, wreq
+        0.13.1+ reads the environment and then the OS proxy settings
+        (macOS System Configuration, the Windows registry) for any scheme the
+        environment leaves unset, which no other transport follows.
+
+        The session's ``proxy=`` for everything; on a ``resolve=`` session
+        nothing, since a proxy resolves the target itself and the pins would
+        be bypassed (2026-12-09: a pinned session sent CONNECT for the pinned
+        host to an HTTPS_PROXY); else the environment as ``_env_proxies``
+        read it (``EnvProxies.wreq_proxy_kwargs``)."""
+        if self._proxy is not None:
+            return {"proxies": [self._proxy]}
+        if self._resolve:
+            return {"no_proxy": True}
+        return self._env_proxies.wreq_proxy_kwargs()
+
     def _build_client_kwargs(self) -> dict:
         """Build kwargs for wreq Client construction.
 
@@ -3721,6 +6094,11 @@ class BaseSession:
                 "tls_options": self._ios_safari_identity.tls_options(),
                 "http2_options": self._ios_safari_identity.http2_options(),
                 "headers": self._wire_client_headers(),
+                "orig_headers": self._safari_tail(
+                    self._with_unlisted(
+                        self._client_order(), self._wire_client_headers()
+                    )
+                ),
                 "connect_timeout": self.connect_timeout,
                 "timeout": self.timeout,
                 "cookie_store": True,
@@ -3734,6 +6112,11 @@ class BaseSession:
                 "tls_options": self._safari_identity.tls_options(),
                 "http2_options": self._safari_identity.http2_options(),
                 "headers": self._wire_client_headers(),
+                "orig_headers": self._safari_tail(
+                    self._with_unlisted(
+                        self._client_order(), self._wire_client_headers()
+                    )
+                ),
                 "connect_timeout": self.connect_timeout,
                 "timeout": self.timeout,
                 "cookie_store": True,
@@ -3754,39 +6137,68 @@ class BaseSession:
                 "timeout": self.timeout,
                 "cookie_store": True,
             }
-            if kind is not None:
-                kwargs["orig_headers"] = embed_header_order(kind, self._embed)
-            elif self._is_chromium_navigation():
-                # Chrome's navigation order, which places requested
-                # high-entropy hints inside the sec-ch-ua block.
-                kwargs["orig_headers"] = chromium_navigation_order()
+            order = self._client_order()
+            if order is not None:
+                kwargs["orig_headers"] = self._with_unlisted(
+                    order, self._wire_client_headers()
+                )
         store = self._cert_store()
         if store is not None:
             kwargs["tls_verify"] = store
-        if self._proxy is not None:
-            kwargs["proxies"] = [self._proxy]
-        elif self._resolve:
-            # Given no proxies, wreq falls back to HTTPS_PROXY / HTTP_PROXY /
-            # ALL_PROXY from the environment (and, from its next release, the
-            # OS proxy settings). A proxy resolves the target itself, so the
-            # pins below would be silently bypassed (2026-12-09: a pinned
-            # session sent CONNECT for the pinned host to an HTTPS_PROXY).
-            kwargs["no_proxy"] = True
-        if self._resolve:
-            # SSRF DNS pinning. Applies to all three fingerprint branches
-            # (Dart / Safari / Chrome) and, because this runs on every
-            # _rebuild_client(), survives fingerprint rotation/retirement
-            # for free. dns_options is orthogonal to emulation/TLS options,
-            # so the anti-detection fingerprint is untouched.
-            from ipaddress import ip_address
-
-            from wreq import DnsOptions
-
-            opts = DnsOptions()
-            for host, addrs in self._resolve.items():
-                opts.add_resolve(host, [ip_address(a) for a in addrs])
-            kwargs["dns_options"] = opts
+        # The session's route, the environment as read at construction
+        # (see __init__), never read again here.
+        kwargs.update(self._wreq_proxy_kwargs())
+        # SSRF DNS pinning, and the resolver of a local-DNS SOCKS route.
+        # Applies to all three fingerprint branches (Dart / Safari / Chrome)
+        # and, because this runs on every _rebuild_client(), survives
+        # fingerprint rotation/retirement for free. dns_options is orthogonal
+        # to emulation/TLS options, so the anti-detection fingerprint is
+        # untouched.
+        kwargs.update(self._wreq_dns_kwargs())
         return kwargs
+
+    def _wreq_dns_kwargs(self) -> dict:
+        """How every wreq client of this session resolves names: the OS
+        resolver (wreq 0.13.1's default, passed explicitly so 0.13.0 does the
+        same), with the ``resolve=`` pins.
+
+        A client whose route is a SOCKS proxy that wreq resolves the target
+        for (``socks4://``, ``socks5://``; ``socks4a://`` and ``socks5h://``
+        send the name) instead gets wreq's own resolver, asking for IPv4
+        first. wreq asks the proxy for the first address only, which the OS
+        resolver can make IPv6 (``::1`` for localhost, AAAA first on a
+        dual-stack host): SOCKS4 cannot carry it and failed before sending
+        anything, and SOCKS5 was not retried on IPv4 when the proxy refused
+        it (wreq 0.13.1 on loopback, 2026-12-11; 0.13.0 resolved with wreq's
+        own resolver everywhere and asked for 127.0.0.1). Such a client
+        resolves the hosts it connects to directly (NO_PROXY ones) with it
+        too. Pinned sessions take no proxy, so the pins never meet it.
+        """
+        routes = (
+            [self._proxy_url]
+            if self._proxy_url
+            else [] if self._resolve
+            else [self._env_proxies.http, self._env_proxies.https]
+        )
+        socks_dns = any(wreq_resolves_for_proxy(route) for route in routes)
+        from ipaddress import ip_address
+
+        from wreq import DnsOptions, LookupIpStrategy
+
+        # The OS resolver is named outright: it is 0.13.1's default, and
+        # wreq 0.13.0 (still supported) used its own resolver for any client
+        # given options, so without it the two versions resolved differently.
+        opts = (
+            DnsOptions(
+                system_dns=False,
+                lookup_ip_strategy=LookupIpStrategy.IPV4_THEN_IPV6,
+            )
+            if socks_dns
+            else DnsOptions(system_dns=True)
+        )
+        for host, addrs in self._resolve.items():
+            opts.add_resolve(host, [ip_address(a) for a in addrs])
+        return {"dns_options": opts}
 
     @contextlib.contextmanager
     def _embed_suspended(self):
@@ -3830,23 +6242,41 @@ class BaseSession:
     # Native-TLS fallback (urllib / system OpenSSL)
     # ------------------------------------------------------------------
 
-    def _native_tls_usable(self) -> bool:
-        """Whether the native-TLS path can be used for this session.
+    def _native_tls_usable(self, url: str) -> bool:
+        """Whether the native-TLS path can carry a request to *url*.
 
         The iOS Safari profile is a fixed mobile transport identity. Falling
         back to system OpenSSL while retaining its iPhone UA would be
         incoherent, so that profile always stays on its captured TLS stack.
 
-        http.client can only CONNECT-tunnel an ``http://`` proxy. With a
-        ``socks://``/``https://`` proxy the native transport would have to
-        either leak the real IP or fail every attempt, so we skip it entirely
-        and let the (proxy-aware) wreq path handle the challenge instead.
+        http.client can only CONNECT-tunnel an ``http://`` proxy. When the
+        request's route (``_egress_for``: the session's ``proxy=`` or the
+        environment's, as wreq applies it to *url*) is a socks or https proxy,
+        or one wafer cannot read, the native transport would have to either
+        leak the real IP or fail every attempt, so we skip it entirely and
+        let the (proxy-aware) wreq path handle the challenge instead.
         """
+        from wafer._proxy import is_http_proxy
+
         if self._profile is Profile.IOS_SAFARI:
             return False
-        if not self._proxy_url:
-            return True
-        return urlparse(self._proxy_url).scheme == "http"
+        egress = self._egress_for(url)
+        return egress is None or is_http_proxy(egress)
+
+    @staticmethod
+    def _native_tls_takes(kwargs: dict) -> bool:
+        """Whether the native-TLS transport can send a request with these
+        options. urllib applies only ``_NATIVE_TLS_OPTIONS``: with a
+        per-request ``proxy=`` or a source-address binding the request left
+        from the default address, a ``multipart=`` upload (wreq's own
+        object) went out empty, and ``version=``, ``redirect=``,
+        ``emulation=`` and the rest were dropped. Nor a stream ``body=``,
+        whose length it needs (the request failed and was retried until
+        ConnectionFailed). wreq carries such a request instead."""
+        return (
+            not isinstance(kwargs.get("body"), (_StreamedBody, _AsyncStreamedBody))
+            and _option_not_applied(kwargs, _NATIVE_TLS_OPTIONS) is None
+        )
 
     def _imperva_embedder(self, challenge, url, extra_headers, kwargs, body=None):
         """Origin page to browser-solve an Imperva API-host challenge, or None.
@@ -3884,8 +6314,11 @@ class BaseSession:
         Imperva's API hosts (see ``_imperva_embedder``), Kasada's signed
         APIs (see ``_kasada_embedder``) and an API call Akamai's edge refused
         (*api_refusal*, see ``is_akamai_api_refusal``) all have to be reached
-        from a page on the site; every other challenge is solved on *url*
-        itself.
+        from a page on the site. A request Discourse's hosting refused for
+        want of its clearance (*api_refusal*, see
+        ``is_discourse_clearance_refusal``) is cleared on the caller's page
+        when that page is on *url*'s origin; every other challenge is solved
+        on *url* itself.
         """
         embedder = self._imperva_embedder(
             challenge, url, extra_headers, kwargs, body
@@ -3910,11 +6343,25 @@ class BaseSession:
             and self._browser_solver is not None
         ):
             embedder = self._caller_page(extra_headers)
+        # Discourse's clearance is a __Host- cookie, sent only to the host
+        # that set it: a caller's page on another host would earn one the
+        # resent request never carries, so such a page is passed over for the
+        # next, and with none on *url*'s origin the browser loads *url*
+        # itself, where the gate's interstitial earns it as well.
+        if (
+            embedder is None
+            and api_refusal
+            and challenge == ChallengeType.DISCOURSE
+            and self._browser_solver is not None
+        ):
+            embedder = self._caller_page(extra_headers, on_origin_of=url)
         return embedder
 
-    def _caller_page(self, extra_headers):
+    def _caller_page(self, extra_headers, on_origin_of: str | None = None):
         """The page the caller says a request comes from, or None: its
         ``Referer``, else its ``Origin``, else the session's ``embed_origin``.
+        With *on_origin_of*, only a page on that URL's origin counts: one on
+        another is passed over for the next.
         """
         headers = {
             str(k).lower(): str(v)
@@ -3932,6 +6379,10 @@ class BaseSession:
             # which the solver refuses before navigating) is passed over for
             # the next candidate.
             if not valid_browser_url(candidate):
+                continue
+            if on_origin_of is not None and self._url_origin(
+                candidate
+            ) != self._url_origin(on_origin_of):
                 continue
             parsed = urlsplit(candidate)
             # A bare origin gets the root path; its query, if any, stays the
@@ -4113,6 +6564,30 @@ class BaseSession:
             return result if result in _BROWSER_OUTCOMES else None
         return None
 
+    def _challenge_outcome(
+        self, response, url: str, log: list, *, blocked: bool = False
+    ):
+        """The end of a request that could not get past the challenge in
+        *response*: returned under ``max_rotations=0``, else raised as
+        ``ChallengeDetected`` (``RequestBlocked`` when *blocked*). Either way
+        the response carries how the request's browser attempt at *url*
+        ended (``_browser_outcome``), the same value the error has.
+
+        Call it after ``_render_after_cleared``, so a render's verdict counts.
+        """
+        from wafer._errors import ChallengeDetected, RequestBlocked
+
+        response.browser_outcome = self._browser_outcome(log, url)
+        if self.max_rotations == 0:
+            return response
+        raise (RequestBlocked if blocked else ChallengeDetected)(
+            response.challenge_type,
+            url,
+            response.status_code,
+            response=response,
+            browser_outcome=response.browser_outcome,
+        )
+
     def _render_after_cleared_allowed(
         self, log: list, challenge, url: str, method, kwargs: dict
     ) -> bool:
@@ -4122,15 +6597,21 @@ class BaseSession:
         Only when the browser got past the challenge at this very URL
         (``"cleared"``) and the HTTP retry with what it earned was refused: a
         solve can hand back only cookies (the page under 1 KB, a redirect to
-        another site, a slow load), and a render reads the page a browser
-        shows there. Only for a plain GET, which a navigation reproduces, once
-        per request, and not for Reddit or Brave, whose browser paths are
-        their own.
+        another site or one the request would not follow, a slow load), and
+        a render reads the page a browser shows there. Only for a plain GET,
+        which a navigation reproduces, once per request, and not for Reddit
+        or Brave, whose browser paths are their own. Nor in a request that
+        has had a browser attempt at eBay's captcha, whichever challenge is
+        at hand now: render() solves whatever challenge its page lands on,
+        so a browser sent back to the captcha would solve it a second time,
+        in a request that makes one solve of it.
         """
         from wafer._challenge import ChallengeType
 
         if self._browser_solver is None or any(
-            a.get("render_fallback") for a in log
+            a.get("render_fallback")
+            or a.get("challenge") is ChallengeType.EBAY_CAPTCHA
+            for a in log
         ):
             return False
         if challenge in (ChallengeType.REDDIT, ChallengeType.BRAVE):
@@ -4142,28 +6623,47 @@ class BaseSession:
             return False
         return self._browser_outcome(log, url) == "cleared"
 
-    def _render_landing_allowed(self, url: str, landed: str | None) -> bool:
+    def _render_landing_allowed(
+        self,
+        url: str,
+        landed: str | None,
+        hops: int = 0,
+        followed: int = 0,
+        another_page: bool | None = None,
+    ) -> bool:
         """Whether ``_render_after_cleared`` may return the page the browser
-        ended on, *landed*, for a request to *url*: one on the same origin
-        (scheme, host, effective port), as a solve's own passthrough is, and
-        under ``follow_redirects=False`` only *url* itself.
+        ended on, *landed*, for a request to *url* that has followed
+        *followed* redirects: one on the same origin (scheme, host, effective
+        port), as a solve's own passthrough is. The browser's own *hops* (the
+        server redirects it followed) count as the request's: under
+        ``follow_redirects=False`` only *url* itself reached without one, and
+        never more than ``max_redirects`` in all. A page's script can put
+        *url* back in its address after a redirect (www.bjs.com's
+        ``?recToken=``, 2026-12-10), so the address alone does not show it.
+        Never a page the render marked *another_page*, not the request's
+        answer by the solve's own rules (``BrowserSolver``'s
+        ``_render_redirects``): one the browser went to by itself at another
+        path, one a challenge's own redirect led to, or no document. A
+        render that marks nothing (None, a custom solver's) is judged by the
+        rules above alone.
+        Both URLs are compared as Chrome writes them (``_chrome_url``):
+        *landed* is Chrome's, and the caller's ``/crème/``, ``HTTP://``,
+        ``:80`` or Unicode host named the very page Chrome reports in its own
+        form.
         """
-        if not landed:
+        if not landed or another_page:
+            return False
+        if hops and (
+            not self.follow_redirects or followed + hops > self.max_redirects
+        ):
+            return False
+        wanted, shown = _chrome_url(url), _chrome_url(landed)
+        if wanted is None or shown is None:
             return False
         if not self.follow_redirects:
-            return _attempt_url_key(landed) == _attempt_url_key(url)
-        try:
-            a, b = urlsplit(url), urlsplit(landed)
-            a_port, b_port = a.port, b.port
-        except ValueError:
-            return False
-        scheme = (a.scheme or "").lower()
-        if scheme != (b.scheme or "").lower():
-            return False
-        default = 443 if scheme == "https" else 80
-        return (a.hostname or "").lower() == (b.hostname or "").lower() and (
-            default if a_port is None else a_port
-        ) == (default if b_port is None else b_port)
+            return shown == wanted
+        a, b = urlsplit(wanted), urlsplit(shown)
+        return (a.scheme, a.netloc) == (b.scheme, b.netloc)
 
     def _note_turnstile_miss(self, page: str, *, solved: bool = False) -> None:
         """Record that a Turnstile recovery on *page* did not clear the
@@ -4236,11 +6736,10 @@ class BaseSession:
         without regard to case. wafer's own defaults are not included, nor
         the session's credentials once a redirect has left their host."""
         merged: dict[str, tuple[str, str]] = {}
-        if self._user_headers:
-            for name, value in (self.headers or {}).items():
-                if drop_credentials and str(name).lower() in _CREDENTIAL_HEADERS:
-                    continue
-                merged[str(name).lower()] = (str(name), str(value))
+        for name, value in self._callers_session_headers().items():
+            if drop_credentials and str(name).lower() in _CREDENTIAL_HEADERS:
+                continue
+            merged[str(name).lower()] = (str(name), str(value))
         for name, value in (extra_headers or {}).items():
             merged[str(name).lower()] = (str(name), str(value))
         return dict(merged.values())
@@ -4268,18 +6767,22 @@ class BaseSession:
         ``body_unavailable`` marks a request whose body cannot be remade: a
         ``multipart=`` body is wreq's own object, which cannot be read back,
         so an in-page replay would send the request without its upload and
-        could hand back the API's answer to an empty one. ``redirects_left``
-        is what the request may still follow after *redirects_followed*.
+        could hand back the API's answer to an empty one; a stream ``body=``
+        (an iterator) was used up sending it. ``redirects_left`` is what the
+        request may still follow after *redirects_followed*.
         """
         import base64
 
         body, content_type = self._extract_native_body(kwargs)
+        streamed = body is not None and not isinstance(body, bytes)
+        if streamed:
+            body = None
         return {
             "method": (method if isinstance(method, str) else "GET").upper(),
             "body": body.decode("utf-8", errors="replace") if body else None,
             "body_b64": base64.b64encode(body).decode("ascii") if body else None,
             "content_type": content_type,
-            "body_unavailable": kwargs.get("multipart") is not None,
+            "body_unavailable": kwargs.get("multipart") is not None or streamed,
             "headers": self._caller_headers(headers, drop_credentials),
             "follow_redirects": bool(self.follow_redirects),
             "max_redirects": self.max_redirects,
@@ -4303,7 +6806,9 @@ class BaseSession:
         self._native_tls = self._publish_under_generation(
             lambda: NativeTLSTransport(
                 follow_redirects=self.follow_redirects,
-                proxy_url=self._proxy_url,
+                # Each hop leaves the way wreq would send it, environment
+                # proxies and NO_PROXY included.
+                proxy_for=self._egress_for,
                 max_redirects=self.max_redirects,
                 resolve=self._resolve,
                 extra_ca_pems=list(self._aia_extra_pems),
@@ -4343,6 +6848,55 @@ class BaseSession:
         )
         return host_user_agent(major)
 
+    def _wreq_written_authorization(
+        self, url: str, hop_headers, kwargs: dict, drop_credentials: bool
+    ) -> str | None:
+        """The Authorization wreq writes itself on this hop, from a credential
+        option or the URL's userinfo (``_one_wreq_authorization`` picks
+        which), or None when the request's or the session's header goes, or
+        none. wreq wrote such a one as ``authorization`` on HTTP/1.1 and past
+        the order wafer gave it (after Connection for Safari and iOS Safari),
+        where a header of the request's own goes as ``Authorization`` in the
+        profile's slot (wreq 0.13.0 and 0.13.1, loopback, 2026-12-11)."""
+        if any(k.lower() == "authorization" for k in hop_headers or ()):
+            return None
+        value = _credential_kwarg_headers(kwargs).get("Authorization")
+        if value is not None:
+            return value
+        if any(
+            k.lower() == "authorization"
+            for k in self._session_per_request_headers(drop_credentials)
+        ):
+            return None
+        return split_userinfo(url)[1]
+
+    def _native_caller_cookie(
+        self, extra_headers, kwargs: dict, drop_credentials: bool
+    ) -> str:
+        """The caller's cookies, which the native path sends instead of the
+        jar's, as wreq does: the request's ``Cookie`` header, else the
+        session's (a request's "" keeps it off and leaves the jar's), and
+        ``cookies=`` after either. Until 2026-12-11 this path dropped the
+        request's header and sent the rest after the jar's cookies, where
+        wreq sends no jar cookie beside any of them (0.13.0 and 0.13.1,
+        loopback)."""
+        own = [v for k, v in (extra_headers or {}).items() if k.lower() == "cookie"]
+        session = own[-1] if own else None
+        if not own:
+            session = next(
+                (
+                    v
+                    for k, v in self._session_per_request_headers(
+                        drop_credentials
+                    ).items()
+                    if k.lower() == "cookie"
+                ),
+                None,
+            )
+        return "; ".join(
+            c for c in (session, _credential_kwarg_headers(kwargs).get("Cookie")) if c
+        )
+
     def _native_prepare(
         self,
         extra_headers: dict[str, str] | None,
@@ -4365,6 +6919,9 @@ class BaseSession:
             "User-Agent": self._native_user_agent(extra_headers),
             "Accept": "*/*",
         }
+        if any(k.lower() == "user-agent" and v == "" for k, v in self.headers.items()):
+            # The session's "" keeps this path's own off too, as on wreq's.
+            headers["User-Agent"] = ""
         credentials = {
             "Authorization": v
             for k, v in self._session_per_request_headers(drop_credentials).items()
@@ -4373,36 +6930,31 @@ class BaseSession:
         credentials.update(_credential_kwarg_headers(kwargs))
         if "Authorization" in credentials:
             headers["Authorization"] = credentials["Authorization"]
-        if extra_headers:
-            headers.update(extra_headers)
-        headers = sanitize_headers(headers)
+        # A "" stays as a marker: it keeps this path's own value and a URL's
+        # credentials out, and the transport never writes it (_send).
+        headers = sanitize_headers(_headers_over(headers, extra_headers))
 
         body, content_type = self._extract_native_body(kwargs)
-        if content_type and not any(k.lower() == "content-type" for k in headers):
-            headers["Content-Type"] = content_type
+        if content_type:
+            # A "" Content-Type leaves the body's own, as wreq writes it.
+            headers = {
+                k: v
+                for k, v in headers.items()
+                if not (k.lower() == "content-type" and v == "")
+            }
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = content_type
         return headers, body
 
     @staticmethod
-    def _extract_native_body(kwargs: dict) -> tuple[bytes | None, str | None]:
-        """Convert wreq body kwargs (form/json/body) to raw bytes + Content-Type."""
-        form = kwargs.get("form")
-        if form is not None:
-            return (
-                urlencode(form).encode(),
-                "application/x-www-form-urlencoded",
-            )
-        payload = kwargs.get("json")
-        if payload is not None:
-            import json as _json
+    def _extract_native_body(kwargs: dict) -> tuple[object, str | None]:
+        """The body and Content-Type wreq sends for a request's form=, json=
+        and body=, byte for byte (``wafer._body``; a stream body= as given):
+        the native transport and a browser replay send this where wreq sent
+        the request itself."""
+        from wafer._body import request_body
 
-            return _json.dumps(payload).encode(), "application/json"
-        raw = kwargs.get("body")
-        if raw is not None:
-            return (
-                raw.encode() if isinstance(raw, str) else raw,
-                None,
-            )
-        return None, None
+        return request_body(kwargs)
 
     def _native_make_response(
         self,
@@ -4862,7 +7414,9 @@ class BaseSession:
         try:
             cookies = jar.get_all()
         except Exception:
-            logger.debug("Failed to read cookie jar for %s", url, exc_info=True)
+            logger.debug(
+                "Failed to read cookie jar for %s", url_for_log(url), exc_info=True
+            )
             return []
 
         now = time.time()
@@ -4923,7 +7477,11 @@ class BaseSession:
         try:
             raw_cookies = list(resp.headers.get_all("set-cookie"))
         except Exception:
-            logger.debug("Failed to inspect cookie scope for %s", url, exc_info=True)
+            logger.debug(
+                "Failed to inspect cookie scope for %s",
+                url_for_log(url),
+                exc_info=True,
+            )
             return []
         normalized = []
         for raw in raw_cookies:
@@ -5235,23 +7793,24 @@ class BaseSession:
         """The app-API URL to send ``url`` to, or None to use the web path.
 
         A plain GET of a Reddit JSON read qualifies, and so does a GraphQL
-        POST to the app's GraphQL host with a ``json=`` or ``body=`` payload.
-        A request that speaks for an account goes out as asked: an
-        ``Authorization`` or ``Cookie`` header (per request or on the
-        session), or a logged-in ``reddit_session`` cookie in the jar. With
-        ``resolve=`` pins, the token host and the request's app host must be
-        pinned: the route must not connect anywhere real DNS chose.
+        POST to the app's GraphQL host with a ``json=`` payload or a text or
+        bytes ``body=``. A request that speaks for an account goes out as
+        asked: an ``Authorization`` or ``Cookie`` header (per request or on
+        the session), or a logged-in ``reddit_session`` cookie in the jar.
+        With ``resolve=`` pins, the token host and the request's app host
+        must be pinned: the route must not connect anywhere real DNS chose.
         """
         if not self._reddit_app_enabled:
             return None
-        if kwargs.get("proxy") is not None:
-            # The app route's clients never read a per-request proxy=; the web
-            # path through wreq does.
+        if _reddit_app_declined_option(kwargs) is not None:
+            # The app route's clients apply none of these (a per-request
+            # proxy=, a binding, version=, ...); the web path through wreq
+            # does.
             return None
         verb = method.upper() if isinstance(method, str) else method
         if verb in ("POST", Method.POST):
             api_url = reddit_app_gql_url(url)
-            if api_url is None or "form" in kwargs:
+            if api_url is None or not _reddit_gql_payload_body(kwargs):
                 return None
             api_host = REDDIT_APP_GQL_HOST
         elif verb in ("GET", Method.GET):
@@ -5275,26 +7834,31 @@ class BaseSession:
             for host in (api_host, urlparse(REDDIT_APP_TOKEN_URL).hostname)
         ):
             return None
-        if self._reddit_speaks_for_account(extra_headers):
+        if self._reddit_speaks_for_account(extra_headers, kwargs):
             return None
         return api_url
 
-    def _reddit_speaks_for_account(self, extra_headers) -> bool:
+    def _reddit_speaks_for_account(self, extra_headers, kwargs=None) -> bool:
         """Whether a Reddit request carries an account: an ``Authorization`` or
-        ``Cookie`` header (per request or on the session), or a logged-in
-        ``reddit_session`` cookie in the jar."""
+        ``Cookie`` header (per request or on the session), the options wreq
+        makes them of (``auth=``, ``bearer_auth=``, ``basic_auth=``,
+        ``cookies=``), or a logged-in ``reddit_session`` cookie in the jar."""
         account_headers = ("authorization", "cookie")
         if extra_headers and any(
             str(k).lower() in account_headers for k in extra_headers
         ):
             return True
-        if self._user_headers and any(
-            str(k).lower() in account_headers and v for k, v in self.headers.items()
+        credentials = ("auth", "bearer_auth", "basic_auth", "cookies")
+        if kwargs and any(kwargs.get(name) for name in credentials):
+            return True
+        if any(
+            str(k).lower() in account_headers and v
+            for k, v in self._callers_session_headers().items()
         ):
             return True
         return "reddit_session" in self._reddit_jar_cookie_names()
 
-    def _reddit_web_gate_is_final(self, url: str, extra_headers) -> bool:
+    def _reddit_web_gate_is_final(self, url: str, extra_headers, kwargs=None) -> bool:
         """Whether Reddit's 403 gate on ``url`` ends a web-path request: a
         request whose gate is always final (reddit_gate_is_final), or an
         anonymous JSON read while a refused one is remembered."""
@@ -5303,14 +7867,16 @@ class BaseSession:
         return (
             time.monotonic() < self._reddit_web_json_refused_until
             and reddit_json_read(url)
-            and not self._reddit_speaks_for_account(extra_headers)
+            and not self._reddit_speaks_for_account(extra_headers, kwargs)
         )
 
-    def _reddit_note_web_json_refused(self, url: str, extra_headers) -> None:
+    def _reddit_note_web_json_refused(
+        self, url: str, extra_headers, kwargs=None
+    ) -> None:
         """A solved bootstrap's replay of an anonymous JSON read was refused:
         later ones are refused without a bootstrap for a while."""
         if not reddit_json_read(url) or self._reddit_speaks_for_account(
-            extra_headers
+            extra_headers, kwargs
         ):
             return
         self._reddit_web_json_refused_until = (
@@ -5483,21 +8049,8 @@ class BaseSession:
         store = self._cert_store()
         if store is not None:
             kwargs["tls_verify"] = store
-        if self._proxy is not None:
-            kwargs["proxies"] = [self._proxy]
-        elif self._resolve:
-            # As in _build_client_kwargs: no environment proxy may carry a
-            # pinned request.
-            kwargs["no_proxy"] = True
-        if self._resolve:
-            from ipaddress import ip_address
-
-            from wreq import DnsOptions
-
-            opts = DnsOptions()
-            for host, addrs in self._resolve.items():
-                opts.add_resolve(host, [ip_address(a) for a in addrs])
-            kwargs["dns_options"] = opts
+        kwargs.update(self._wreq_proxy_kwargs())
+        kwargs.update(self._wreq_dns_kwargs())
         return kwargs
 
     @staticmethod
@@ -5582,10 +8135,11 @@ class BaseSession:
         self, method, url: str, extra_headers, kwargs
     ) -> Exception | None:
         """The error for an anonymous GraphQL POST the app route will not
-        take because ``resolve=`` leaves a host it needs unpinned: on the web
-        identity, without the app's token, it could only be refused. None for
-        anything else (an account request or ``reddit_app=False`` goes out as
-        asked)."""
+        take: on the web identity, without the app's token, it could only be
+        refused. The route declines one with a per-request option it does
+        not apply (``_REDDIT_APP_OPTIONS``), or when ``resolve=`` leaves a
+        host it needs unpinned. None for anything else (an account request,
+        a form body or ``reddit_app=False`` goes out as asked)."""
         from wafer._errors import ConnectionFailed
 
         verb = method.upper() if isinstance(method, str) else method
@@ -5593,10 +8147,17 @@ class BaseSession:
             not self._reddit_app_enabled
             or verb not in ("POST", Method.POST)
             or reddit_app_gql_url(url) is None
-            or "form" in kwargs
-            or self._reddit_speaks_for_account(extra_headers)
+            or not _reddit_gql_payload_body(kwargs)
+            or self._reddit_speaks_for_account(extra_headers, kwargs)
         ):
             return None
+        declined = _reddit_app_declined_option(kwargs)
+        if declined is not None:
+            return ConnectionFailed(
+                url,
+                f"an anonymous Reddit GraphQL request can only be sent by the"
+                f" app route, which does not apply a per-request {declined}=",
+            )
         return ConnectionFailed(
             url,
             "resolve= must pin www.reddit.com and gql-fed.reddit.com for a"
@@ -5618,7 +8179,6 @@ class BaseSession:
         reddit_gate_is_final): returned with ``max_rotations=0``, raised as
         RequestBlocked otherwise. The route stays on for every other read."""
         from wafer._challenge import ChallengeType
-        from wafer._errors import RequestBlocked
         from wafer._response import WaferResponse
 
         stats = self._reddit_stats()
@@ -5637,11 +8197,8 @@ class BaseSession:
             challenge_type=ChallengeType.REDDIT.value,
             emulation=REDDIT_APP_IDENTITY,
         )
-        if self.max_rotations == 0:
-            return blocked
-        raise RequestBlocked(
-            ChallengeType.REDDIT.value, url, status, response=blocked
-        )
+        # The app route never runs a browser: there is no attempt to report.
+        return self._challenge_outcome(blocked, url, [], blocked=True)
 
     def _reddit_jar_cookie_names(self) -> frozenset[str]:
         """Cookie names currently in the wreq jar for the reddit.com space."""

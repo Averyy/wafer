@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Checking your browser...</title>
+  <style>
+    /*
+     * Mirrors Discourse's default splash screen (app/views/common/_discourse_splash.html.erb)
+     * so the hand-off from challenge to app looks seamless: same dots, same size, same
+     * position (dead centre of the viewport, see the body grid below). Colours are
+     * Discourse's default Light/Dark scheme secondary (background) and tertiary (dots),
+     * as the site's own scheme is unknown at the balancer.
+     */
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #222222;
+      --dot-color: #0088cc;
+      --splash-dot-size: max(1vw, 25px);
+      --splash-dot-spacing: calc(var(--splash-dot-size) * 1.5);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #222222;
+        --fg: #dddddd;
+        --dot-color: #099dd7;
+      }
+    }
+
+    html {
+      background-color: var(--bg);
+    }
+
+    /*
+     * Three rows: text, dots, spacer. The outer rows share free space equally, so
+     * the dots sit at exactly 50% of the viewport like the splash. If the text is
+     * too tall for its half (heavy zoom, small landscape screens) both outer rows
+     * grow and the page scrolls instead of clipping the heading.
+     */
+    body {
+      margin: 0;
+      min-height: 100vh; /* fallback for browsers without dvh */
+      min-height: 100dvh;
+      display: grid;
+      grid-template-rows: 1fr auto 1fr;
+      color: var(--fg);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    main {
+      align-self: end;
+      padding: 1rem 1rem 1.5rem;
+      text-align: center;
+    }
+
+    h1 {
+      margin: 0 0 0.5rem;
+      font-size: 1.5rem;
+      font-weight: 600;
+    }
+
+    #status {
+      margin: 0;
+      opacity: 0.75;
+    }
+
+    #spinner {
+      position: relative;
+      height: var(--splash-dot-size);
+    }
+
+    /* Keep the row's space when hidden so the text doesn't shift. */
+    #spinner[hidden] {
+      display: block;
+      visibility: hidden;
+    }
+
+    .dots {
+      animation-name: d-splash-loader;
+      animation-timing-function: ease-in-out;
+      animation-duration: 3s;
+      animation-iteration-count: infinite;
+      animation-delay: calc(var(--n) * 0.15s);
+
+      position: absolute;
+      top: 0;
+      left: calc((50% - var(--splash-dot-size) / 2) + (var(--n) * var(--splash-dot-spacing)));
+      transform-origin: calc((var(--splash-dot-spacing) * var(--n) * -1) + var(--splash-dot-size)/2) center;
+
+      width: var(--splash-dot-size);
+      height: var(--splash-dot-size);
+      border-radius: 50%;
+
+      background-color: var(--dot-color);
+      filter: saturate(2) opacity(0.85);
+      opacity: 0;
+    }
+
+    @keyframes d-splash-loader {
+      0% {
+        opacity: 0;
+        transform: scale(1);
+      }
+      45% {
+        opacity: 1;
+        transform: scale(0.7);
+      }
+      65% {
+        opacity: 1;
+        transform: scale(0.7);
+      }
+      100% {
+        opacity: 0;
+        transform: scale(1);
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Checking your browser...</h1>
+    <p id="status" aria-live="polite">This should only take a few seconds.</p>
+  </main>
+  <div id="spinner" aria-hidden="true">
+    <div class="dots" style="--n:-2;"></div>
+    <div class="dots" style="--n:-1;"></div>
+    <div class="dots" style="--n:0;"></div>
+    <div class="dots" style="--n:1;"></div>
+    <div class="dots" style="--n:2;"></div>
+  </div>
+  <div aria-hidden="true"></div>
+  <script type="application/json" id="challenge-data">{"token":"SCRUBBED","difficulty":3}</script>
+  <script>
+(async function () {
+  const data = JSON.parse(document.getElementById("challenge-data").textContent);
+  const status = document.getElementById("status");
+  const spinner = document.getElementById("spinner");
+  const bytes = new TextEncoder();
+
+  async function solved(counter) {
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.encode(data.token + "." + counter)));
+    for (let i = 0; i < data.difficulty; i++) {
+      const byte = hash[Math.floor(i / 2)];
+      const nibble = i % 2 === 0 ? byte >> 4 : byte & 15;
+      if (nibble !== 0) return false;
+    }
+    return true;
+  }
+
+  async function pause(time) {
+    await new Promise((resolve) => setTimeout(resolve, time));
+    return;
+  }
+
+  // Give the browser a chance to paint the status before starting.
+  await pause(5);
+
+  let start = new Date;
+  let counter = 0;
+
+  // Start the pow challenge.
+  while (!(await solved(counter))) { counter++; }
+
+  // Update the status prior to reload. The dots keep animating through
+  // verification and reload so the hand-off to the Discourse splash is seamless.
+  status.textContent = 'Took ' + (new Date - start) + 'ms.';
+  await pause(0);
+
+  function failed() {
+    status.textContent = "The check could not be completed. Please reload and try again.";
+    spinner.hidden = true;
+  }
+
+  try {
+    const verificationURL = new URL(location.href);
+    verificationURL.searchParams.set("__cdck_challenge", "verify");
+    verificationURL.hash = "";
+    const response = await fetch(verificationURL, {
+      method: "POST",
+      headers: {"content-type": "application/x-www-form-urlencoded"},
+      body: "token=" + encodeURIComponent(data.token) + "&counter=" + counter,
+      credentials: "same-origin",
+      redirect: "error"
+    });
+
+    if (response.status === 204) {
+      location.reload();
+    } else {
+      failed();
+    }
+  } catch (_error) {
+    failed();
+  }
+}());
+
+  </script>
+</body>
+</html>

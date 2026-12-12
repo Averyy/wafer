@@ -7,6 +7,7 @@ import wreq.exceptions
 from wreq import Emulation
 
 from tests.conftest import (
+    FETCH_REDIRECT_METHODS,
     MockResponse,
     make_async_session,
     make_sync_session,
@@ -1283,6 +1284,91 @@ class TestRedirectFollowing:
         assert resp.history[0].url == "https://start.com/"
         assert resp.url == "https://b.com/step2"
 
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    def test_a_head_stays_a_head_across_a_302(self, make):
+        # Browsers and the native-TLS transport keep HEAD on a 301, 302 or
+        # 303; wafer sent the next hop as a GET.
+        import asyncio
+        import inspect
+
+        session, mock = make(
+            [
+                MockResponse(302, {"location": "https://example.com/new"}, ""),
+                MockResponse(200, body=""),
+            ]
+        )
+        result = session.head("https://example.com/old")
+        if inspect.isawaitable(result):
+            asyncio.run(result)
+        assert [str(method) for method, _, _ in mock.request_log] == [
+            "Method.HEAD",
+            "Method.HEAD",
+        ]
+
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    def test_a_head_answer_is_not_an_empty_body(self, make):
+        # A HEAD answer never has a body: every HEAD 200 was retried as an
+        # empty one and then raised EmptyResponse.
+        import asyncio
+        import inspect
+
+        session, mock = make([MockResponse(200, body="")])
+        with patch("wafer._sync.time.sleep"), patch("asyncio.sleep"):
+            result = session.head("https://example.com/")
+            if inspect.isawaitable(result):
+                result = asyncio.run(result)
+        assert result.status_code == 200
+        assert mock.request_count == 1
+
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    def test_a_303_leaves_the_upload_behind(self, make):
+        # The GET a 303 made of a POST dropped body=, form= and json= but
+        # sent multipart= on.
+        import asyncio
+        import inspect
+
+        import wreq
+
+        session, mock = make(
+            [
+                MockResponse(303, {"location": "https://example.com/done"}, ""),
+                MockResponse(200, body="ok"),
+            ]
+        )
+        upload = wreq.Multipart(wreq.Part("f", b"x"))
+        result = session.post("https://example.com/upload", multipart=upload)
+        if inspect.isawaitable(result):
+            asyncio.run(result)
+        (_, _, sent), (method, _, followed) = mock.request_log
+        assert "multipart" in sent
+        assert str(method) == "Method.GET"
+        assert "multipart" not in followed
+
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    @pytest.mark.parametrize("method, status, then", FETCH_REDIRECT_METHODS)
+    def test_a_redirect_changes_the_method_as_fetch_does(
+        self, make, method, status, then
+    ):
+        # wafer made every method but GET and HEAD a GET on a 301 or 302: a
+        # PUT, DELETE or PATCH that a 301 moved went on as a GET, without
+        # its body.
+        import asyncio
+        import inspect
+
+        session, mock = make(
+            [
+                MockResponse(status, {"location": "https://example.com/new"}, ""),
+                MockResponse(200, body="ok"),
+            ]
+        )
+        result = session.request(method, "https://example.com/old", body=b"x")
+        if inspect.isawaitable(result):
+            asyncio.run(result)
+        (_, _, sent), (followed_method, _, followed) = mock.request_log
+        assert sent.get("body") == b"x"
+        assert str(followed_method) == f"Method.{then}"
+        assert followed.get("body") == (b"x" if then == method else None)
+
     @patch("wafer._sync.time.sleep")
     def test_history_empty_without_redirect(self, mock_sleep):
         session, _ = make_sync_session([MockResponse(200, body="ok")])
@@ -1563,3 +1649,72 @@ class TestConnectionFailureReason:
             with pytest.raises(ConnectionFailed) as excinfo:
                 session.get("https://example.com/")
         assert "resolver refused the name" in str(excinfo.value)
+
+    @pytest.mark.parametrize("kind", ["sync", "async"])
+    @pytest.mark.parametrize("route", ["socks5h", "pinned"])
+    def test_a_proxied_or_pinned_host_is_never_looked_up(self, kind, route):
+        # The diagnosis asked the local resolver for the target on every
+        # route: a failed request through a proxy, or to a pinned host,
+        # handed the name to the resolver the route keeps it from.
+        import asyncio
+        import socket
+
+        from wafer import AsyncSession, SyncSession
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        if route == "pinned":
+            options = {"resolve": {"hidden.test": ["127.0.0.1"]}}
+            url = f"https://hidden.test:{port}/"
+        else:
+            options = {"proxy": f"{route}://127.0.0.1:{port}"}
+            url = "https://hidden.test/"
+        options.update(max_retries=0, max_rotations=0, timeout=5)
+        looked_up = []
+
+        def getaddrinfo(host, *args, **kwargs):
+            looked_up.append(host)
+            raise OSError("no lookup on this route")
+
+        with patch("wafer._base.socket.getaddrinfo", getaddrinfo):
+            with pytest.raises(ConnectionFailed):
+                if kind == "sync":
+                    SyncSession(**options).get(url)
+                else:
+                    asyncio.run(AsyncSession(**options).get(url))
+        assert "hidden.test" not in looked_up
+
+
+class TestRequestsWreqCannotBuild:
+    """A request wreq refuses to build (a host with no IDNA form, a header
+    value with a line break) fails the same way on every attempt. It was
+    retried with backoff, about 9 s at the default max_retries=3, before the
+    same ConnectionFailed (wreq 0.13.0 and 0.13.1)."""
+
+    ERRORS = [
+        wreq.exceptions.BuilderError(
+            "is_builder error: wreq::Error { kind: Builder, source: IdnaError }"
+        ),
+        RuntimeError("Invalid header value: InvalidHeaderValue"),
+    ]
+
+    @pytest.mark.parametrize("error", ERRORS, ids=["builder", "header"])
+    def test_sync_raises_at_once(self, error):
+        session, mock = make_sync_session(
+            [error, MockResponse(200, body="OK")], max_retries=3
+        )
+        with patch("wafer._sync.time.sleep"), pytest.raises(ConnectionFailed):
+            session.get("https://example.com")
+        assert mock.request_count == 1
+
+    @pytest.mark.parametrize("error", ERRORS, ids=["builder", "header"])
+    @pytest.mark.asyncio
+    async def test_async_raises_at_once(self, error):
+        session, mock = make_async_session(
+            [error, MockResponse(200, body="OK")], max_retries=3
+        )
+        with patch("asyncio.sleep"), pytest.raises(ConnectionFailed):
+            await session.get("https://example.com")
+        assert mock.request_count == 1

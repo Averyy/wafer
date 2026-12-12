@@ -353,6 +353,23 @@ class TestSyncFlow:
         )
 
     @patch("time.sleep")
+    def test_a_solve_skipped_for_the_requests_proxy_is_no_miss(self, _sleep):
+        # The browser never ran for the proxied request, so a later request
+        # through the browser's own route still gets the page's solve.
+        solver = MockBrowserSolver(result=_session_cookie())
+        solver.proxy_server = None
+        session, client = make_sync_session(
+            [_block(), _widget_page(), _block(), _widget_page(), _data()],
+            browser_solver=solver,
+            use_cookie_jar=True,
+        )
+        with pytest.raises(RequestBlocked):
+            session.get(API, headers={"Referer": PAGE}, proxy="http://127.0.0.1:9")
+        assert solver.solve_kwargs == []
+        assert session.get(API, headers={"Referer": PAGE}).status_code == 200
+        assert len(solver.solve_kwargs) == 1
+
+    @patch("time.sleep")
     def test_a_failed_solve_is_not_later_read_as_passed(self, _sleep):
         # An origin 403 behind Cloudflare takes the usual 403 path after the
         # failed solve; its next refusal must not be noted as a passed solve.
@@ -1021,6 +1038,27 @@ class TestAsyncFlow:
         assert solver.solve_kwargs == []
         assert len(client.request_log) == 1
 
+    @pytest.mark.asyncio
+    async def test_a_solve_skipped_for_the_requests_proxy_is_no_miss(self):
+        # As TestSyncFlow's: the browser never ran for the proxied request,
+        # so a later one through the browser's own route still gets a solve.
+        solver = MockBrowserSolver(result=_session_cookie())
+        solver.proxy_server = None
+        session, client = make_async_session(
+            [_block(), _widget_page(), _block(), _widget_page(), _data()],
+            browser_solver=solver,
+            use_cookie_jar=True,
+        )
+        with patch("asyncio.sleep"):
+            with pytest.raises(RequestBlocked):
+                await session.get(
+                    API, headers={"Referer": PAGE}, proxy="http://127.0.0.1:9"
+                )
+            assert solver.solve_kwargs == []
+            resp = await session.get(API, headers={"Referer": PAGE})
+        assert resp.status_code == 200
+        assert len(solver.solve_kwargs) == 1
+
 
 class TestClassification:
     def test_the_origins_403_is_not_a_js_challenge(self):
@@ -1053,6 +1091,18 @@ class TestClassification:
                 True,
             ),
             ("<script>unclosed(", True),
+            # A script that never runs: quoted in a comment or a <textarea>
+            # (an embed code to copy), a data block, or a custom element.
+            ("<!-- <script>old()</script> -->", False),
+            (
+                '<textarea><script src="https://cdn.example/embed.js"></script>'
+                "</textarea>",
+                False,
+            ),
+            ('<script type="application/json">{"a": 1}</script>', False),
+            ("<script-loader></script-loader>", False),
+            # A tag the markup scan cannot read as an element still counts.
+            ('<script data-x="a<b">run()</script>', True),
         ],
     )
     def test_has_page_script(self, body, own):

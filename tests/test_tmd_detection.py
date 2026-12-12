@@ -11,14 +11,16 @@ import contextlib
 import json
 import pathlib
 import re
-import signal
-import threading
-import time
 from unittest.mock import patch
 
 import pytest
 
-from tests.conftest import MockResponse, make_async_session, make_sync_session
+from tests.conftest import (
+    MockResponse,
+    hard_bound,
+    make_async_session,
+    make_sync_session,
+)
 from wafer import _tmd
 from wafer._base import (
     _is_challengeable_content_type,
@@ -64,31 +66,6 @@ _OTHER_URLS = ("https://github.com/some/repo/issues/4", None)
 
 def _detect(body: str, url: str | None, status: int = 200):
     return detect_challenge(status, _HTML, body, url=url)
-
-
-@contextlib.contextmanager
-def _hard_bound(seconds: float):
-    """Raise inside the block once *seconds* pass, so a super-linear
-    regression fails instead of hanging the suite (SIGALRM interrupts a
-    regex match too). A no-op without SIGALRM (Windows) or off the main
-    thread, where the callers' elapsed-time asserts still apply."""
-    if (
-        not hasattr(signal, "setitimer")
-        or threading.current_thread() is not threading.main_thread()
-    ):
-        yield
-        return
-
-    def overrun(signum, frame):
-        raise TimeoutError(f"over the {seconds} s bound")
-
-    previous = signal.signal(signal.SIGALRM, overrun)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def _filler(chars: int) -> str:
@@ -1207,6 +1184,162 @@ class TestTMDHost:
         assert _detect(on, None) == ChallengeType.TMD
 
 
+# The longest issued URL extraction may hand on: the host read back, the path
+# and the bounded query, with room to spare.
+_URL_BOUND = 16_384
+
+
+class _OverRead(BaseException):
+    """A scanner was handed more than its bound. A BaseException, so that it
+    stops a super-linear scan at once, through the parser's and the
+    detectors' own exception handling."""
+
+
+class _Reads:
+    """Characters handed to each scanner while a block runs, each against a
+    bound: the work these tests hold to the input's size, where a clock
+    would measure the machine. A charge past a bound raises _OverRead."""
+
+    def __init__(self):
+        self.charged: dict[str, int] = {}
+
+    def charge(self, name: str, chars: int, bound: int) -> None:
+        total = self.charged.get(name, 0) + chars
+        self.charged[name] = total
+        if total > bound:
+            raise _OverRead(f"{name}: {total}, over {bound}")
+
+
+class _CountedPattern:
+    """A compiled pattern that charges the window each call reads."""
+
+    def __init__(self, pattern, reads: _Reads, name: str, bound: int):
+        self._pattern, self._reads, self._name, self._bound = (
+            pattern, reads, name, bound,
+        )
+
+    def _charge(self, string, pos=0, endpos=None):
+        end = len(string) if endpos is None else min(endpos, len(string))
+        self._reads.charge(self._name, max(0, end - pos), self._bound)
+
+    def search(self, string, *window):
+        self._charge(string, *window)
+        return self._pattern.search(string, *window)
+
+    def finditer(self, string, *window):
+        self._charge(string, *window)
+        return self._pattern.finditer(string, *window)
+
+    def split(self, string, maxsplit=0):
+        self._charge(string)
+        return self._pattern.split(string, maxsplit=maxsplit)
+
+
+@contextlib.contextmanager
+def _scanner_reads(body: str):
+    """Hand the TMD scanners no more than *body* holds: the document parser
+    its first MAX_PARSE_CHARS once, and the script masker and the refresh
+    reader together no more than the parser got (each script and refresh
+    content in it once)."""
+    reads = _Reads()
+    limit = min(len(body), MAX_PARSE_CHARS)
+    feed = _tmd._PunishDocument.feed
+    mask, refresh = _tmd._mask_script, _tmd._refresh_url
+
+    def counted_feed(self, data):
+        reads.charge("characters parsed", len(data), limit)
+        return feed(self, data)
+
+    def counted_mask(source, *args, **kwargs):
+        reads.charge("script and refresh characters", len(source), limit)
+        return mask(source, *args, **kwargs)
+
+    def counted_refresh(content):
+        reads.charge("script and refresh characters", len(content), limit)
+        return refresh(content)
+
+    with (
+        patch.object(_tmd._PunishDocument, "feed", counted_feed),
+        patch.object(_tmd, "_mask_script", counted_mask),
+        patch.object(_tmd, "_refresh_url", counted_refresh),
+    ):
+        yield reads
+
+
+@contextlib.contextmanager
+def _url_reads():
+    """Hold issued-URL extraction to bounded windows: one search of the
+    body's first MAX_PARSE_CHARS, a look back of at most the host lookback,
+    and no URL step (unescape, urljoin, urlparse) handed more than
+    _URL_BOUND characters at a time."""
+    from wafer import _base
+
+    reads = _Reads()
+    search = _CountedPattern(
+        _base._TMD_PUNISH_IN_BODY_RE, reads, "body characters searched", MAX_PARSE_CHARS
+    )
+    stop = _CountedPattern(
+        _base._TMD_URL_STOP_RE,
+        reads,
+        "characters looked back at or cut",
+        _base._TMD_HOST_LOOKBACK + _URL_BOUND,
+    )
+
+    def per_call(name):
+        function = getattr(_base, name)
+        label = f"characters one {name} call read"
+
+        def counted(*args, **kwargs):
+            chars = sum(len(a) for a in args if isinstance(a, str))
+            reads.charged[label] = 0
+            reads.charge(label, chars, _URL_BOUND)
+            return function(*args, **kwargs)
+
+        return patch.object(_base, name, counted)
+
+    with (
+        patch.object(_base, "_TMD_PUNISH_IN_BODY_RE", search),
+        patch.object(_base, "_TMD_URL_STOP_RE", stop),
+        per_call("unescape"),
+        per_call("urljoin"),
+        per_call("urlparse"),
+    ):
+        yield reads
+
+
+@contextlib.contextmanager
+def _fields_decoded():
+    """Allow at most two decodes (a name and a value) per query field
+    _tmd_is_recaptcha_challenge may read. parse_qs decodes each with
+    urllib.parse.unquote."""
+    import urllib.parse
+
+    from wafer._base import _TMD_MAX_QUERY_FIELDS
+
+    reads = _Reads()
+    unquote = urllib.parse.unquote
+
+    def counted(string, *args, **kwargs):
+        reads.charge("query decodes", 1, 2 * _TMD_MAX_QUERY_FIELDS)
+        return unquote(string, *args, **kwargs)
+
+    with patch("urllib.parse.unquote", counted):
+        yield reads
+
+
+def _within(call, *counters):
+    """*call*() with each counter open: one handed more than its bound fails
+    the test. hard_bound is only a hang guard; the work is what is held."""
+    try:
+        with contextlib.ExitStack() as stack:
+            for counter in counters:
+                stack.enter_context(counter)
+            stack.enter_context(hard_bound(5.0))
+            return call()
+    except _OverRead as over:
+        pytest.fail(str(over))
+
+
 class TestIssuedURL:
     """_tmd_punish_url_from_body: the URL the document loads, else the first
     issued URL the body names (MTop's JSON), within bounded work."""
@@ -1336,24 +1469,26 @@ class TestIssuedURL:
         ],
     )
     def test_extraction_is_bounded(self, body):
-        """HEAD's pattern took 10.7 s on the redirect plus 40,000 slashes."""
-        start = time.perf_counter()
-        with _hard_bound(2.0):
+        """HEAD's pattern took 10.7 s on the redirect plus 40,000 slashes,
+        and an unbounded query went whole through every URL step."""
+
+        def extract():
             issued = _tmd_punish_url_from_body(body, self._APP)
-            attempts = _tmd_browser_attempt_count(180.0, issued or self._APP)
-        assert time.perf_counter() - start < 2.0
-        assert issued is None or len(issued) < 16_384
+            return issued, _tmd_browser_attempt_count(180.0, issued or self._APP)
+
+        issued, attempts = _within(extract, _scanner_reads(body), _url_reads())
+        assert issued is None or len(issued) < _URL_BOUND
         assert attempts == 3
 
     def test_query_fields_are_bounded(self):
+        """parse_qs read all 2,000,000 fields of the query."""
         issued = (
             "https://acs.aliexpress.com" + _P + "?" + "a&" * 2_000_000
             + "action=captcharecaptcha"
         )
-        start = time.perf_counter()
-        with _hard_bound(2.0):
-            assert not _tmd_is_recaptcha_challenge(issued)
-        assert time.perf_counter() - start < 2.0
+        assert not _within(
+            lambda: _tmd_is_recaptcha_challenge(issued), _fields_decoded()
+        )
         assert _tmd_is_recaptcha_challenge(
             "https://acs.aliexpress.com" + _P + "?x5secdata=a&action=captcharecaptcha"
         )
@@ -1362,24 +1497,19 @@ class TestIssuedURL:
 class TestHostileInput:
     """Each input reaches the scanner it targets and stays linear.
 
-    Bounds are per call and generous: the worst measured (Python 3.14 and
-    3.12, 2026-12-02) is ~0.2 s, for 512 KB of nothing but tags. The regex
-    scan this replaced took 6 s on the 400 KB body of whitespace runs below.
-    _hard_bound turns a regression into a failure rather than a hang.
+    Linear is held as work, not time: each call hands the scanners no more
+    than the body holds (_scanner_reads). The regex scan this replaced took
+    6 s on the 400 KB body of whitespace runs below; a regex that backtracks
+    inside one call cannot be counted, and hard_bound fails it rather than
+    let it hang.
     """
 
-    BOUND = 5.0
-
-    def _timed(self, body):
-        """``(target, detected)``, each call held to BOUND seconds."""
-        results = []
-        for call in (find_tmd_punish_target, lambda b: _detect(b, None)):
-            start = time.perf_counter()
-            with _hard_bound(self.BOUND):
-                results.append(call(body))
-            elapsed = time.perf_counter() - start
-            assert elapsed < self.BOUND, f"{elapsed:.2f}s"
-        return tuple(results)
+    def _scan(self, body):
+        """``(target, detected)``, each call within _scanner_reads."""
+        return tuple(
+            _within(lambda: call(body), _scanner_reads(body))
+            for call in (find_tmd_punish_target, lambda b: _detect(b, None))
+        )
 
     def test_whitespace_runs_in_meta_content(self):
         bodies = [
@@ -1391,44 +1521,44 @@ class TestHostileInput:
         with patch.object(_tmd, "_refresh_url", wraps=_tmd._refresh_url) as spy:
             for body in bodies:
                 assert len(body) < MAX_PARSE_CHARS
-                assert self._timed(body) == (None, None)
+                assert self._scan(body) == (None, None)
         # Each body is read twice (the helper, then detect_challenge).
         assert spy.call_count == 2 * (1 + 1 + 200 + 100)
         # The same whitespace before a real target is still a refresh.
         body = '<meta content="' + " " * 400_000 + "0;url=" + _P + '">'
-        assert self._timed(body)[0] == _P
+        assert self._scan(body)[0] == _P
 
     def test_thousands_of_script_openers(self):
-        assert self._timed(_P + "<script " * 200_000) == (None, None)
-        assert self._timed(_P + "<script" * 200_000) == (None, None)
+        assert self._scan(_P + "<script " * 200_000) == (None, None)
+        assert self._scan(_P + "<script" * 200_000) == (None, None)
         scripts = ('<script>var a="' + _P + '?x=1";</script>') * 9_000
         assert len(scripts) < MAX_PARSE_CHARS
         with patch.object(_tmd, "_mask_script", wraps=_tmd._mask_script) as spy:
-            assert self._timed(scripts) == (None, None)
+            assert self._scan(scripts) == (None, None)
         assert spy.call_count == 2 * 9_000
 
     def test_unclosed_comment_and_tag(self):
-        assert self._timed("<!--" + _P + "x" * 2_000_000) == (None, None)
-        assert self._timed(("<!--" + _P) * 50_000) == (None, None)
-        assert self._timed("<a " + _P + "b" * 2_000_000) == (None, None)
-        assert self._timed(("<a " + _P) * 50_000) == (None, None)
+        assert self._scan("<!--" + _P + "x" * 2_000_000) == (None, None)
+        assert self._scan(("<!--" + _P) * 50_000) == (None, None)
+        assert self._scan("<a " + _P + "b" * 2_000_000) == (None, None)
+        assert self._scan(("<a " + _P) * 50_000) == (None, None)
 
     def test_five_megabyte_body_is_judged_on_its_head(self):
         tail = "<p>" + "x" * 5_000_000 + "</p>" + _REDIRECT
-        assert self._timed(tail) == (None, None)
+        assert self._scan(tail) == (None, None)
         head = _REDIRECT + "<p>" + "x" * 5_000_000 + "</p>"
-        assert self._timed(head) == (_P + "?x=1", ChallengeType.TMD)
+        assert self._scan(head) == (_P + "?x=1", ChallengeType.TMD)
         dense = _P + "<a>" * 1_700_000
-        assert self._timed(dense) == (None, None)
+        assert self._scan(dense) == (None, None)
 
     def test_long_character_references(self):
         """More than 4300 decimal digits makes html.unescape raise, which
         ended the parse before the redirect behind it was read."""
         for digits in ("9" * 5_000, "0" * 5_000 + "65"):
             body = '<a title="&#' + digits + ';">&#' + digits + ";</a>" + _REDIRECT
-            assert self._timed(body) == (_P + "?x=1", ChallengeType.TMD)
+            assert self._scan(body) == (_P + "?x=1", ChallengeType.TMD)
         many = ("<p>&#" + "9" * 5_000 + ";</p>") * 90 + _REDIRECT
-        assert self._timed(many) == (_P + "?x=1", ChallengeType.TMD)
+        assert self._scan(many) == (_P + "?x=1", ChallengeType.TMD)
 
     @pytest.mark.parametrize(
         "script",
@@ -1447,33 +1577,33 @@ class TestHostileInput:
         body = "<script>" + script + "</script>"
         assert len(body) < MAX_PARSE_CHARS
         with patch.object(_tmd, "_mask_script", wraps=_tmd._mask_script) as spy:
-            self._timed(body)
+            self._scan(body)
         assert spy.called
 
     def test_long_concatenation_chain_still_navigates(self):
         body = "<script>location.href=" + "a+" * 200_000 + '"' + _P + '"</script>'
-        assert self._timed(body) == (_P, ChallengeType.TMD)
+        assert self._scan(body) == (_P, ChallengeType.TMD)
 
     def test_many_navigations_after_a_variable(self):
         body = (
             '<script>var u="' + _P + '"</script><script>'
             + "location.href=v;" * 25_000 + "location.replace(u)</script>"
         )
-        assert self._timed(body) == (_P, ChallengeType.TMD)
+        assert self._scan(body) == (_P, ChallengeType.TMD)
 
     def test_script_cut_by_the_cap_is_read(self):
         """Its end tag lies past the cap, and the browser runs it."""
         cap = MAX_PARSE_CHARS
         for rest in ("var s = '" + "x" * cap + "';", "x;" * cap):
             body = "<script>location.href='" + _P + "?x=1'; " + rest + "</script>"
-            assert self._timed(body) == (_P + "?x=1", ChallengeType.TMD)
+            assert self._scan(body) == (_P + "?x=1", ChallengeType.TMD)
 
     def test_script_open_at_the_real_end_never_runs(self):
         """The HTML standard marks a script still open at the end of the
         document "already started" (the "text" insertion mode's end-of-file
         step), so a browser never runs it."""
         body = '<script>location.href="' + _P + '?x=1"'
-        assert self._timed(body) == (None, None)
+        assert self._scan(body) == (None, None)
 
 
 class TestBxpunishHeader:

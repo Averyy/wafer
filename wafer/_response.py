@@ -109,6 +109,12 @@ class WaferResponse:
     - ``cookies``: dict[str, str] of cookies set by this response
     - ``ok``: True if 200 <= status_code < 300
     - ``needs_render``: True if the body looks like a client-rendered shell
+    - ``challenge_type``: the WAF challenge or block this response is, else
+      None (set on a challenge returned under ``max_rotations=0`` and on a
+      ``ChallengeDetected``'s ``response``)
+    - ``browser_outcome``: on a challenge response, how the request's browser
+      attempt at this URL ended, the same value as
+      ``ChallengeDetected.browser_outcome``; None on every other response
     - ``json()``: parsed JSON
     - ``raise_for_status()``: raises WaferHTTPError if not ok
     """
@@ -124,6 +130,7 @@ class WaferResponse:
         "url",
         "history",
         "challenge_type",
+        "browser_outcome",
         "was_retried",
         "retries",
         "rotations",
@@ -131,6 +138,8 @@ class WaferResponse:
         "elapsed",
         "emulation",
         "_raw",
+        "_page_url",
+        "_another_page",
     )
 
     def __init__(
@@ -151,6 +160,7 @@ class WaferResponse:
         emulation: str | None = None,
         raw=None,
         raw_set_cookie: list[str] | None = None,
+        browser_outcome: str | None = None,
     ):
         self.status_code = status_code
         # Derive content from text if not explicitly provided
@@ -172,6 +182,7 @@ class WaferResponse:
             list(history) if history is not None else []
         )
         self.challenge_type = challenge_type
+        self.browser_outcome = browser_outcome
         self.was_retried = was_retried
         self.retries = retries
         self.rotations = rotations
@@ -182,6 +193,14 @@ class WaferResponse:
         # lets callers diagnose which fingerprint served a 403/regression.
         self.emulation = emulation
         self._raw = raw
+        # A browser result's page address, as its script left it: what
+        # Chrome's next navigation sends as the Referer (see
+        # BaseSession._record_response_url). None elsewhere.
+        self._page_url: str | None = None
+        # A browser render's verdict that its page is not the request's
+        # answer (CapturedResponse._another_page), which
+        # BaseSession._render_landing_allowed then refuses. None elsewhere.
+        self._another_page: bool | None = None
 
     @property
     def content(self) -> bytes:

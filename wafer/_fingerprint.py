@@ -770,8 +770,18 @@ def family_headers(family: str | None) -> dict[str, str] | None:
 #
 # The iframe shapes are an embed loaded with the page, so there is no user
 # activation and no Sec-Fetch-User.
+#
+# "host" and "connection" order only HTTP/1.1, where both browsers send Host
+# first and "Connection: keep-alive": Chrome second, Firefox after the headers
+# it knows when it opens the request (Origin and Sec-Fetch-Storage-Access)
+# and before Referer and Cookie. Measured 2026-12-10 on loopback HTTP/1.1
+# (Chrome 159.0.8154.59, Playwright's Firefox 157), every shape here, same-
+# origin and credentialed cross-site. HTTP/2 gets neither: wreq adds Host only
+# on an HTTP/1 connection, and wafer adds Connection only to http:// URLs
+# (BaseSession._add_connection, docs/ref-wreq.md).
 _EMBED_HEADER_ORDER: dict[tuple[str, str], tuple[str, ...]] = {
     ("chromium", "xhr"): (
+        "host", "connection",
         "content-length", "sec-ch-ua-platform", "user-agent", "sec-ch-ua",
         "content-type", "sec-ch-ua-mobile", "accept", "origin",
         "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
@@ -779,6 +789,7 @@ _EMBED_HEADER_ORDER: dict[tuple[str, str], tuple[str, ...]] = {
         "accept-language", "cookie", "priority",
     ),
     ("chromium", "xhr-jquery"): (
+        "host", "connection",
         "content-length", "sec-ch-ua-platform", "x-requested-with",
         "user-agent", "accept", "sec-ch-ua", "content-type",
         "sec-ch-ua-mobile", "origin", "sec-fetch-site", "sec-fetch-mode",
@@ -786,6 +797,7 @@ _EMBED_HEADER_ORDER: dict[tuple[str, str], tuple[str, ...]] = {
         "accept-encoding", "accept-language", "cookie", "priority",
     ),
     ("chromium", "iframe"): (
+        "host", "connection",
         "content-length", "cache-control", "sec-ch-ua", "sec-ch-ua-mobile",
         "sec-ch-ua-platform", "upgrade-insecure-requests", "content-type",
         "user-agent", "origin", "accept", "sec-fetch-site", "sec-fetch-mode",
@@ -793,23 +805,28 @@ _EMBED_HEADER_ORDER: dict[tuple[str, str], tuple[str, ...]] = {
         "accept-encoding", "accept-language", "cookie", "priority",
     ),
     ("firefox", "xhr"): (
+        "host",
         "user-agent", "accept", "accept-language", "accept-encoding",
         "referer", "content-type", "content-length", "origin",
-        "sec-fetch-storage-access", "cookie", "sec-fetch-dest",
+        "sec-fetch-storage-access", "connection", "cookie", "sec-fetch-dest",
         "sec-fetch-mode", "sec-fetch-site", "priority", "te",
     ),
+    # Also any XMLHttpRequest a page's script makes with only Content-Type
+    # set (Akamai's verify call, measured 2026-12-10 over HTTP/2 and 1.1).
     ("firefox", "xhr-jquery"): (
+        "host",
         "user-agent", "accept", "accept-language", "accept-encoding",
         "content-type", "x-requested-with", "content-length", "origin",
-        "sec-fetch-storage-access", "referer", "cookie", "sec-fetch-dest",
-        "sec-fetch-mode", "sec-fetch-site", "te",
+        "sec-fetch-storage-access", "connection", "referer", "cookie",
+        "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "te",
     ),
     ("firefox", "iframe"): (
+        "host",
         "user-agent", "accept", "accept-language", "accept-encoding",
         "sec-fetch-storage-access", "content-type", "content-length",
-        "origin", "referer", "cookie", "upgrade-insecure-requests",
-        "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "priority",
-        "te",
+        "origin", "connection", "referer", "cookie",
+        "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode",
+        "sec-fetch-site", "priority", "te",
     ),
 }
 
@@ -853,9 +870,15 @@ def embed_header_family(emulation: Emulation) -> str | None:
 def _h1_header_case(name: str) -> str:
     # wreq's orig_headers fixes the name's case as well as its position, which
     # shows on HTTP/1.1. Both browsers send Title-Case there, except Chrome's
-    # client hints, which stay lowercase.
-    if name.startswith("sec-ch-ua") or name == "te":
+    # client hints, which stay lowercase. TE is spelled as Gecko spells it
+    # ("TE", nsHttpAtomList.h): Firefox sends it only over HTTP/2, but wreq's
+    # Firefox set carries it whatever the protocol, so an https server that
+    # answers only HTTP/1.1 gets it (docs/ref-wreq.md), and a lowercase "te"
+    # there stood out among the Title-Case names.
+    if name.startswith("sec-ch-ua"):
         return name
+    if name == "te":
+        return "TE"
     return "-".join(part.capitalize() for part in name.split("-"))
 
 
@@ -875,8 +898,12 @@ HIGH_ENTROPY_HINTS = frozenset(
 # Chrome's top-level navigation order, GET and form POST, with the requested
 # high-entropy hints in place. Captured 2026-09-27 from Google Chrome
 # 153.0.8010.53 on a site that sent Accept-CH; without hints it reduces to the
-# plain navigation order (sec-ch-ua, -mobile, -platform, ...).
+# plain navigation order (sec-ch-ua, -mobile, -platform, ...). Chrome 159
+# (2026-12-10) sends the same order, with Origin in its slot on every form
+# POST, and over HTTP/1.1 puts Host and "Connection: keep-alive" first (see
+# _EMBED_HEADER_ORDER).
 _CHROMIUM_NAVIGATION_ORDER = (
+    "host", "connection",
     "content-length", "cache-control", "sec-ch-ua", "sec-ch-ua-mobile",
     "sec-ch-ua-full-version", "sec-ch-ua-arch", "sec-ch-ua-platform",
     "sec-ch-ua-platform-version", "sec-ch-ua-model", "sec-ch-ua-bitness",
@@ -887,14 +914,584 @@ _CHROMIUM_NAVIGATION_ORDER = (
 )
 
 
-def chromium_navigation_order() -> list[str]:
-    """Wire order (and HTTP/1.1 casing) of a Chrome/Edge navigation."""
-    return [_h1_header_case(n) for n in _CHROMIUM_NAVIGATION_ORDER]
+def chromium_navigation_order(*, hints_after_fetch: bool = False) -> list[str]:
+    """Wire order (and HTTP/1.1 casing) of a Chrome/Edge navigation.
+
+    *hints_after_fetch*: the order of a redirect hop. Chrome sends the client
+    hints after Sec-Fetch-Dest on every hop of a navigation's redirect chain,
+    secure or not, GET or POST (Chrome 159 over HTTP/1.1 and HTTP/2,
+    2026-12-10, see docs/ref-sec-fetch.md).
+    """
+    order = list(_CHROMIUM_NAVIGATION_ORDER)
+    if hints_after_fetch:
+        hints = [n for n in order if n.startswith("sec-ch-ua")]
+        order = [n for n in order if not n.startswith("sec-ch-ua")]
+        at = order.index("sec-fetch-dest") + 1
+        order[at:at] = hints
+    return [_h1_header_case(n) for n in order]
 
 
-def embed_header_order(kind: str, embed: str) -> list[str]:
-    """Wire order (and HTTP/1.1 casing) for an embed request of shape ``kind``."""
-    return [_h1_header_case(n) for n in _EMBED_HEADER_ORDER[(kind, embed)]]
+# Firefox's top-level navigation, GET and form POST. Captured 2026-12-10 from
+# Playwright's Firefox 157 over HTTP/2 and HTTP/1.1, https and plain http,
+# with a cookie set. Outside a secure context it sends no Fetch Metadata, and
+# it sends TE only over HTTP/2; Connection and Host only go over HTTP/1.1.
+# wreq's own Firefox order covers only the headers it supplies and appended
+# Referer, Cookie, Content-Type, Content-Length and Origin after TE.
+_FIREFOX_NAVIGATION_ORDER = (
+    "host", "user-agent", "accept", "accept-language", "accept-encoding",
+    "content-type", "content-length", "origin", "connection", "referer",
+    "cookie", "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode",
+    "sec-fetch-site", "sec-fetch-user", "priority", "te",
+)
+
+
+def firefox_navigation_order(*, redirected_post: bool = False) -> list[str]:
+    """Wire order (and HTTP/1.1 casing) of a Firefox navigation.
+
+    *redirected_post*: a form POST that a 307/308 sent on, where Firefox
+    puts Referer before Origin (Firefox 157, 2026-12-10, a 307 from
+    http://plain.test to https://capture.test over HTTP/2; the Cookie and
+    Connection slots of such a hop were not measured and keep their order).
+    """
+    order = list(_FIREFOX_NAVIGATION_ORDER)
+    if redirected_post:
+        order.remove("referer")
+        order.insert(order.index("origin"), "referer")
+    return [_h1_header_case(n) for n in order]
+
+
+# Safari's requests to a plain http:// URL, which go over HTTP/1.1 with Host
+# first and Cookie and "Connection: keep-alive" last (Apple's network stack
+# writes those two after every header on the request), one order per kind of
+# request. Its order is not one list: each kind of request has its own.
+#
+# Not loopback (no Fetch Metadata, "Accept-Encoding: gzip, deflate"): Safari
+# 26.6.2 on macOS 26.6.2 (two runs, the same) and the iOS Simulator's Safari
+# 26.5 to a LAN address, 2026-12-10: a typed load, a navigation from a page
+# (location.href) with a Referer, the target of a 302, a script-submitted form
+# POST and the favicon, with a cookie set. Loopback (127.0.0.1 and localhost
+# alike: Fetch Metadata, as a secure context, but still gzip and deflate
+# alone) and every kind Safari itself was not driven through: the WebKit
+# 26.6.2 Safari runs on, in a WKWebView on the same Mac, 2026-12-11, whose
+# typed load, navigation from a page, 302 target and form POST to the LAN
+# address matched Safari's captures header for header. iOS's own order was
+# measured only for the four navigations and the favicon; its other kinds use
+# macOS WebKit's.
+#
+# Kinds: "typed" (no page), "page" (a navigation from a page), "redirect" (a
+# GET a redirect sent on), "post" (a form POST), "hop" and "hop-cross" (a form
+# POST a 307/308 sent on, within its origin or out of it), "sync-xhr" (a
+# synchronous XMLHttpRequest, Akamai's verify call), "fetch" (a same-origin
+# fetch() or asynchronous XHR GET, and the favicon), "fetch-cross" (a
+# cross-origin fetch() GET), "fetch-post" (a cross-origin fetch() POST, which
+# a same-origin one, not measured, also gets), and "iframe" (a frame's
+# navigation; a frame's form POST, not measured, gets "post"). A name a kind
+# does not list (jQuery's X-Requested-With, a caller's own) goes before Cookie.
+_SAFARI_SYNC_XHR = (
+    "user-agent", "content-type", "referer", "origin", "content-length",
+    "accept", "accept-language", "priority", "accept-encoding",
+)
+_SAFARI_HTTP1_ORDERS = {
+    False: {
+        "typed": (
+            "user-agent", "upgrade-insecure-requests", "accept",
+            "accept-language", "priority", "accept-encoding",
+        ),
+        "page": (
+            "user-agent", "accept", "upgrade-insecure-requests", "referer",
+            "accept-language", "priority", "accept-encoding",
+        ),
+        "redirect": (
+            "user-agent", "upgrade-insecure-requests", "accept", "referer",
+            "accept-language", "priority", "accept-encoding",
+        ),
+        "post": (
+            "accept", "origin", "content-type", "upgrade-insecure-requests",
+            "user-agent", "referer", "content-length", "accept-language",
+            "priority", "accept-encoding",
+        ),
+        "hop": (
+            "accept", "content-type", "origin", "priority",
+            "upgrade-insecure-requests", "accept-language", "referer",
+            "content-length", "user-agent", "accept-encoding",
+        ),
+        "hop-cross": (
+            "accept", "content-type", "origin", "priority",
+            "upgrade-insecure-requests", "user-agent", "content-length",
+            "accept-language", "referer", "accept-encoding",
+        ),
+        "sync-xhr": _SAFARI_SYNC_XHR,
+        "fetch": (
+            "referer", "accept", "user-agent", "accept-language", "priority",
+            "accept-encoding",
+        ),
+        "fetch-cross": (
+            "user-agent", "accept", "referer", "origin", "accept-language",
+            "priority", "accept-encoding",
+        ),
+        "fetch-post": (
+            "user-agent", "accept", "content-type", "referer", "origin",
+            "content-length", "accept-language", "priority", "accept-encoding",
+        ),
+        "iframe": (
+            "user-agent", "accept", "upgrade-insecure-requests", "referer",
+            "accept-language", "priority", "accept-encoding",
+        ),
+    },
+    True: {
+        "typed": (
+            "sec-fetch-dest", "user-agent", "upgrade-insecure-requests", "accept",
+            "sec-fetch-site", "sec-fetch-mode", "accept-language", "priority",
+            "accept-encoding",
+        ),
+        "page": (
+            "accept", "sec-fetch-site", "upgrade-insecure-requests",
+            "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+            "accept-language", "priority", "accept-encoding",
+        ),
+        "redirect": (
+            "accept", "sec-fetch-site", "priority", "upgrade-insecure-requests",
+            "sec-fetch-mode", "user-agent", "accept-language", "sec-fetch-dest",
+            "referer", "accept-encoding",
+        ),
+        "post": (
+            "accept", "content-type", "origin", "sec-fetch-site",
+            "upgrade-insecure-requests", "sec-fetch-mode", "user-agent",
+            "referer", "sec-fetch-dest", "content-length", "accept-language",
+            "priority", "accept-encoding",
+        ),
+        "hop": (
+            "content-type", "accept", "sec-fetch-site", "priority",
+            "accept-language", "sec-fetch-mode", "origin", "user-agent",
+            "referer", "upgrade-insecure-requests", "content-length",
+            "sec-fetch-dest", "accept-encoding",
+        ),
+        "sync-xhr": _SAFARI_SYNC_XHR,
+        "fetch": (
+            "sec-fetch-dest", "user-agent", "accept", "referer", "sec-fetch-site",
+            "sec-fetch-mode", "accept-language", "priority", "accept-encoding",
+        ),
+        "fetch-cross": (
+            "sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent",
+            "referer", "sec-fetch-dest", "accept-language", "priority",
+            "accept-encoding",
+        ),
+        "fetch-post": (
+            "accept", "content-type", "sec-fetch-site", "origin",
+            "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+            "content-length", "accept-language", "priority", "accept-encoding",
+        ),
+        "iframe": (
+            "accept", "sec-fetch-site", "upgrade-insecure-requests",
+            "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+            "accept-language", "priority", "accept-encoding",
+        ),
+    },
+}
+# A loopback hop that left its origin went in the same order as one that did
+# not.
+_SAFARI_HTTP1_ORDERS[True]["hop-cross"] = _SAFARI_HTTP1_ORDERS[True]["hop"]
+# iOS Safari 26.5 (Simulator, LAN address): its navigation from a page goes in
+# the 302 target's order, and its favicon puts User-Agent before Accept.
+_IOS_SAFARI_HTTP1_ORDERS = {
+    "page": _SAFARI_HTTP1_ORDERS[False]["redirect"],
+    "fetch": (
+        "referer", "user-agent", "accept", "accept-language", "priority",
+        "accept-encoding",
+    ),
+}
+
+
+def safari_http1_order(kind: str, request: str, *, secure: bool) -> list[str]:
+    """Wire order and case of a Safari request to a plain http:// URL, from
+    Host to Connection, without the names a caller added (they go before
+    Cookie).
+
+    *kind*: "safari" (macOS) or "ios_safari". *request*: the kind of request
+    (see ``_SAFARI_HTTP1_ORDERS``). *secure*: the URL is loopback, a secure
+    context.
+    """
+    order = _SAFARI_HTTP1_ORDERS[secure][request]
+    if kind == "ios_safari" and not secure:
+        order = _IOS_SAFARI_HTTP1_ORDERS.get(request, order)
+    return [_h1_header_case(n) for n in ("host", *order, "cookie", "connection")]
+
+
+def safari_sync_xhr_order() -> list[str]:
+    """Wire order and case of Safari's synchronous XMLHttpRequest over https
+    (WebKit 26.6.2, HTTP/2 and HTTP/1.1, 2026-12-11): its plain-http order,
+    Cookie and then Connection last, which HTTP/1.1 carries and HTTP/2
+    drops."""
+    return [
+        _h1_header_case(n)
+        for n in ("host", *_SAFARI_SYNC_XHR, "cookie", "connection")
+    ]
+
+
+# Safari's requests over https (macOS): WebKit 26.6.2 on macOS 26.6.2 in a
+# WKWebView (the engine Safari 26.6.2 runs on; its typed navigation matched
+# Safari 26.2/26.3's and its cross-origin fetch() Safari 26.6.2's own, header
+# for header), over HTTP/2 to a local server, 2026-12-11. Over HTTP/1.1 with
+# TLS it sends the same with Host first and Connection last. Cookie goes after
+# every other header, so it is not listed. The order is not one list: it
+# follows from the set of names on the request (a Referer, an Origin, an
+# X-Requested-With each reorder the rest) and from how the request got there.
+# Keyed by (kind, has a Referer). A redirect hop's order (and on a hop back to
+# the page's origin its Sec-Fetch-Site) is a fresh view's: a view that had
+# earlier shown pages of the sites a chain passes through sent some hops
+# another way (docs/ref-sec-fetch.md, "WebKit over https").
+#
+# Requests a page or the user starts: "navigate" (a typed URL with no
+# Referer, a navigation from a page with one, a frame too), "post" (a form
+# POST; with no Referer from a page whose policy is no-referrer), "fetch" and
+# "xhr" (a fetch() and a jQuery-style XMLHttpRequest with X-Requested-With,
+# GET or "-post", to its own origin or "-cross" to another).
+#
+# Redirect hops (see safari_https_hop for a POST's):
+# - A navigation's GET: "redirect" where the hop left Sec-Fetch-Site as it
+#   was, "redirect-into" where it rose (same-origin to cross-site, ...),
+#   whether or not the hop changed origin; "upgraded" and "upgraded-into" the
+#   same after a hop through plain http, which leaves Upgrade-Insecure-Requests
+#   on every later request. With no Referer (a typed URL that redirects) one
+#   order for all. The GET a 302 makes of a form POST is the same.
+# - A frame's GET: "redirect" in a frame that started on its page's origin,
+#   "redirect-into" in one that started on another, "frame-home" when such a
+#   frame is sent to the page's origin.
+# - A fetch()/XHR: "fetch-hop"/"xhr-hop" within its page's origin, "-out" where
+#   the hop left it and "-back" where it returned (WebKit sends no Fetch
+#   Metadata on either), "-cors" from one other origin to another (no
+#   Accept-Language or Priority; Content-Length neither, which wafer cannot
+#   leave off a body). A same-origin fetch() POST takes a form POST's hops.
+_SAFARI_NAVIGATE = (
+    "sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode",
+    "accept-language", "priority", "accept-encoding",
+)
+_SAFARI_FROM_PAGE = (
+    "sec-fetch-dest", "user-agent", "accept", "referer", "sec-fetch-site",
+    "sec-fetch-mode", "accept-language", "priority", "accept-encoding",
+)
+_SAFARI_REDIRECT = (
+    "accept", "sec-fetch-site", "priority", "sec-fetch-mode", "user-agent",
+    "accept-language", "sec-fetch-dest", "referer", "accept-encoding",
+)
+_SAFARI_REDIRECT_INTO = (
+    "accept", "sec-fetch-site", "priority", "sec-fetch-mode", "user-agent",
+    "accept-language", "referer", "sec-fetch-dest", "accept-encoding",
+)
+_SAFARI_REDIRECT_TYPED = (
+    "accept", "sec-fetch-site", "sec-fetch-mode", "user-agent", "accept-language",
+    "sec-fetch-dest", "priority", "accept-encoding",
+)
+_SAFARI_UPGRADED_TYPED = (
+    "accept", "sec-fetch-site", "upgrade-insecure-requests", "sec-fetch-mode",
+    "user-agent", "accept-language", "sec-fetch-dest", "priority",
+    "accept-encoding",
+)
+_SAFARI_POST = (
+    "accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode",
+    "user-agent", "referer", "sec-fetch-dest", "content-length",
+    "accept-language", "priority", "accept-encoding",
+)
+_SAFARI_POST_NO_REFERER = (
+    "accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode",
+    "user-agent", "content-length", "sec-fetch-dest", "accept-language",
+    "priority", "accept-encoding",
+)
+_SAFARI_HTTPS_ORDERS = {
+    ("navigate", False): _SAFARI_NAVIGATE,
+    ("navigate", True): _SAFARI_FROM_PAGE,
+    ("redirect", False): _SAFARI_REDIRECT_TYPED,
+    ("redirect", True): _SAFARI_REDIRECT,
+    ("redirect-into", False): _SAFARI_REDIRECT_TYPED,
+    ("redirect-into", True): _SAFARI_REDIRECT_INTO,
+    ("upgraded", False): _SAFARI_UPGRADED_TYPED,
+    ("upgraded", True): (
+        "accept", "sec-fetch-site", "priority", "upgrade-insecure-requests",
+        "sec-fetch-mode", "user-agent", "accept-language", "sec-fetch-dest",
+        "referer", "accept-encoding",
+    ),
+    ("upgraded-into", False): _SAFARI_UPGRADED_TYPED,
+    ("upgraded-into", True): (
+        "accept", "sec-fetch-site", "priority", "upgrade-insecure-requests",
+        "sec-fetch-mode", "user-agent", "accept-language", "referer",
+        "sec-fetch-dest", "accept-encoding",
+    ),
+    ("frame-home", True): (
+        "accept", "sec-fetch-site", "accept-language", "sec-fetch-mode",
+        "user-agent", "referer", "sec-fetch-dest", "priority", "accept-encoding",
+    ),
+    ("post", False): _SAFARI_POST_NO_REFERER,
+    ("post", True): _SAFARI_POST,
+    ("hop", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "priority", "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+        "accept-language", "accept-encoding",
+    ),
+    ("hop-2", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "priority", "sec-fetch-mode", "accept-language", "referer", "user-agent",
+        "sec-fetch-dest", "accept-encoding",
+    ),
+    ("hop-3", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "priority", "sec-fetch-mode", "user-agent", "referer", "accept-language",
+        "sec-fetch-dest", "accept-encoding",
+    ),
+    ("hop-x", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "referer",
+        "priority", "sec-fetch-mode", "accept-language", "user-agent",
+        "content-length", "sec-fetch-dest", "accept-encoding",
+    ),
+    ("hop-xs", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "referer",
+        "priority", "sec-fetch-mode", "accept-language", "content-length",
+        "sec-fetch-dest", "user-agent", "accept-encoding",
+    ),
+    ("hop-xx", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "referer",
+        "priority", "sec-fetch-mode", "user-agent", "content-length",
+        "accept-language", "sec-fetch-dest", "accept-encoding",
+    ),
+    ("hop-xx2", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "priority", "sec-fetch-mode", "accept-language", "referer",
+        "sec-fetch-dest", "user-agent", "accept-encoding",
+    ),
+    ("hop-b", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "priority", "sec-fetch-mode", "user-agent", "accept-language",
+        "sec-fetch-dest", "referer", "accept-encoding",
+    ),
+    ("hop-c", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "priority", "sec-fetch-mode", "accept-language", "user-agent",
+        "sec-fetch-dest", "referer", "accept-encoding",
+    ),
+    ("hop-b2", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "user-agent",
+        "priority", "sec-fetch-mode", "accept-language", "content-length",
+        "sec-fetch-dest", "referer", "accept-encoding",
+    ),
+    ("upgraded-hop", True): (
+        "content-type", "accept", "sec-fetch-site", "priority", "accept-language",
+        "sec-fetch-mode", "origin", "user-agent", "referer",
+        "upgrade-insecure-requests", "content-length", "sec-fetch-dest",
+        "accept-encoding",
+    ),
+    ("fetch", False): _SAFARI_NAVIGATE,
+    ("fetch", True): _SAFARI_FROM_PAGE,
+    ("fetch-cross", False): (
+        "sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "origin",
+        "sec-fetch-mode", "accept-language", "priority", "accept-encoding",
+    ),
+    ("fetch-cross", True): (
+        "sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent",
+        "referer", "sec-fetch-dest", "accept-language", "priority",
+        "accept-encoding",
+    ),
+    ("fetch-post", False): _SAFARI_POST_NO_REFERER,
+    ("fetch-post", True): _SAFARI_POST,
+    ("fetch-post-cross", False): (
+        "accept", "content-type", "sec-fetch-site", "origin", "sec-fetch-mode",
+        "user-agent", "content-length", "sec-fetch-dest", "accept-language",
+        "priority", "accept-encoding",
+    ),
+    ("fetch-post-cross", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "sec-fetch-mode",
+        "user-agent", "referer", "sec-fetch-dest", "content-length",
+        "accept-language", "priority", "accept-encoding",
+    ),
+    ("xhr", False): (
+        "sec-fetch-dest", "user-agent", "accept", "x-requested-with",
+        "sec-fetch-site", "sec-fetch-mode", "accept-language", "priority",
+        "accept-encoding",
+    ),
+    ("xhr", True): (
+        "accept", "sec-fetch-site", "sec-fetch-mode", "user-agent", "referer",
+        "sec-fetch-dest", "x-requested-with", "accept-language", "priority",
+        "accept-encoding",
+    ),
+    ("xhr-cross", False): (
+        "accept", "sec-fetch-site", "origin", "sec-fetch-mode", "user-agent",
+        "sec-fetch-dest", "x-requested-with", "accept-language", "priority",
+        "accept-encoding",
+    ),
+    ("xhr-cross", True): (
+        "sec-fetch-site", "accept", "origin", "sec-fetch-mode", "user-agent",
+        "referer", "sec-fetch-dest", "x-requested-with", "accept-language",
+        "priority", "accept-encoding",
+    ),
+    ("xhr-post", False): (
+        "accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode",
+        "user-agent", "content-length", "sec-fetch-dest", "x-requested-with",
+        "accept-language", "priority", "accept-encoding",
+    ),
+    ("xhr-post", True): (
+        "accept", "content-type", "origin", "sec-fetch-site", "content-length",
+        "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+        "x-requested-with", "accept-language", "priority", "accept-encoding",
+    ),
+    ("xhr-post-cross", False): (
+        "accept", "content-type", "sec-fetch-site", "origin", "sec-fetch-mode",
+        "user-agent", "content-length", "sec-fetch-dest", "x-requested-with",
+        "accept-language", "priority", "accept-encoding",
+    ),
+    ("xhr-post-cross", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "content-length",
+        "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+        "x-requested-with", "accept-language", "priority", "accept-encoding",
+    ),
+    ("fetch-hop", False): _SAFARI_REDIRECT_TYPED,
+    ("fetch-hop", True): _SAFARI_REDIRECT,
+    ("fetch-hop-out", False): (
+        "origin", "accept", "user-agent", "accept-language", "priority",
+        "accept-encoding",
+    ),
+    ("fetch-hop-out", True): (
+        "user-agent", "accept", "referer", "origin", "accept-language", "priority",
+        "accept-encoding",
+    ),
+    ("fetch-hop-cors", False): (
+        "sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "origin",
+        "sec-fetch-mode", "accept-encoding",
+    ),
+    ("fetch-hop-cors", True): (
+        "accept", "sec-fetch-site", "origin", "sec-fetch-mode", "user-agent",
+        "referer", "sec-fetch-dest", "accept-encoding",
+    ),
+    ("fetch-post-hop-cors", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "sec-fetch-mode",
+        "user-agent", "referer", "sec-fetch-dest", "content-length",
+        "accept-encoding",
+    ),
+    ("xhr-hop", True): (
+        "accept", "sec-fetch-site", "priority", "x-requested-with",
+        "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+        "accept-language", "accept-encoding",
+    ),
+    ("xhr-hop-out", True): (
+        "user-agent", "accept", "x-requested-with", "referer", "origin",
+        "accept-language", "priority", "accept-encoding",
+    ),
+    ("xhr-hop-cors", True): (
+        "accept", "sec-fetch-site", "origin", "sec-fetch-mode", "user-agent",
+        "referer", "sec-fetch-dest", "x-requested-with", "accept-encoding",
+    ),
+    ("xhr-post-hop", True): (
+        "content-type", "accept", "x-requested-with", "sec-fetch-site",
+        "priority", "accept-language", "sec-fetch-mode", "origin", "referer",
+        "user-agent", "content-length", "sec-fetch-dest", "accept-encoding",
+    ),
+    ("xhr-post-hop-cors", True): (
+        "accept", "content-type", "sec-fetch-site", "origin", "sec-fetch-mode",
+        "user-agent", "referer", "sec-fetch-dest", "x-requested-with",
+        "content-length", "accept-encoding",
+    ),
+}
+
+# Kinds WebKit was not seen sending, and the measured kind whose order they
+# take: a fetch()/XHR sent back to its page's origin goes as one sent out of
+# it, less what it drops (_SAFARI_HTTPS_DROPS); a POST sent out of or back to
+# it as the GET (its body's names before Cookie).
+_SAFARI_HTTPS_NEAREST = {
+    "fetch-hop-back": "fetch-hop-out",
+    "xhr-hop-back": "xhr-hop-out",
+    "fetch-post-hop-out": "fetch-hop-out",
+    "fetch-post-hop-back": "fetch-hop-out",
+    "xhr-post-hop-out": "xhr-hop-out",
+    "xhr-post-hop-back": "xhr-hop-out",
+}
+
+# What WebKit leaves off a fetch()/XHR redirect hop: no Fetch Metadata on one
+# that left or returned to its page's origin, no Accept-Language or Priority
+# on one from another origin (WebKit 26.6.2, WKWebView, 2026-12-11).
+_SAFARI_FETCH_METADATA = ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
+_SAFARI_HTTPS_DROPS = {
+    "out": _SAFARI_FETCH_METADATA,
+    "back": (*_SAFARI_FETCH_METADATA, "accept-language", "priority"),
+    "cors": ("accept-language", "priority"),
+}
+
+
+def safari_https_drops(request: str) -> tuple[str, ...]:
+    """The lowercase names WebKit leaves off a request of kind *request*
+    (see ``_SAFARI_HTTPS_ORDERS``)."""
+    if not request.startswith(("fetch", "xhr")):
+        return ()
+    return _SAFARI_HTTPS_DROPS.get(request.rsplit("-", 1)[-1], ())
+
+
+# A form POST that 307/308 hops send on (a same-origin fetch() POST too).
+# WebKit copies the request's headers at every hop, so a hop's order follows
+# from the order before it and from the hop: "within" its origin, "into" a
+# site further from the page (Sec-Fetch-Site rose; Origin becomes "null"), or
+# "across" to another origin with Sec-Fetch-Site as it was (back to the
+# page's origin or on to a third: the same order). Measured on chains of up to
+# five hops, each in a fresh view (WebKit 26.6.2, WKWebView, 2026-12-11).
+# Every "into" measured went to hop-x; one from a state reached only at
+# cross-site (from same-site, the one way it can still rise) was not measured
+# and goes there too.
+_SAFARI_HTTPS_HOPS: dict[str, tuple[str, str, str]] = {
+    # state: (within, into, across)
+    "post": ("hop", "hop-x", "hop-b"),
+    "hop": ("hop-2", "hop-x", "hop-c"),
+    "hop-2": ("hop-3", "hop-x", "hop-b"),
+    "hop-3": ("hop-2", "hop-x", "hop-c"),
+    "hop-x": ("hop-xs", "hop-x", "hop-xx"),
+    "hop-xs": ("hop", "hop-x", "hop-b"),
+    "hop-xx": ("hop-xx2", "hop-x", "hop-2"),
+    "hop-xx2": ("hop-3", "hop-x", "hop-b"),
+    "hop-b": ("hop-b2", "hop-x", "hop-b2"),
+    "hop-c": ("hop-b2", "hop-x", "hop-b2"),
+    "hop-b2": ("hop-b2", "hop-x", "hop-b2"),
+}
+_SAFARI_HOP_EVENTS = ("within", "into", "across")
+
+
+def safari_https_hop(events: list[str]) -> str:
+    """The order (a ``_SAFARI_HTTPS_ORDERS`` kind) of a form POST that 307/308
+    hops sent on, one event per hop so far: "within", "into" or "across"
+    (``_SAFARI_HTTPS_HOPS``)."""
+    state = "post"
+    for event in events:
+        state = _SAFARI_HTTPS_HOPS[state][_SAFARI_HOP_EVENTS.index(event)]
+    return state
+
+
+def safari_https_order(request: str, *, referer: bool) -> list[str]:
+    """Wire order and case of a Safari (macOS) request over https, from Host
+    (which only HTTP/1.1 carries) to Cookie, without the names a caller added
+    (they go before Cookie) and Connection (HTTP/1.1 only, after Cookie).
+
+    *request*: the kind of request (see ``_SAFARI_HTTPS_ORDERS``). *referer*:
+    it carries one. A kind WebKit was not seen sending takes its nearest
+    measured kind's order (``_SAFARI_HTTPS_NEAREST``), and a combination not
+    measured without a Referer the kind's order with one.
+    """
+    request = _SAFARI_HTTPS_NEAREST.get(request, request)
+    order = _SAFARI_HTTPS_ORDERS.get((request, referer)) or _SAFARI_HTTPS_ORDERS[
+        (request, True)
+    ]
+    return [_h1_header_case(n) for n in ("host", *order, "cookie")]
+
+
+def embed_header_order(
+    kind: str, embed: str, *, hints: bool = True, body: bool = True
+) -> list[str]:
+    """Wire order (and HTTP/1.1 casing) for an embed request of shape ``kind``.
+
+    Chrome orders a script's request headers by the set present, not as set
+    (``setRequestHeader`` order changed nothing). With no client hints
+    (*hints* False: outside a secure context) and no body, so no
+    Content-Type, a jQuery-style XHR sends X-Requested-With after Accept
+    (Chrome 159 on http://plain.test, loopback, 2026-12-10); with a body, or
+    hints, it leads as captured.
+    """
+    order = list(_EMBED_HEADER_ORDER[(kind, embed)])
+    if (kind, embed) == ("chromium", "xhr-jquery") and not hints and not body:
+        order.remove("x-requested-with")
+        order.insert(order.index("accept") + 1, "x-requested-with")
+    return [_h1_header_case(n) for n in order]
 
 
 def embed_priority(kind: str, embed: str) -> str | None:
@@ -1045,9 +1642,9 @@ def emulation_for_version(version: int) -> Emulation | None:
 # the retry loop), then each *other* family in turn, then version cycling.
 #
 # "safari" is intentionally a string sentinel, not an Emulation: wafer's
-# Safari fingerprint is a custom TlsOptions/Http2Options identity (Safari 26
-# M3/M4, wire-verified) that wreq's own Emulation.Safari26* profiles do NOT
-# match. The retry loop maps the "safari" rung onto SafariIdentity via
+# Safari fingerprint is a custom TlsOptions/Http2Options identity (Safari
+# 26.6.2 on Apple silicon, wafer/_safari.py) that wreq's own Emulation.Safari26*
+# profiles do NOT match. The retry loop maps the "safari" rung onto SafariIdentity via
 # _switch_to_safari(); the Emulation families map onto FingerprintManager.
 
 # Newest wreq Emulation member per non-Chrome family used in the ladder.

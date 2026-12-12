@@ -1,6 +1,7 @@
 """Tests for browser-based challenge solving and iframe interception."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -2203,6 +2204,41 @@ class TestBrowserPassthrough:
 
         resp = session.get("https://example.com/page")
         assert resp.elapsed > 0
+
+    @patch("time.sleep")
+    def test_passthrough_history_adds_the_browsers_redirects(self, mock_sleep):
+        """The hops the browser followed come after the transport's, as one
+        chain, and resp.url is the page the browser was sent to."""
+        from wafer.browser._solver import CapturedResponse
+
+        browser_result = SolveResult(
+            cookies=[{"name": "x", "value": "y", "domain": ".example.com",
+                      "path": "/", "expires": -1}],
+            user_agent="Chrome/145",
+            response=CapturedResponse(
+                url="https://example.com/page?ref=x",
+                status=200,
+                headers={"content-type": "text/html"},
+                body=b"<html>Content</html>",
+                history=[(302, "https://example.com/page")],
+            ),
+        )
+        session, _ = make_sync_session(
+            [
+                MockResponse(302, {"location": "https://example.com/page"}, ""),
+                MockResponse(403, {"cf-mitigated": "challenge"},
+                             "<html>Just a moment...</html>"),
+            ],
+            max_rotations=0,
+            browser_solver=MockBrowserSolver(result=browser_result),
+            use_cookie_jar=True,
+        )
+        resp = session.get("https://example.com/old")
+        assert resp.url == "https://example.com/page?ref=x"
+        assert resp.history == [
+            (302, "https://example.com/old"),
+            (302, "https://example.com/page"),
+        ]
 
     @patch("time.sleep")
     def test_passthrough_preserves_individual_set_cookie(self, mock_sleep):
@@ -5698,6 +5734,158 @@ class TestBrowserSolverThreadOwnership:
         assert idle_waits and idle_waits[0][1] <= 2500
 
 
+class _NeverIdlePage:
+    """A page whose network never goes idle, on a fake clock: each wait for
+    it takes its whole timeout. *moves* are ``(at, url, status, html)``: at
+    second *at* the page goes to *url*, its document answered *status*."""
+
+    def __init__(self, clock, documents, url, html, moves=()):
+        self._clock = clock
+        self._documents = documents
+        self._moves = list(moves)
+        self.url = url
+        self.html = html
+        self.idle_waited_ms = 0
+
+    def wait_for_load_state(self, state, timeout=None):
+        assert state == "networkidle"
+        self.idle_waited_ms += timeout
+        self._clock[0] += timeout / 1000
+        while self._moves and self._moves[0][0] <= self._clock[0]:
+            _, url, status, html = self._moves.pop(0)
+            self._documents.append((url, status, _fake_document_response(url, status)))
+            if not 300 <= status < 400:
+                self.url, self.html = url, html
+        raise TimeoutError(f"Timeout {timeout}ms exceeded.")
+
+    def evaluate(self, expression):
+        return "complete" if expression == "document.readyState" else self.html
+
+
+class TestGenericWaitOnAnotherOrigin:
+    _SPLASH_URL = "https://www.ebay.com/splashui/challenge?ap=1&ru=x"
+    _SEARCH = "https://www.ebay.com/sch/i.html?_nkw=pi&LH_Sold=1"
+    _SIGNIN = "https://signin.ebay.com/ws/eBayISAPI.dll?SignIn&sgfl=srch"
+    _SPLASH = (
+        Path(__file__).parent / "fixtures" / "ebay_splash_challenge_2026-11-03.html"
+    ).read_text()
+    _PAGE = "<html><body>" + "Sign in to your account. " * 400 + "</body></html>"
+
+    def _wait(self, documents, url, html, moves=(), budget_ms=80_000):
+        clock = [1000.0]
+        page = _NeverIdlePage(clock, documents, url, html, moves)
+
+        def tick(seconds=0):
+            clock[0] += max(seconds, 0)
+
+        solver = BrowserSolver()
+        try:
+            with (
+                patch("wafer.browser._solver.idle", side_effect=tick),
+                patch(
+                    "wafer.browser._solver.time.monotonic",
+                    side_effect=lambda: clock[0],
+                ),
+            ):
+                result = solver._wait_for_generic(page, budget_ms, documents=documents)
+        finally:
+            solver.close()
+        return result, page, clock[0] - 1000.0
+
+    def test_a_page_that_went_on_to_another_origin_ends_the_wait(self):
+        # eBay's splash went on to the search, which eBay sends to its sign-in
+        # page on another origin, whose network never went idle: the solve
+        # waited out 40 s there before replaying (2026-12-11).
+        splash = _fake_document_response(self._SPLASH_URL, 200)
+        documents = [(self._SPLASH_URL, 200, splash)]
+        result, page, elapsed = self._wait(
+            documents,
+            self._SPLASH_URL,
+            self._SPLASH,
+            moves=[
+                (1000.8, self._SEARCH, 302, None),
+                (1001.2, self._SIGNIN, 200, self._PAGE),
+            ],
+        )
+        assert result is True
+        assert page.url == self._SIGNIN
+        # Five seconds at rest there, a poll's slack and the 2 s settle.
+        assert elapsed <= 9.0
+
+    @pytest.mark.parametrize(
+        "start, moves, html",
+        [
+            # Through another origin and back within the rest window.
+            (
+                [(_SPLASH_URL, 200)],
+                [(1001.2, _SIGNIN, 200, _PAGE), (1004.5, _SEARCH, 200, _PAGE)],
+                None,
+            ),
+            # A challenge page there, which may still go back.
+            ([(_SPLASH_URL, 200)], [(1001.2, _SIGNIN, 200, None)], _SPLASH),
+            # The navigation's own redirect to another origin: nothing was
+            # shown before it, so the page there is waited on as before.
+            ([(_SEARCH, 301), (_SIGNIN, 200)], [], _PAGE),
+        ],
+        ids=["comes-back", "challenge-there", "redirected-there"],
+    )
+    def test_other_pages_get_the_whole_idle_wait(self, start, moves, html):
+        documents = [
+            (url, status, _fake_document_response(url, status)) for url, status in start
+        ]
+        moves = [
+            (at, url, status, self._SPLASH if page is None else page)
+            for at, url, status, page in moves
+        ]
+        url = next(url for url, status in reversed(start) if status < 300)
+        result, page, _ = self._wait(documents, url, html or self._PAGE, moves)
+        assert result is True
+        # Half the budget, as for any page whose network never goes idle.
+        assert page.idle_waited_ms == 40_000
+
+    _RU_SPLASH_URL = (
+        "https://www.ebay.com/splashui/challenge?ap=1&appName=orch&ru=https%3A%2F%2F"
+        "www.ebay.com%2Fsch%2Fi.html%3F_nkw%3Dpi&iid=0"
+    )
+    _RESULTS = "https://www.ebay.com/sch/i.html?_nkw=pi"
+
+    @pytest.mark.parametrize(
+        "start",
+        [[(_RESULTS, 307), (_RU_SPLASH_URL, 200)], [(_RU_SPLASH_URL, 200)]],
+        ids=["redirected-there", "asked-for-it"],
+    )
+    def test_the_page_ebays_splash_returns_to_ends_the_wait(self, start):
+        # The browser was on the search 1.1 s after the splash arrived, and the
+        # wait ran on for the network to go idle: 40 s, 55.6 s for fetchaller
+        # (www.ebay.com, 2026-12-11).
+        documents = [
+            (url, status, _fake_document_response(url, status)) for url, status in start
+        ]
+        result, page, elapsed = self._wait(
+            documents,
+            self._RU_SPLASH_URL,
+            self._SPLASH,
+            moves=[(1001.1, self._RESULTS, 200, self._PAGE)],
+        )
+        assert result is True
+        assert page.url == self._RESULTS
+        # The idle slice in which the page arrived, and the one before it.
+        assert elapsed <= 2.0
+
+    def test_another_page_on_the_splashs_origin_gets_the_whole_wait(self):
+        splash = _fake_document_response(self._RU_SPLASH_URL, 200)
+        documents = [(self._RU_SPLASH_URL, 200, splash)]
+        home = "https://www.ebay.com/"
+        result, page, _ = self._wait(
+            documents,
+            self._RU_SPLASH_URL,
+            self._SPLASH,
+            moves=[(1001.1, home, 200, self._PAGE)],
+        )
+        assert result is True
+        assert page.idle_waited_ms == 40_000
+
+
 class TestBrowserNavigationSizeLimit:
     @staticmethod
     def _guard(limit=100, main_frame_id=None):
@@ -6301,6 +6489,9 @@ class TestBrowserSolverFailClosed:
         response = MagicMock()
         response.status = status
         response.url = response_url
+        response.request.url = response_url
+        response.request.method = "GET"
+        response.request.redirected_from = None
         response.all_headers.return_value = {
             "content-type": content_type,
             "cache-control": "public, max-age=0",
@@ -6409,6 +6600,30 @@ class TestBrowserSolverFailClosed:
         assert result is not None
         assert result.response is not None
 
+    def test_cloudflare_absent_carries_the_address_the_page_shows(self):
+        # The session's next Referer is the page's address (what Chrome sends
+        # from it), which replaceState() took the query off; the bytes still
+        # answered the URL with it.
+        solver, context, _page, _response = self._cloudflare_navigation(
+            response_url="https://apollomapping.com/?utm_source=test",
+            page_url="https://apollomapping.com/",
+        )
+        try:
+            with (
+                patch.object(solver, "_create_context", return_value=context),
+                patch.object(solver, "_setup_headless_patches"),
+                patch.object(solver, "_dispatch_challenge", return_value=None),
+            ):
+                result = solver._solve_on_worker(
+                    "https://apollomapping.com/?utm_source=test",
+                    "cloudflare",
+                    timeout=1,
+                )
+        finally:
+            solver.close()
+        assert result.response.url == "https://apollomapping.com/?utm_source=test"
+        assert result.response._page_url == "https://apollomapping.com/"
+
     def test_cloudflare_absent_rejects_history_path_navigation(self):
         solver, context, _page, response = self._cloudflare_navigation(
             response_url="https://apollomapping.com/",
@@ -6460,6 +6675,68 @@ class TestBrowserSolverFailClosed:
         finally:
             solver.close()
 
+        assert result is None
+        response.body.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("requested", "chrome"),
+        [
+            # The caller's spelling, and the URL Chrome 159 navigated for it
+            # (loopback, 2026-12-10).
+            (
+                "https://apollomapping.com/crème/?q=é",
+                "https://apollomapping.com/cr%C3%A8me/?q=%C3%A9",
+            ),
+            (
+                "https://bücher.example/x?y=ü",
+                "https://xn--bcher-kva.example/x?y=%C3%BC",
+            ),
+            ("HTTPS://APOLLOMAPPING.COM:443/a", "https://apollomapping.com/a"),
+            ("https://apollomapping.com/a/./b/../c", "https://apollomapping.com/a/c"),
+        ],
+    )
+    def test_cloudflare_absent_passes_the_requested_url_in_chromes_spelling(
+        self, requested, chrome
+    ):
+        solver, context, _page, _response = self._cloudflare_navigation(
+            response_url=chrome, page_url=chrome
+        )
+        try:
+            with (
+                patch.object(solver, "_create_context", return_value=context),
+                patch.object(solver, "_setup_headless_patches"),
+                patch.object(solver, "_dispatch_challenge", return_value=None),
+            ):
+                result = solver._solve_on_worker(requested, "cloudflare", timeout=1)
+        finally:
+            solver.close()
+        assert result is not None
+        assert result.response.url == chrome
+
+    def test_cloudflare_absent_rejects_a_redirect_back_to_the_url(self):
+        # /a 302 to /a?s=1 and back to /a: the final URL is the requested
+        # one, but under follow_redirects=False the request gets the 302, and
+        # otherwise its two hops, neither of which a passthrough can carry.
+        url = "https://apollomapping.com/a"
+        solver, context, _page, response = self._cloudflare_navigation(
+            response_url=url, page_url=url
+        )
+        first = MagicMock()
+        first.url = url
+        first.redirected_from = None
+        middle = MagicMock()
+        middle.url = url + "?s=1"
+        middle.redirected_from = first
+        response.request.redirected_from = middle
+        try:
+            with (
+                patch.object(solver, "_create_context", return_value=context),
+                patch.object(solver, "_setup_headless_patches"),
+                patch.object(solver, "_dispatch_challenge", return_value=None),
+            ):
+                result = solver._solve_on_worker(url, "cloudflare", timeout=1)
+        finally:
+            solver.close()
         assert result is None
         response.body.assert_not_called()
 
@@ -6849,6 +7126,7 @@ class TestPostSolvePassthroughLanding:
             for name, handler in [c.args for c in page.on.call_args_list]:
                 if name != "response":
                     continue
+                previous = None
                 for entry in documents:
                     if len(entry) == 2:
                         doc_url, status = entry
@@ -6862,6 +7140,16 @@ class TestPostSolvePassthroughLanding:
                     doc.status = status
                     doc.request.resource_type = "document"
                     doc.request.frame = page.main_frame
+                    doc.request.url = doc_url
+                    doc.request.method = entry[4] if len(entry) > 4 else "GET"
+                    # As Chromium reports them: the request after a 3xx is a
+                    # new one whose redirected_from is the 3xx's request.
+                    doc.request.redirected_from = (
+                        previous.request
+                        if previous is not None and 300 <= previous.status < 400
+                        else None
+                    )
+                    previous = doc
                     if doc_body is not None:
                         doc.body.return_value = doc_body
                         doc.all_headers.return_value = doc_headers or {
@@ -7091,6 +7379,316 @@ class TestPostSolvePassthroughLanding:
         )
         assert result.response.status == 203
 
+    _PAGE = ("<html><body>" + "product page " * 200 + "</body></html>").encode()
+
+    @pytest.mark.parametrize(
+        "replay, reloaded",
+        [
+            ({"method": "GET", "follow_redirects": False}, False),
+            # More hops than the request may still follow.
+            (
+                {"method": "GET", "follow_redirects": True, "redirects_left": 0},
+                False,
+            ),
+            # The page reloaded the redirect's target: that last document has
+            # no redirect of its own.
+            ({"method": "GET", "follow_redirects": False}, True),
+        ],
+    )
+    def test_a_document_redirected_elsewhere_is_replayed(
+        self, replay, reloaded, caplog
+    ):
+        # www.bjs.com, 2026-12-10: the page returned answered ?recToken=...,
+        # and its address no longer showed the query.
+        url = "https://www.bjs.com/product/cheerios/3000000000000178759/"
+        target = url + "?recToken=rt.2.secretvalue"
+        documents = [(url, 200), (url, 302), (target, 200, self._PAGE)]
+        if reloaded:
+            documents.append((target, 200, self._PAGE))
+        with caplog.at_level(logging.DEBUG, logger="wafer"):
+            result = self._solve(
+                url, url, documents, challenge_type="akamai", replay=replay,
+            )
+        assert result.response is None
+        assert result.cookies
+        # The log names the query's keys, never their values.
+        assert "recToken" in caplog.text
+        assert "secretvalue" not in caplog.text
+
+    def test_a_redirect_the_request_would_follow_comes_back_with_its_hop(self):
+        url = "https://www.bjs.com/product/cheerios/3000000000000178759/"
+        target = url + "?recToken=rt.2.x"
+        result = self._solve(
+            url, url, [(url, 200), (url, 302), (target, 200, self._PAGE)],
+            challenge_type="akamai",
+            replay={"method": "GET", "follow_redirects": True, "redirects_left": 1},
+        )
+        assert result.response.body == self._PAGE
+        assert result.response.url == target
+        assert result.response.history == [(302, url)]
+
+    def test_the_page_returned_carries_the_address_it_shows(self):
+        # The session's next Referer: Chrome sends the address the page's
+        # script left, not the URL the bytes answered (loopback, 2026-12-10).
+        url = "https://www.bjs.com/product/cheerios/3000000000000178759/"
+        target = url + "?recToken=rt.2.x"
+        result = self._solve(
+            url, url, [(url, 200), (url, 302), (target, 200, self._PAGE)],
+            challenge_type="akamai",
+            replay={"method": "GET", "follow_redirects": True, "redirects_left": 1},
+        )
+        assert result.response.url == target
+        assert result.response._page_url == url
+
+    def test_a_unicode_host_is_the_punycode_page_chrome_reports(self):
+        # Chrome reports bücher.example as xn--bcher-kva.example: the same
+        # origin, which was taken for another and never passed through.
+        page = "https://xn--bcher-kva.example/a"
+        result = self._solve(
+            "https://bücher.example/a", page, [(page, 200, self._PAGE)]
+        )
+        assert result.response is not None
+        assert result.response.url == page
+
+    def test_a_redirect_to_path_params_is_a_redirect(self):
+        # urlparse puts ";jsessionid=..." in params, not the path: the hop
+        # from /shop to /shop;jsessionid=X compared as no redirect at all,
+        # and passed through under follow_redirects=False.
+        url = "https://fcc.report/shop"
+        target = url + ";jsessionid=X1"
+        result = self._solve(
+            url, target, [(url, 403), (url, 302), (target, 200, self._PAGE)],
+            replay={"method": "GET", "follow_redirects": False},
+        )
+        assert result.response is None
+        assert result.cookies
+
+    def test_an_hsts_upgrade_is_left_to_the_replay(self):
+        # Chrome upgrades an HSTS host itself, reported as a main-frame 307
+        # "Internal Redirect" (x.dev on loopback, Chrome 159, 2026-12-10). The
+        # page is on another origin (https): never passed through, even for a
+        # request that follows redirects, since wreq does no HSTS and meets
+        # the server's own answer to http.
+        url = "http://x.dev/a"
+        page = "https://x.dev/a"
+        result = self._solve(
+            url, page, [(url, 307), (page, 200, self._PAGE)],
+            replay={"method": "GET", "follow_redirects": True, "redirects_left": 5},
+        )
+        assert result.response is None
+        assert result.cookies
+
+    def test_a_redirect_of_the_challenges_own_post_is_not_the_requests(self):
+        # The challenge page posted its answer to the URL itself and that POST
+        # was redirected: a hop the request never made, so the page it led to
+        # is not passed through as the request's redirect.
+        url = "https://fcc.report/p/"
+        target = "https://fcc.report/land/"
+        result = self._solve(
+            url, target,
+            [(url, 403), (url, 302, None, None, "POST"), (target, 200, self._PAGE)],
+            replay={"method": "GET", "follow_redirects": True, "redirects_left": 1},
+        )
+        assert result.response is None
+        assert result.cookies
+
+    _POSTING = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/4494695092"
+
+    @pytest.mark.parametrize(
+        "before",
+        [
+            # The guest 429 (recorded 2026-12-11), whose 1 s meta refresh
+            # loads the home page: no redirect of the request at all.
+            [(_POSTING, 429)],
+            # A redirect of the request first, then the refresh: the home
+            # page is not that redirect's target either.
+            [(_POSTING, 302), (_POSTING + "/moved", 200)],
+        ],
+    )
+    def test_a_page_the_challenge_page_sent_the_browser_to_is_replayed(
+        self, before
+    ):
+        # A solve returned www.linkedin.com's guest home page as a job posting
+        # (2026-12-10). The browser's path there was not recorded; the 429's
+        # refresh is the one modelled here.
+        home = "https://www.linkedin.com/"
+        result = self._solve(
+            self._POSTING, home, [*before, (home, 200, self._PAGE)],
+            challenge_type="generic_js",
+            replay={"method": "GET", "follow_redirects": True, "redirects_left": 10},
+        )
+        assert result.response is None
+        assert result.cookies
+
+    @pytest.mark.parametrize(
+        "target, reloaded, follow, history",
+        [
+            # The redirect's target reloaded with a query of its own (the
+            # guest 429's script assigns location.search): that target's
+            # page, as a reload of the URL's own path is the URL's.
+            (
+                "https://fcc.report/moved",
+                "https://fcc.report/moved?original_referer=",
+                True,
+                [(302, "https://fcc.report/p")],
+            ),
+            # A redirect to the URL's own path with a query, reloaded with
+            # another: still that redirect, which follow_redirects=False
+            # does not take.
+            (
+                "https://fcc.report/p?step=1",
+                "https://fcc.report/p?original_referer=",
+                False,
+                None,
+            ),
+        ],
+    )
+    def test_a_reload_of_a_redirects_target_with_another_query_is_that_target(
+        self, target, reloaded, follow, history
+    ):
+        url = "https://fcc.report/p"
+        result = self._solve(
+            url, reloaded,
+            [(url, 302), (target, 429), (reloaded, 200, self._PAGE)],
+            challenge_type="generic_js",
+            replay={"method": "GET", "follow_redirects": follow, "redirects_left": 1},
+        )
+        if history is None:
+            assert result.response is None
+            assert result.cookies
+        else:
+            assert result.response.body == self._PAGE
+            assert result.response.history == history
+
+    @pytest.mark.parametrize(
+        "page, documents, follow",
+        [
+            # The URL the browser reports requesting (port out of range).
+            (
+                "https://fcc.report/",
+                [
+                    ("https://fcc.report:99999/p", 429),
+                    ("https://fcc.report/", 200, _PAGE),
+                ],
+                True,
+            ),
+            # The document the page grew from: none at the page's address,
+            # and the last one served unreadable.
+            (
+                "https://fcc.report/elsewhere",
+                [
+                    ("https://fcc.report/p", 429),
+                    ("https://fcc.report:99999/home", 200, _PAGE),
+                ],
+                True,
+            ),
+            # An unreadable document between the page and the redirect that
+            # brought the browser to its path does not hide that redirect.
+            (
+                "https://fcc.report/p?r=1",
+                [
+                    ("https://fcc.report/p", 302),
+                    ("https://fcc.report/p?step=1", 429),
+                    ("https://fcc.report:99999/p", 200),
+                    ("https://fcc.report/p?r=1", 200, _PAGE),
+                ],
+                False,
+            ),
+        ],
+    )
+    def test_an_unreadable_url_is_never_passed_through(self, page, documents, follow):
+        result = self._solve(
+            "https://fcc.report/p", page, documents,
+            challenge_type="generic_js",
+            replay={
+                "method": "GET", "follow_redirects": follow, "redirects_left": 10,
+            },
+        )
+        assert result.response is None
+        assert result.cookies
+
+    _OWN = "https://fcc.report/p"
+
+    @pytest.mark.parametrize(
+        "documents, follow",
+        [
+            # The request was redirected to its own path with a query, and
+            # the page then loaded the URL itself: that load's bytes are the
+            # server's answer to the URL, with no hop.
+            (
+                [(_OWN, 302), (_OWN + "?step=1", 429), (_OWN, 200, _PAGE)],
+                True,
+            ),
+            # The challenge's own POST was redirected to the URL's path with
+            # a query, and the page then loaded the URL itself.
+            (
+                [
+                    (_OWN, 403),
+                    (_OWN + "?tk=1", 302, None, None, "POST"),
+                    (_OWN + "?ok=1", 200),
+                    (_OWN, 200, _PAGE),
+                ],
+                False,
+            ),
+        ],
+    )
+    def test_a_load_of_the_url_itself_is_the_urls_own_page(self, documents, follow):
+        result = self._solve(
+            self._OWN, self._OWN, documents,
+            challenge_type="generic_js",
+            replay={"method": "GET", "follow_redirects": follow, "redirects_left": 1},
+        )
+        assert result.response.body == self._PAGE
+        assert result.response.url == self._OWN
+        assert result.response.history == []
+
+    _ROUND_TRIP = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
+
+    @pytest.mark.parametrize(
+        "before",
+        [
+            [(_ROUND_TRIP, 403)],
+            # The request was first redirected to its own path with a query:
+            # the round trip that came back to the URL still makes the page
+            # the URL's own, with no hop.
+            [(_ROUND_TRIP, 302), (_ROUND_TRIP + "?step=1", 403)],
+        ],
+    )
+    def test_a_challenge_round_trip_back_to_the_url_passes(self, before):
+        url = self._ROUND_TRIP
+        result = self._solve(
+            url, url,
+            [*before, (url + "?__cf_chl_f_tk=t", 302), (url, 200, self._PAGE)],
+            replay={"method": "GET", "follow_redirects": False},
+        )
+        assert result.response.body == self._PAGE
+        assert result.response.url == url
+        assert result.response.history == []
+
+    def test_a_dom_after_a_redirect_is_named_by_the_pages_address(self):
+        # /p/ went 302 to /land/, whose script then moved the address to
+        # /land/deep/. The DOM returned is the page at that address: its
+        # relative links resolve against it, and Chrome's next Referer is it
+        # (loopback, 2026-12-10).
+        url = "https://fcc.report/p/"
+        target = "https://fcc.report/land/"
+        result = self._solve(
+            url, target + "deep/", [(url, 302), (target, 200)],
+            replay={"method": "GET", "follow_redirects": True, "redirects_left": 1},
+        )
+        assert result.response.body == self._HTML.encode()
+        assert result.response.url == target + "deep/"
+        assert result.response.history == [(302, url)]
+
+    def test_the_response_names_the_document_it_returns(self):
+        # A script moved the page to another query and then took the query
+        # off the address: the bytes answered the query.
+        url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
+        landed = url + "?ref=rec"
+        result = self._solve(url, url, [(url, 403), (landed, 200, self._PAGE)])
+        assert result.response.body == self._PAGE
+        assert result.response.url == landed
+
     def test_passthrough_uses_network_body_not_dom(self):
         url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
         server_body = b"<html><body>Server-sent content</body></html>"
@@ -7164,6 +7762,225 @@ class TestPostSolvePassthroughLanding:
         finally:
             self._HTML = saved
         assert result.response is None
+
+    @pytest.mark.parametrize(
+        "challenge_type, fixture, clearance, url, answer",
+        [
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/pod/Moose",
+                "document",
+            ),
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/sitemap-authors.xml.gz",
+                "download",
+            ),
+            # A challenge page the passthrough check does not refuse, the
+            # reload's answer arriving while the DOM is read, and a URL Chrome
+            # writes otherwise than the caller.
+            (
+                "imperva",
+                "lutron_imperva_interstitial_2026-12-09.html",
+                "reese84",
+                "https://shop.test/Katalog-Übersicht.zip",
+                "download-during-read",
+            ),
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/sitemap-authors.xml.gz",
+                None,
+            ),
+            # The reload fails at the network: no response, only requestfailed,
+            # and Chrome shows its own error page.
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/sitemap-authors.xml.gz",
+                "failed",
+            ),
+            # The document the reload brings offers a file of its own.
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/pod/Moose",
+                "document-offering-a-download",
+            ),
+            # Another navigation supersedes the reload, which then fails
+            # (aborted); the newer one is not answered either.
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/pod/Moose",
+                "superseded",
+            ),
+        ],
+        ids=[
+            "fastly-document",
+            "fastly-file",
+            "file-behind-another-page",
+            "reload-not-answered",
+            "reload-failed",
+            "document-offering-a-download",
+            "reload-superseded",
+        ],
+    )
+    def test_a_solve_waits_for_the_reload_unless_it_became_a_download(
+        self, challenge_type, fixture, clearance, url, answer
+    ):
+        # The solve is done and its challenge still on screen: the page has
+        # asked for the reload. A document answers a moment later and is the
+        # page. A file becomes a download, and Chrome reports its navigation as
+        # a main-frame document whose body cannot be read, leaving the
+        # challenge on screen for good (loopback, Chrome 159, 2026-12-11).
+        # That page is never the file, whether or not the passthrough check
+        # knows it, and the replay fetches the file at once. A reload the
+        # server has not answered is not waited on past the 5 s watch:
+        # Playwright's DOM read waits for it, 66 s for metacpan.org's sitemap
+        # (a 504, 2026-12-11). Meanwhile the page's other requests come and go
+        # as the interstitial's did: they are not the navigation.
+        interstitial = (Path(__file__).parent / "fixtures" / fixture).read_text(
+            encoding="utf-8"
+        )
+        document = (
+            "<html><body>" + "<p>Module documentation</p>" * 200 + "</body></html>"
+        )
+        self._HTML = interstitial
+        self._CLEARANCE = [{"name": clearance, "value": "t", "domain": "x.test"}]
+        clock = [time.monotonic()]
+        start = clock[0]
+        state = {"page": None, "reload": None, "shown": interstitial}
+        # The URL as Chrome reports it, its path percent-encoded.
+        reported = {
+            "https://shop.test/Katalog-Übersicht.zip": (
+                "https://shop.test/Katalog-%C3%9Cbersicht.zip"
+            ),
+        }.get(url, url)
+
+        def fire(event, payload):
+            page = state["page"]
+            for name, handler in [c.args for c in page.on.call_args_list]:
+                if name == event:
+                    handler(payload)
+
+        def request(frame, resource_type="document", target=reported):
+            sent = MagicMock()
+            sent.url = target
+            sent.resource_type = resource_type
+            sent.method = "GET"
+            sent.redirected_from = None
+            if frame is None:
+                # An iframe's first document, as Playwright reports it.
+                type(sent).frame = PropertyMock(side_effect=RuntimeError("no frame"))
+            else:
+                sent.frame = frame
+            return sent
+
+        def answered(body, sent=None):
+            doc = MagicMock()
+            doc.request = state["reload"] if sent is None else sent
+            doc.url = doc.request.url
+            doc.status = 200
+            if body is None:
+                doc.body.side_effect = RuntimeError("no resource with given id")
+                content_type = "application/x-gzip"
+            else:
+                doc.body.return_value = body
+                content_type = "text/html; charset=utf-8"
+            doc.all_headers.return_value = {"content-type": content_type}
+            doc.headers_array.return_value = []
+            fire("response", doc)
+            if sent is None:
+                state["reload"] = None
+
+        def tick(seconds=0):
+            clock[0] += max(seconds, 0.25)
+            if state["reload"] is None or clock[0] - start < 1:
+                return
+            if answer in ("document", "document-offering-a-download"):
+                fire("request", request(None))
+                answered(document.encode())
+                state["shown"] = document
+                if answer == "document-offering-a-download":
+                    fire(
+                        "download",
+                        MagicMock(url="https://metacpan.org/release/Moose.tar.gz"),
+                    )
+            elif answer == "download":
+                answered(None)
+                fire("download", MagicMock(url=reported))
+            elif answer == "failed":
+                fire("requestfailed", state["reload"])
+                state["reload"] = None
+                state["page"].url = "chrome-error://chromewebdata/"
+                state["shown"] = "<html><body>" + "This site can't be reached " * 50
+            elif answer == "superseded" and not state.get("superseded"):
+                state["superseded"] = True
+                newer = request(state["page"].main_frame)
+                fire("request", newer)
+                fire("requestfailed", state["reload"])
+                state["reload"] = newer
+
+        def content(page, _max_size):
+            if state["page"] is None:
+                # The first read: the reload has just been asked for, while
+                # the interstitial's own requests are still in flight (a
+                # post-back answered, its logo aborted, a beacon unanswered).
+                state["page"] = page
+                state["reload"] = request(page.main_frame)
+                fire("request", state["reload"])
+                post_back = request(page.main_frame, "fetch", url + "/fst-post-back")
+                fire("request", post_back)
+                answered(b"{}", post_back)
+                logo = request(page.main_frame, "image", url + "/fastly/logo")
+                fire("request", logo)
+                fire("requestfailed", logo)
+                fire("request", request(page.main_frame, "ping", url + "/beacon"))
+                if answer == "download-during-read":
+                    answered(None)
+                    fire("download", MagicMock(url=reported))
+                return interstitial
+            if state["reload"] is not None:
+                # Playwright waits for the navigation to commit.
+                clock[0] += 66
+                raise RuntimeError("the page is navigating")
+            return state["shown"]
+
+        with (
+            patch("wafer.browser._solver.idle", side_effect=tick),
+            patch(
+                "wafer.browser._solver.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(BrowserSolver, "_bounded_page_content", side_effect=content),
+        ):
+            result = self._solve(
+                url,
+                reported,
+                documents=[(reported, 200, interstitial.encode())],
+                challenge_type=challenge_type,
+            )
+        assert result.cookies == self._CLEARANCE
+        if answer in ("document", "document-offering-a-download"):
+            assert result.response is not None
+            assert result.response.status == 200
+            assert result.response.body == document.encode()
+            return
+        assert result.response is None
+        if answer in (None, "superseded"):
+            assert clock[0] - start < 6
+        else:
+            # Not the whole 5 s window.
+            assert clock[0] - start < 5
 
     def test_passthrough_falls_back_to_dom_when_body_fails(self):
         url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
@@ -11139,6 +11956,39 @@ class TestAsyncBrowserPassthrough:
         assert mock_client.request_count == 1
 
     @patch("asyncio.sleep")
+    async def test_passthrough_history_adds_the_browsers_redirects(self, mock_sleep):
+        from wafer.browser._solver import CapturedResponse
+
+        browser_result = SolveResult(
+            cookies=[{"name": "x", "value": "y", "domain": ".example.com",
+                      "path": "/", "expires": -1}],
+            user_agent="Chrome/145",
+            response=CapturedResponse(
+                url="https://example.com/page?ref=x",
+                status=200,
+                headers={"content-type": "text/html"},
+                body=b"<html>Content</html>",
+                history=[(302, "https://example.com/page")],
+            ),
+        )
+        session, _ = make_async_session(
+            [
+                MockResponse(302, {"location": "https://example.com/page"}, ""),
+                MockResponse(403, {"cf-mitigated": "challenge"},
+                             "<html>Just a moment...</html>"),
+            ],
+            max_rotations=0,
+            browser_solver=MockBrowserSolver(result=browser_result),
+            use_cookie_jar=True,
+        )
+        resp = await session.get("https://example.com/old")
+        assert resp.url == "https://example.com/page?ref=x"
+        assert resp.history == [
+            (302, "https://example.com/old"),
+            (302, "https://example.com/page"),
+        ]
+
+    @patch("asyncio.sleep")
     async def test_challenge_absent_passthrough_preserves_session_and_charset(
         self,
         mock_sleep,
@@ -12042,7 +12892,14 @@ class _RenderingSolver:
     """Solver stub that records render calls and returns a captured DOM."""
 
     def __init__(
-        self, result=None, *, html=_RENDERED_HTML, cookies=None, status=200
+        self,
+        result=None,
+        *,
+        html=_RENDERED_HTML,
+        cookies=None,
+        status=200,
+        url="https://example.com/",
+        content_type="text/html; charset=utf-8",
     ):
         self.render_calls = []
         self._result = (
@@ -12052,9 +12909,9 @@ class _RenderingSolver:
                 cookies=cookies if cookies is not None else [],
                 user_agent="Chrome/150.0.0.0",
                 response=CapturedResponse(
-                    url="https://example.com/",
+                    url=url,
                     status=status,
-                    headers={"content-type": "text/html; charset=utf-8"},
+                    headers={"content-type": content_type},
                     body=html.encode("utf-8"),
                 ),
                 browser_version="150.0.7871.187",
@@ -12189,6 +13046,58 @@ class TestSessionRender:
         session.render("https://example.com/")
         assert session._owns_solver is False
 
+    def test_the_rendered_page_is_the_next_referer(self):
+        # The page the browser shows is where the next link click starts, as
+        # for a fetched page. The next get() sent the page before the render,
+        # or none.
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [
+                MockResponse(200, headers=html, body="first"),
+                MockResponse(200, headers=html, body="next"),
+            ],
+            browser_solver=_RenderingSolver(
+                url="https://user:pw@example.com/landed?q=1#top"
+            ),
+        )
+        session.get("https://example.com/first")
+        session.render("https://example.com/start")
+        session.get("https://example.com/next")
+        headers = mock.last_kwargs["headers"]
+        assert headers["Referer"] == "https://example.com/landed?q=1"
+        assert headers["Sec-Fetch-Site"] == "same-origin"
+
+    @pytest.mark.parametrize(
+        "solver",
+        [
+            lambda: _RenderingSolver(
+                url="https://example.com/api?key=secret",
+                html="{}",
+                content_type="application/json",
+            ),
+            lambda: _RenderingSolver(
+                html="<html><body><script>window._cf_chl_opt={};</script>"
+                "</body></html>",
+                status=403,
+            ),
+        ],
+        ids=["api-answer", "challenge"],
+    )
+    def test_a_rendered_api_answer_or_challenge_is_no_referer(self, solver):
+        html = {"content-type": "text/html"}
+        session, mock = make_sync_session(
+            [
+                MockResponse(200, headers=html, body="page"),
+                MockResponse(200, headers=html, body="next"),
+            ],
+            browser_solver=solver(),
+        )
+        session.get("https://example.com/page")
+        with contextlib.suppress(ChallengeDetected):
+            session.render("https://example.com/start")
+        session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"]["Referer"] == "https://example.com/page"
+
 
 class TestAsyncSessionRender:
     @pytest.mark.asyncio
@@ -12232,6 +13141,16 @@ class TestAsyncSessionRender:
         session, _ = make_async_session([MockResponse(200)], browser_solver=solver)
         with pytest.raises(ChallengeDetected):
             await session.render("https://example.com/")
+
+    @pytest.mark.asyncio
+    async def test_the_rendered_page_is_the_next_referer(self):
+        session, mock = make_async_session(
+            [MockResponse(200, headers={"content-type": "text/html"}, body="next")],
+            browser_solver=_RenderingSolver(url="https://example.com/landed"),
+        )
+        await session.render("https://example.com/start")
+        await session.get("https://example.com/next")
+        assert mock.last_kwargs["headers"]["Referer"] == "https://example.com/landed"
 
 
 # The 403 deny page homedepot.com's Akamai answers a rejected sensor with,
@@ -12914,8 +13833,10 @@ class TestRenderOnWorker:
         content_type="text/html",
         raw_body=b"",
         body_error=False,
+        redirect_from=None,
     ):
-        """Build a solver whose page replays `extra_responses` during goto()."""
+        """Build a solver whose page replays `extra_responses` during goto().
+        *redirect_from*: a URL whose 302 the navigation followed to *url*."""
         solver = BrowserSolver(solve_timeout=5)
         solver._browser = MagicMock()
         solver._browser.is_connected.return_value = True
@@ -12925,6 +13846,12 @@ class TestRenderOnWorker:
         navigation = _fake_document_response(
             url, nav_status, content_type=content_type, raw_body=raw_body
         )
+        hops = []
+        if redirect_from is not None:
+            # As Chromium reports it: the 3xx is a document response of its
+            # own, and the request after it names the 3xx's request.
+            hops.append(_fake_document_response(redirect_from, 302))
+            navigation.request.redirected_from = hops[0].request
         if body_error:
             navigation.body.side_effect = RuntimeError("body not retained")
         context = MagicMock()
@@ -12944,8 +13871,7 @@ class TestRenderOnWorker:
         def _goto(*_args, **_kwargs):
             handler = handlers.get("response")
             if handler is not None:
-                handler(navigation)
-                for response in extra_responses:
+                for response in [*hops, navigation, *extra_responses]:
                     handler(response)
             return navigation
 
@@ -12953,7 +13879,7 @@ class TestRenderOnWorker:
         return solver, context, page
 
     @staticmethod
-    def _run(solver, context, **kwargs):
+    def _run(solver, context, *, asked="https://spa.example.com/", **kwargs):
         with (
             patch.object(solver, "_create_context", return_value=context),
             patch.object(solver, "_setup_headless_patches"),
@@ -12961,7 +13887,7 @@ class TestRenderOnWorker:
             patch("wafer.browser._solver._RENDER_POLL_INTERVAL", 0.0),
         ):
             try:
-                return solver._render_on_worker("https://spa.example.com/", **kwargs)
+                return solver._render_on_worker(asked, **kwargs)
             finally:
                 solver.close()
 
@@ -12989,6 +13915,9 @@ class TestRenderOnWorker:
         result = self._run(solver, context, timeout=5)
         assert result.response.status == 404
         assert result.response.url == "https://spa.example.com/login"
+        # A document at another path, reached with no redirect: a get()
+        # reading the page in the browser does not take it for the URL's.
+        assert result.response._another_page is True
 
     def test_subresources_do_not_become_the_document(self):
         script = _fake_document_response(
@@ -13014,6 +13943,77 @@ class TestRenderOnWorker:
         result = self._run(solver, context, timeout=5)
         assert result.response.status == 200
         assert result.response.url == "https://spa.example.com/careers"
+        assert result.response._another_page is False
+
+    def test_a_server_redirect_is_history_and_the_url_is_the_pages_address(self):
+        # The navigation went 302 to ?x=1, and the page then took the query
+        # off its address (www.bjs.com's ?recToken=, 2026-12-10). The DOM's
+        # links resolve against the address, and Chrome's Referer is the
+        # address; the redirect is in history, where a get() under
+        # follow_redirects=False sees it (_render_landing_allowed).
+        solver, context, page = self._setup(
+            url="https://spa.example.com/?x=1",
+            page_url="https://spa.example.com/",
+            redirect_from="https://spa.example.com/",
+        )
+        result = self._run(solver, context, timeout=5)
+        assert result.response.url == "https://spa.example.com/"
+        assert result.response.history == [(302, "https://spa.example.com/")]
+        # The request's own redirect: the hop, not the document, decides.
+        assert result.response._another_page is False
+
+    def test_a_page_a_challenges_redirect_led_to_is_another_page(self):
+        # The challenge page POSTed its answer, that POST was redirected to
+        # the URL with a query, and the page's script put the URL back in its
+        # address. The hop is not the request's, so history has none; the
+        # solve's passthrough refuses such a page, and a get() reading the
+        # page in the browser must too.
+        post = _fake_document_response("https://spa.example.com/?tk=1", 302)
+        post.request.method = "POST"
+        landed = _fake_document_response("https://spa.example.com/?x=1", 200)
+        landed.request.redirected_from = post.request
+        solver, context, page = self._setup(
+            nav_status=403,
+            page_url="https://spa.example.com/",
+            extra_responses=[post, landed],
+        )
+        result = self._run(solver, context, timeout=5)
+        assert result.response.url == "https://spa.example.com/"
+        assert result.response.history == []
+        assert result.response._another_page is True
+
+    def test_the_url_in_chromes_spelling_is_its_own_page(self):
+        # Chrome requests and reports a Unicode host and path in its own form
+        # (loopback, Chrome 159, 2026-12-10): that document is the URL's.
+        chrome = "https://xn--bcher-kva.example/cr%C3%A8me/"
+        solver, context, page = self._setup(url=chrome)
+        result = self._run(
+            solver, context, asked="https://bücher.example/crème/", timeout=5
+        )
+        assert result.response._another_page is False
+
+    def test_a_page_with_no_document_is_another_page(self):
+        # No main-frame document was recorded and goto() returned none: the
+        # page has no server answer to stand for the URL's.
+        solver, context, page = self._setup()
+        page.goto.side_effect = lambda *_args, **_kwargs: None
+        result = self._run(solver, context, timeout=5)
+        assert result.response._another_page is True
+
+    def test_a_redirected_navigation_no_event_recorded_is_another_page(self):
+        # goto() returned a document a 302 of the URL led to (?x=1, its
+        # address then put back), but no response event recorded it, so the
+        # 302's status is unknown: no hop can be given, and the page is not
+        # taken for the URL's own.
+        solver, context, page = self._setup(
+            url="https://spa.example.com/?x=1",
+            page_url="https://spa.example.com/",
+            redirect_from="https://spa.example.com/",
+        )
+        page.on.side_effect = lambda *_args, **_kwargs: None
+        result = self._run(solver, context, timeout=5)
+        assert result.response.history == []
+        assert result.response._another_page is True
 
     def test_empty_document_is_not_returned_as_content(self):
         solver, context, page = self._setup(dom="")
@@ -13025,6 +14025,33 @@ class TestRenderOnWorker:
         with pytest.raises(ResponseTooLarge) as excinfo:
             self._run(solver, context, timeout=5, max_size=64)
         assert excinfo.value.limit == 64
+
+    @pytest.mark.parametrize("max_size", [None, 64])
+    def test_the_browsers_network_error_page_is_no_document(self, max_size):
+        # A refused connection, a DNS failure or a dead proxy leaves Chrome's
+        # own error page at chrome-error://chromewebdata/. Render returned it
+        # as a 200 document, or under a small cap as too large (loopback,
+        # 2026-12-10).
+        solver, context, page = self._setup(
+            page_url="chrome-error://chromewebdata/",
+            dom="<html><body>" + "This site can't be reached " * 50 + "</body></html>",
+        )
+        page.goto.side_effect = RuntimeError("net::ERR_CONNECTION_REFUSED")
+        assert self._run(solver, context, timeout=5, max_size=max_size) is None
+
+    def test_an_empty_http_error_is_the_servers_answer_not_chromes_page(self):
+        # Chrome shows its own error page for a 4xx/5xx with an empty body
+        # too; the site answered, with that status and no body (loopback,
+        # 2026-12-10).
+        solver, context, page = self._setup(
+            nav_status=404,
+            page_url="chrome-error://chromewebdata/",
+            dom="<html><body>" + "This page isn't working " * 50 + "</body></html>",
+        )
+        result = self._run(solver, context, timeout=5)
+        assert result.response.url == "https://spa.example.com/"
+        assert result.response.status == 404
+        assert result.response.body == b""
 
     @staticmethod
     def _load_waits(page):
@@ -13178,6 +14205,32 @@ class TestRenderOnWorker:
 
         assert _same_page_url(a, b) is same
 
+    def test_a_non_ascii_page_is_the_one_chrome_reports(self):
+        # render kept no page a solve left in place at such a URL, and went
+        # back to it instead (Chrome 159's spelling, loopback, 2026-12-10).
+        from wafer.browser._solver import _same_page_url
+
+        assert _same_page_url(
+            "http://127.0.0.1:18080/cr%C3%A8me/?q=%C3%A9",
+            "http://127.0.0.1:18080/crème/?q=é",
+        )
+
+    def test_an_empty_query_is_another_page(self):
+        # Chrome keeps a bare "?" in the URL it reports and requests ("GET
+        # /x?", Chrome 159, loopback, 2026-12-10); /x and /x? compared equal.
+        from wafer.browser._solver import _same_page_url
+
+        assert not _same_page_url("http://u.test/x?", "http://u.test/x")
+        assert _same_page_url("http://u.test/x?", "HTTP://U.test:80/x?#top")
+
+    def test_a_trailing_dot_host_is_another_page(self):
+        # example.com. is another origin to a browser (its own cookies and
+        # storage); the comparison used to drop the dot.
+        from wafer.browser._solver import _same_page_url
+
+        assert not _same_page_url("https://example.com./", "https://example.com/")
+        assert _same_page_url("https://Example.com./a", "https://example.com./a")
+
     def test_the_current_documents_headers_reach_the_classifier(self):
         refusal = (
             Path(__file__).parent / "fixtures" / "ebay_akamai_refusal_2026-11-03.html"
@@ -13233,6 +14286,181 @@ class TestRenderOnWorker:
         assert dispatch.call_args[0][1] == "cloudflare"
         assert b"real page content" in result.response.body
 
+    @pytest.mark.parametrize(
+        "downloaded",
+        [
+            # The URL as Chrome writes it, its path percent-encoded.
+            "https://metacpan.org/sitemap-%C3%9Cbersicht.xml.gz",
+            # Some other file: the page may yet move on.
+            "https://metacpan.org/release/Moose.tar.gz",
+        ],
+        ids=["the-url", "another-file"],
+    )
+    def test_a_file_behind_a_challenge_ends_the_wait_once_downloaded(
+        self, downloaded
+    ):
+        """A gzip sitemap behind Fastly's interstitial (loopback, Chrome 159,
+        2026-12-11): the solve's reload and render's own navigation after it
+        became downloads, the interstitial stayed on screen, and render
+        polled it for its whole post-solve window: ChallengeDetected after
+        33.6 s. The page will never show the file."""
+        url = "https://metacpan.org/sitemap-Übersicht.xml.gz"
+        reported = "https://metacpan.org/sitemap-%C3%9Cbersicht.xml.gz"
+        fixtures = Path(__file__).parent / "fixtures"
+        interstitial = (
+            fixtures / "fastly_client_challenge_2026-12-11.html"
+        ).read_text(encoding="utf-8")
+        solver, context, page = self._setup(dom=interstitial, url=reported)
+        handlers = {}
+        page.on.side_effect = lambda event, fn: handlers.__setitem__(event, fn)
+
+        def download():
+            # As Chrome reports it: a main-frame document with no body to
+            # read, and a download.
+            saved = _fake_document_response(
+                downloaded, 200, content_type="application/x-gzip"
+            )
+            saved.body.side_effect = RuntimeError("no resource with given id")
+            started = MagicMock(url=downloaded)
+            for event, payload in (("response", saved), ("download", started)):
+                if event in handlers:
+                    handlers[event](payload)
+
+        def solve(*_args, **_kwargs):
+            download()
+            return True
+
+        goto = page.goto.side_effect
+
+        def goto_again(*args, **kwargs):
+            if page.goto.call_count == 1:
+                return goto(*args, **kwargs)
+            download()
+            raise RuntimeError("Download is starting")
+
+        page.goto.side_effect = goto_again
+        clock = [1000.0]
+
+        def tick(seconds=0):
+            clock[0] += seconds
+
+        with (
+            patch.object(solver, "_dispatch_challenge", side_effect=solve),
+            patch("wafer.browser._solver.idle", side_effect=tick),
+            patch(
+                "wafer.browser._solver.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+        ):
+            result = self._run(solver, context, asked=url, timeout=60)
+        if downloaded == reported:
+            # Not the 30 s post-solve window.
+            assert clock[0] - 1000.0 < 5
+        else:
+            assert clock[0] - 1000.0 >= 30
+        # The interstitial left on screen, which the session reports as the
+        # challenge; never a file.
+        assert result.response.body == interstitial.encode()
+
+    @pytest.mark.parametrize("when", ["before-the-first-read", "after-the-token"])
+    def test_the_dom_is_not_read_while_the_page_navigates(self, when):
+        """Fastly's runner reloads the page 0.3 s after its interstitial loads,
+        and its handler returns on the token with that reload unanswered
+        (metacpan.org, 2026-12-11). Playwright's DOM read waits for the
+        navigation to commit: 66 s for the sitemap's reload, past the caller's
+        deadline. Render reads once the navigation is answered, or never."""
+        url = "https://metacpan.org/pod/Moose"
+        fixtures = Path(__file__).parent / "fixtures"
+        interstitial = (
+            fixtures / "fastly_client_challenge_2026-12-11.html"
+        ).read_text(encoding="utf-8")
+        document = (
+            "<html><body>" + "<p>Module documentation</p>" * 600 + "</body></html>"
+        )
+        solver, context, page = self._setup(dom=interstitial, url=url)
+        listeners = []
+        page.on.side_effect = lambda event, fn: listeners.append((event, fn))
+        clock = [1000.0]
+        state = {"reload": None, "answer_at": None, "shown": interstitial}
+        reads_under_navigation = []
+
+        def fire(event, payload):
+            for name, fn in list(listeners):
+                if name == event:
+                    fn(payload)
+
+        def navigate():
+            superseded = state["reload"]
+            state["reload"] = SimpleNamespace(
+                resource_type="document",
+                frame=_MAIN_FRAME,
+                url=url,
+                method="GET",
+                redirected_from=None,
+            )
+            fire("request", state["reload"])
+            if superseded is not None:
+                fire("requestfailed", superseded)
+
+        def tick(seconds=0):
+            clock[0] += max(seconds, 0.25)
+            if state["reload"] is None or state["answer_at"] is None:
+                return
+            if clock[0] >= state["answer_at"]:
+                answer = _fake_document_response(url, 200)
+                answer.request = state["reload"]
+                state["reload"] = None
+                state["shown"] = document
+                fire("response", answer)
+
+        def content():
+            if state["reload"] is not None:
+                # Playwright waits for the navigation to commit.
+                reads_under_navigation.append(clock[0])
+                clock[0] += 66
+                raise RuntimeError("the page is navigating")
+            return state["shown"]
+
+        navigation = _fake_document_response(url, 200)
+
+        def goto(*_args, **_kwargs):
+            if page.goto.call_count == 1:
+                fire("response", navigation)
+                if when == "before-the-first-read":
+                    navigate()
+                    state["answer_at"] = clock[0] + 3
+                return navigation
+            # Render's own navigation after the solve supersedes the reload,
+            # and the server answers neither within the window.
+            navigate()
+            raise RuntimeError("Timeout exceeded")
+
+        def solve(*_args, **_kwargs):
+            navigate()
+            return True
+
+        page.goto.side_effect = goto
+        page.content.side_effect = content
+        page.evaluate.side_effect = lambda *_args: len(state["shown"])
+        with (
+            patch.object(solver, "_dispatch_challenge", side_effect=solve),
+            patch("wafer.browser._solver.idle", side_effect=tick),
+            patch(
+                "wafer.browser._solver.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+        ):
+            result = self._run(solver, context, asked=url, timeout=60)
+        assert reads_under_navigation == []
+        if when == "before-the-first-read":
+            assert result.response.body == document.encode()
+            assert clock[0] - 1000.0 < 5
+        else:
+            # The interstitial, which the session reports as the challenge,
+            # within the 30 s post-solve window.
+            assert result.response.body == interstitial.encode()
+            assert clock[0] - 1000.0 <= 31
+
     def test_interstitial_reached_after_a_200_is_solved_in_place(self):
         """Google's /search answers 200, then the page moves on to /sorry/ (429).
 
@@ -13279,8 +14507,17 @@ class TestRenderOnWorker:
                 "Just a moment...</body></html>",
                 False,
             ),
+            # eBay's captcha page can show reCAPTCHA v2, its named fallback.
+            (
+                (
+                    Path(__file__).parent
+                    / "fixtures"
+                    / "ebay_splash_captcha_2026-12-11.html"
+                ).read_text(),
+                True,
+            ),
         ],
-        ids=["recaptcha", "cloudflare"],
+        ids=["recaptcha", "cloudflare", "ebay_captcha"],
     )
     def test_a_recaptcha_gets_the_challenge_budget(self, dom, extended):
         from wafer.browser._solver import _render_budget
@@ -13408,6 +14645,7 @@ class TestRenderOnWorker:
         assert result.response.headers["content-type"] == (
             "application/json; charset=utf-8"
         )
+        assert result.response._another_page is False
 
     def test_non_html_over_the_cap_still_raises(self):
         solver, context, page = self._setup(
@@ -13462,6 +14700,9 @@ def _fake_document_response(
     request = SimpleNamespace(
         resource_type=resource_type,
         frame=_MAIN_FRAME if main_frame else object(),
+        url=url,
+        method="GET",
+        redirected_from=None,
     )
     response = MagicMock()
     response.status = status

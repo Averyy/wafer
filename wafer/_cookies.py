@@ -57,10 +57,13 @@ def cookie_domain_matches(cookie_domain: str, registrable: str) -> bool:
 # a browser context (see BaseSession._browser_seed_cookies), even when the
 # caller set them: a solve exists to replace them, and several handlers take a
 # cookie's mere presence as a finished solve (cf_clearance, aws-waf-token,
-# _px3/_pxhd, reese84, the Brave tokens), so a seeded copy would fake one, or
-# hand the browser the very token the WAF just rejected.
+# _px3/_pxhd, reese84, the Brave tokens, Fastly's _fs_ch_cp_, Discourse's
+# __Host-cdck-clearance), so a seeded copy would fake one, or hand the browser
+# the very token the WAF just rejected.
 WAF_COOKIE_NAMES = frozenset(
     {
+        # Discourse's hosting: the client challenge's clearance
+        "__Host-cdck-clearance",
         # Cloudflare
         "cf_clearance",
         "__cf_bm",
@@ -99,6 +102,7 @@ WAF_COOKIE_PREFIXES = (
     "__uzm",  # Radware __uzma ... __uzmf
     "KP_UID",  # Kasada
     "x5sec",  # Alibaba TMD clearance
+    "_fs_ch_",  # Fastly client challenge: _fs_ch_st_<id> start, _fs_ch_cp_<id> token
 )
 # Reddit's anonymous session is what its browser bootstrap establishes, and the
 # bootstrap takes these names as proof it did (wafer._solvers

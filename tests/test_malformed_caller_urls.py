@@ -343,13 +343,29 @@ class TestRecaptchaReferer:
 
 
 class TestRequestUrlWithABadPort:
+    """wreq sends a URL whose port is out of range to the scheme's default
+    port: ``https://h:99999/`` went to h:443 and ``http://h:70000/`` to h:80
+    (wreq 0.13.0 and 0.13.1). Chrome refuses such a URL. A Referer does not
+    change how it fails (the Sec-Fetch code raised ValueError first once)."""
+
+    @pytest.mark.parametrize(
+        "headers", [None, {"Referer": "https://www.example.com/"}]
+    )
     @patch("time.sleep")
-    def test_a_referer_does_not_change_how_it_fails(self, _sleep):
-        # The request URL is the caller's; with or without a Referer it goes
-        # to the transport, which refuses it (ConnectionFailed live), instead
-        # of the Sec-Fetch code raising ValueError first.
+    def test_sync_is_never_sent(self, _sleep, headers):
+        from wafer import ConnectionFailed
+
         session, mock = make_sync_session([MockResponse(200, body="ok")])
-        url = "https://api.example.com:99999/v1"
-        session.get(url, headers={"Referer": "https://www.example.com/"})
-        assert mock.request_count == 1
-        assert mock.last_kwargs["headers"]["Sec-Fetch-Site"] == "cross-site"
+        with pytest.raises(ConnectionFailed, match="out of range"):
+            session.get("https://api.example.com:99999/v1", headers=headers)
+        assert mock.request_count == 0
+
+    @pytest.mark.asyncio
+    async def test_async_is_never_sent(self):
+        from wafer import ConnectionFailed
+
+        session, mock = make_async_session([MockResponse(200, body="ok")])
+        with patch("asyncio.sleep"):
+            with pytest.raises(ConnectionFailed, match="out of range"):
+                await session.get("https://api.example.com:99999/v1")
+        assert mock.request_count == 0

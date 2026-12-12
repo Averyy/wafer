@@ -17,7 +17,7 @@ def _find_frame(page, fragment: str):
     return None
 
 
-def wait_for_hcaptcha(solver, page, timeout_ms: int) -> bool:
+def wait_for_hcaptcha(solver, page, timeout_ms: int, documents=None) -> bool:
     """Wait for hCaptcha checkbox challenge to resolve.
 
     Simulates natural browsing behavior before clicking the checkbox
@@ -29,6 +29,12 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int) -> bool:
 
     If the challenge escalates to an image grid, logs a warning and
     returns False (no image solver yet).
+
+    *documents*, the solve's live list of main-frame documents, is given
+    only for a page that leaves once the captcha passes: eBay's captcha page
+    submits its form from the widget's callback, possibly between two polls
+    of the token. A main-frame document that arrives after the click then
+    counts as the pass, and the solve judges the page it brings.
     """
     deadline = time.monotonic() + timeout_ms / 1000
 
@@ -86,6 +92,7 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int) -> bool:
 
     # Brief hover before clicking (humans don't click instantly)
     idle(random.uniform(0.1, 0.3))
+    documents_at_click = len(documents) if documents is not None else None
     page.mouse.click(target_x, target_y)
     logger.debug("Clicked hCaptcha checkbox at (%.0f, %.0f)", target_x, target_y)
 
@@ -102,6 +109,13 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int) -> bool:
                 return True
         except Exception:
             pass
+
+        if documents_at_click is not None and len(documents) > documents_at_click:
+            logger.info(
+                "Page navigated after the hCaptcha click; it took the token, "
+                "handing off to the check of the page it brought"
+            )
+            return True
 
         # Check for image challenge escalation
         ch_frame = _find_frame(page, "frame=challenge")

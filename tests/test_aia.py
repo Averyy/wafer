@@ -8,6 +8,7 @@ were deleted, which is the one thing that must never happen quietly.
 
 import datetime
 import ipaddress
+import os
 import ssl
 from unittest.mock import patch
 
@@ -1599,7 +1600,50 @@ class TestEgressContracts:
             return_value=[_pem(pki["intermediate"])],
         ) as resolve:
             session.get("https://incomplete.test/")
-        assert resolve.call_args.kwargs["proxy_url"] == "http://proxy.test:8080"
+        proxy_for = resolve.call_args.kwargs["proxy_for"]
+        assert proxy_for("https://incomplete.test/") == "http://proxy.test:8080"
+        assert proxy_for("http://ca.test/x.crt") == "http://proxy.test:8080"
+
+    def test_the_environment_proxy_is_passed_to_the_chase(self, monkeypatch):
+        # wreq sent the request through HTTPS_PROXY; the probe went direct,
+        # from the address the proxy was hiding.
+        from wafer import SyncSession
+
+        from .conftest import MockClient
+
+        for name in [n for n in os.environ if "proxy" in n.lower()]:
+            monkeypatch.delenv(name)
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:8080")
+        session = SyncSession(max_retries=0, max_rotations=0)
+        session._client = MockClient([_VERIFY_ERROR])
+        routes = []
+
+        def probe(host, port, timeout, proxy_url=None, resolve=None):
+            routes.append(proxy_url)
+            return []
+
+        with patch.object(_aia, "_probe_chain", side_effect=probe):
+            with pytest.raises(ConnectionFailed):
+                session.get("https://broken.test/")
+        assert routes == ["http://proxy.test:8080"]
+
+    def test_an_unknown_request_proxy_does_not_claim_the_origin(self):
+        # A wreq.Proxy hides its URL, so the chase cannot follow it. Skipping
+        # must not be recorded as this origin's one chase.
+        from wreq import Proxy
+
+        session, _ = make_sync_session([_VERIFY_ERROR], max_retries=0)
+        with patch.object(
+            _aia, "resolve_missing_intermediates", return_value=[]
+        ) as resolve:
+            with pytest.raises(ConnectionFailed):
+                session.get(
+                    "https://broken.test/", proxy=Proxy.all("http://127.0.0.1:9")
+                )
+            resolve.assert_not_called()
+            with pytest.raises(ConnectionFailed):
+                session.get("https://broken.test/")
+        resolve.assert_called_once()
 
     @pytest.mark.parametrize(
         "proxy,supported",
@@ -1658,6 +1702,27 @@ class TestEgressContracts:
         assert headers["Proxy-Authorization"] == "Basic " + _b64.b64encode(
             b"bob:p@ss:word"
         ).decode()
+
+    def test_a_password_only_proxy_still_gets_its_credentials(self):
+        # wreq sends ":pw" for http://:pw@proxy (loopback, 2026-12-10); the
+        # probe sent nothing for a proxy URL with no username, and got a 407.
+        with patch.object(_aia.http.client, "HTTPSConnection") as conn_cls:
+            _aia._probe_chain("origin.test", 443, 5.0, "http://:s3cr3t@proxy.test:8080")
+        headers = conn_cls.return_value.set_tunnel.call_args.kwargs["headers"]
+        import base64 as _b64
+
+        assert headers["Proxy-Authorization"] == "Basic " + _b64.b64encode(
+            b":s3cr3t"
+        ).decode()
+
+    def test_an_idn_origin_is_tunnelled_to_as_wreq_names_it(self):
+        # http.client's IDNA 2003 made straße.test strasse.test, another host;
+        # wreq (UTS 46) connects to xn--strae-oqa.test.
+        with patch.object(_aia.http.client, "HTTPSConnection") as conn_cls:
+            _aia._probe_chain("straße.test", 443, 5.0, "http://proxy.test:8080")
+        assert conn_cls.return_value.set_tunnel.call_args.args[0] == (
+            "xn--strae-oqa.test"
+        )
 
     def test_probe_connects_directly_without_a_proxy(self):
         with patch.object(_aia.http.client, "HTTPSConnection") as conn_cls:

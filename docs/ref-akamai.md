@@ -14,9 +14,11 @@ over the transport, the rest go to the browser (`wafer/browser/_akamai.py`,
 | bm-verify interstitial: 200, about 2.2 KB, posts a token and a proof of work | www.amazon.co.uk | `is_akamai_interstitial` (body, any status; the arithmetic must be a running script's code) | **Inline**, no browser (`parse_akamai_interstitial`) |
 | Script refusal: small 403/429 "Error Page" that sets `bm_s`/`bm_so` and loads `/<random>?v=<uuid>` | www.ebay.ca, homedepot.com | Set-Cookie `bm_so`/`sbsd_o` on a 403/429 (header fast path) | Browser: one retried navigation after the script posts |
 | Behavioral challenge (`sec-if-cpt`, `behavioral-content`) | homedepot.com, chewy.com | The markers as element ids/classes in the page's tags (not text), with or without `_abck` | Browser |
-| Explicit 403 denial | www.mouser.com | AkamaiGHost, a nonempty `x-reference-error`, the English denial title, and no PerimeterX cookie or markup (PerimeterX's block page has the same title) | A configured browser can return a subsequent real document. A persistent denial is reported to the caller. |
-| Sensor challenge (`_abck` + `bmSz` / `sensor_data`) | various | Set-Cookie + body markers on a non-200 | Browser |
+| Explicit 403 denial | www.mouser.com | AkamaiGHost, a nonempty `x-reference-error`, the English denial title, and no PerimeterX cookie or markup (its scripts' hosts or its `px-captcha` mount, not its copy; PerimeterX's block page has the same title) | A configured browser can return a subsequent real document. A persistent denial is reported to the caller. |
+| Sensor global on a 403 without Akamai's cookies (`bazadebezolkohpepadr`) | no page recorded | The global in a script the page runs, not text | Browser |
+| Sensor challenge (`_abck` + `bmSz` / `sensor_data`) | various (no page recorded, see "Sensor challenge markers") | Set-Cookie + `bmSz`, `sensor_data` or `_BomA` in a script the page runs (its opening tag or its code; not text or another tag's attribute), on a non-200, 5xx included | Browser |
 | API refusal: 206 JSON, `Server: AkamaiGHost`, `data.GenericError` and `error` list | homedepot.com federation gateway | `is_akamai_api_refusal`, before accepting JSON | Browser on caller's page, then cookie replay; no rotations |
+| API refusal: 429 JSON, `Server: AkamaiGHost`, `{"cpr_chlge":"true","t":...}` | api.bjs.com (2026-12-07, 2026-12-10) | `is_akamai_api_refusal`, before the 429 is read as a rate limit | Browser on caller's page, then cookie replay; no rotations |
 
 ## Explicit denial (Mouser)
 
@@ -114,8 +116,7 @@ caller-page browser solve and cookie replay together. The returned `_abck`
 **did not contain `~0~`**: do not impose that marker as a success requirement.
 The application response is the decisive evidence.
 
-Raw logs/probe scripts: `/tmp/wafer-hd-20261106/page-gate.log` and
-`page_gate.py` (ephemeral). The diagnostic attached `_browser_solver` after
+The diagnostic attached `_browser_solver` after
 its intentionally unsolved navigation solely to trigger the API path;
 normal applications pass `browser_solver=solver` at session construction.
 The cold, cookieless failures reported on November 5 are not causally
@@ -156,7 +157,31 @@ digit strings), shaped as the page's XHR: `Accept: */*`, `Content-Type`,
 `Sec-Fetch-Site`, `Priority: u=1, i`, in Chrome's captured fetch() order
 (`docs/ref-sec-fetch.md`), with wreq's navigation defaults off so neither
 `Upgrade-Insecure-Requests` nor `Sec-Fetch-User` rides along
-(`BaseSession._page_xhr_headers`). Its cookies go into the jar, and the
+(`BaseSession._page_xhr_headers`). A Firefox session sends Firefox's
+`XMLHttpRequest` instead: `user-agent, accept: */*, accept-language,
+accept-encoding, content-type, content-length, origin, referer, cookie,
+sec-fetch-dest, sec-fetch-mode, sec-fetch-site, te`, no `Priority` (Firefox
+157 running this page's own synchronous call on a local server, HTTP/2,
+2026-12-10; over HTTP/1.1 `Host` first, `Connection` after `Origin`, no
+`TE`). Until then a Firefox session sent it as a navigation:
+`Upgrade-Insecure-Requests`, `Sec-Fetch-User: ?1` beside
+`Sec-Fetch-Mode: cors`, `Priority: u=0, i`, and `Referer`, `Origin`,
+`Content-Type` and `Cookie` after `te` (wreq's Firefox order appended them).
+A Safari or iOS Safari session sends WebKit's synchronous `XMLHttpRequest`:
+`user-agent, content-type, referer, origin, content-length, accept: */*,
+accept-language, priority: u=5, i, accept-encoding, cookie`, no
+`Sec-Fetch-*` at all (WebKit 26.6.2 running a synchronous XHR POST in a
+WKWebView on macOS 26.6.2, over HTTP/2, HTTP/1.1 with TLS, loopback and a LAN
+address, 2026-12-11; over plain http `Host` first, `gzip, deflate` and
+`Connection` last). Until then it sent the navigation's `Priority: u=0, i`
+with `Sec-Fetch-Dest`/`-Site`/`-Mode`. iOS's was not measured and follows
+macOS WebKit's. Not live-verified against Akamai.
+
+Chrome 159 running the same synchronous XHR (same capture) sends this order
+and values except `Priority: u=0, i`: a synchronous XHR is fetched at the
+highest priority, where wafer sends fetch()'s `u=1, i`. Left as it is: the
+inline answer was live-verified with `u=1, i` (below) and `u=0, i` has not
+been tried against Akamai. Its cookies go into the jar, and the
 request is replayed: on the URL without `bm-verify`, or on a `location` the
 answer names when it is on the same origin.
 
@@ -210,7 +235,8 @@ navigating again: a second navigation is a fresh request for a verdict, and
 eBay refused it (403). From fetchaller's Linux image (amd64 under emulation,
 Chrome for Testing 157), 15 renders of an eBay search on 2026-11-04 all drew
 the refusal first; 10 went through to the results after the retry (17-26s),
-5 were refused again and reported as the challenge at about 22s.
+5 were refused again and reported as the challenge at about 22s. eBay's own
+splash and captcha pages are in `docs/ref-ebay.md`.
 
 To find such a cause, capture the refused client's and stock **Google Chrome
 stable**'s wire at tls.peet.ws in the same environment (Chrome for Testing is
@@ -245,8 +271,54 @@ load each, with the Mac checked before and after:
 | Google Chrome 158, no automation | the same container | 403 "Error Page" |
 | Google Chrome 158, no automation, with and without SwiftShader | native linux/arm64 container, Xvfb | 403 "Error Page" |
 
+2026-12-10, stock Google Chrome 159.0.8154.58 in a native linux/arm64 container, one load each:
+403 on the first document with no WebGL, with SwiftShader, and with Mesa llvmpipe
+(`--use-gl=angle --use-angle=gl`), before any page script ran; wafer's solver there too. The
+container and the Mac resolve www.homedepot.com to the same Akamai edge range, and from the Mac
+a plain wreq request claiming Linux gets the same 2.5 KB sensor page as one claiming macOS.
+
 So it is not wafer's browser, CPU emulation or missing WebGL: ordinary Chrome in a Linux
 container is refused. Nothing in wafer's launch can do better than that without claiming
 another operating system, which it does not do. Not measured: a Linux desktop or server with
-a real GPU and display. Before treating a Linux refusal here as a wafer bug, load the page in
-stock Google Chrome in the same environment.
+a real GPU and display. How to check a Linux refusal: `ref-headless.md`, Gotchas.
+
+shoppersdrugmart.ca is different: in fetchaller's amd64 image under emulation, stock Chrome
+159 was refused ("Access Denied" after the sensor ran, 2026-12-10 13:34 UTC), while in a native
+linux/arm64 container the same product page was served to plain Chrome and wafer's solver
+passed it through (579,913 bytes, 18:58 UTC). There it is the emulation, as with DataDome
+(`ref-datadome.md`).
+
+## A passthrough that answered another URL (www.bjs.com, 2026-12-10)
+
+fetchaller's grocery check (Linux image, Chrome 158 under Xvfb) asked for a BJ's product URL
+with no query. The Akamai behavioral page was solved and the page passed through (2,024,957
+bytes, `source=network`), but its server-rendered `pdpData.pathName` was the same URL with
+`?recToken=`, a recommendation token minted 14.5 minutes before the read. The same read 3.5
+minutes later was clean. The cause is undetermined: a same-origin server redirect during the
+solve, a page script navigating, or server state served for the plain URL all fit, and the log
+named no document. wafer's browser made no navigation of its own beyond the URL and Akamai's
+reload, and had no earlier state.
+
+The rules wafer has applied since, for every challenge type (the per-document log, `resp.url`,
+the redirects a request would follow, the URL in Chrome's spelling, HSTS, a main-frame
+navigation still unanswered, a download of the URL), and the loopback checks behind them are in
+`ref-passthrough.md`. Not reproduced on BJ's: a stale token cannot be produced on demand.
+
+## Sensor challenge markers (2026-12-11)
+
+The sensor row reads `bmSz`, `sensor_data` and `_BomA` only in a script the page runs
+(`_runs_akamai_sensor`: a running script's opening tag, or its code with spaced string
+literals emptied), with `_abck` or `ak_bmsc` set and a status other than 200. Any occurrence
+used to count: with either cookie set, a 429 page quoting the names was read as `akamai`, and
+so would a 5xx error page logging a sensor POST now that 5xx bodies are classified
+(`ref-passthrough.md`, "A 5xx that is a challenge"), sending it to the browser instead of
+the server-error retries. Another tag's attribute is not code either: a hidden input named
+`sensor_data` no longer counts. The rule holds at every status the row covers, not only 5xx.
+At 403 it changes nothing: the cookie alone is Akamai there (header fast path), so the row
+only decides 429, 5xx and the other non-200 statuses.
+
+Not measured: no sensor challenge page is recorded in the repo. The rule this replaced (any
+of the three names anywhere in the body) dates from the initial release (2026-02-21); this
+doc, with the row and its "various", from 2026-11-04. Neither names a page. That a real page
+names these in running code is inferred from what they are (names from Akamai's sensor
+script). A page carrying them only in text or an attribute is no longer detected by this row.

@@ -204,7 +204,8 @@ destination regardless of who resolves.
 
 `_load_system_cert_pems()` in `_base.py` reads the platform bundle
 (`security find-certificate` on macOS, `/etc/ssl/certs/...` on Linux,
-certifi as fallback) and keeps the raw PEM bytes. Verification runs against
+certifi as fallback, then on Windows the ROOT store) and keeps the raw PEM
+bytes. Verification runs against
 the same roots the TLS client was given -checking against Python's store
 instead could accept an intermediate whose root wafer does not trust.
 
@@ -216,18 +217,71 @@ every root along with it and silently disable chasing.
 `_without_distrusted_roots()` then leaves out any root in
 `_DISTRUSTED_ROOT_KEYS` (matched by its SubjectPublicKeyInfo bytes inside the
 certificate's DER, so no parser runs at import). The store and AIA chasing
-both see the filtered stack. The one entry is emSign ECC Root CA - G3
-(RUSTSEC-2026-0383): intermediates under it had their private keys published,
-macOS 26.6 still ships it (2026-12-09), and wreq does no revocation checking.
-Windows gets wreq's bundled roots, which still carry it, until wreq ships
-webpki-root-certs >= 1.0.10 and chromium-roots >= 0.1.3. The native-TLS and
+both see the filtered stack. Two entries:
+
+- emSign ECC Root CA - G3 (RUSTSEC-2026-0383): intermediates under it had
+  their private keys published, macOS 26.6 still ships it (2026-12-09), and
+  wreq does no revocation checking.
+- AAA Certificate Services (Sectigo): it cross-certified six of those
+  compromised intermediates (EM DV/OV/EV TLS CA - G3B and G3C) on 2025-05-14,
+  valid to 2028-12-31, revoked by Sectigo on 2026-10-19. Mozilla trusts the
+  root for email only; macOS 26.6 ships it for TLS. A loopback issuer-lookup
+  check (a leaf naming EM OV TLS CA - G3B, the AAA cross-certificate sent
+  with it) found a trusted path in wafer's store with AAA (`decrypt_error` on
+  the forged leaf) and none without (`unknown_ca`), 2026-12-10. Sectigo's
+  current chains end at USERTrust RSA/ECC or the R46/E46 roots, which stay;
+  a server still sending USERTrust's AAA cross-certificate verifies against
+  the self-signed USERTrust root, in wreq and OpenSSL alike (loopback, a
+  trusted root, an untrusted cross-signer and its cross-certificate).
+
+Windows reads certifi's bundle when certifi is installed, filtered the same
+way. Without it, `_windows_root_pems()` reads the OS ROOT store through
+`ssl.enum_certificates` (as Python's own `load_default_certs` does): each
+certificate the store trusts for server authentication, less any the
+Disallowed store lists, filtered the same way again, so wreq gets that stack
+as its store and native TLS and Opera Mini an OpenSSL context built from it.
+Until 2026-12-11 wafer had no stack there: native TLS and Opera Mini took
+Python's default context, which reads the ROOT and CA stores unfiltered, and
+wreq 0.13.0 its bundled roots, which still hold emSign ECC Root CA - G3. The
+CA store is not read: it holds intermediates, and one there would be a trust
+anchor the filter cannot see (an intermediate under a distrusted root names
+that root, it does not carry its key); AIA chasing completes a chain whose
+intermediate the server left out. Not measured on a Windows machine: the
+tests fake `ssl.enum_certificates`. With no stack at all wafer passes no store
+and wreq uses its bundled roots, which never carried AAA Certificate Services
+and, from wreq 0.13.1 (webpki-root-certs 1.0.12, chromium-roots 0.1.3; asked
+in 0x676e67/wreq-python#678, fixed by #679), no longer carry emSign ECC Root
+CA - G3. The roots compiled into the
+0.13.1 macOS arm64 wheel are 114 where 0.13.0 had 121: emSign ECC Root CA -
+G3 and C3, emSign Root CA - C1, Buypass Class 2 and 3, Certigna Root CA and
+QuoVadis Root CA 1 G3 are gone and none were added (every self-signed CA
+certificate found in the binary, compared 2026-12-11). wafer's own filter
+stays: a session verifies against the platform store whenever it finds one,
+and macOS 26.6 still ships the root. The native-TLS and
 Opera Mini transports build their OpenSSL contexts from the same filtered
 stack (`_system_ssl_context`); they used OpenSSL's own bundle before.
 
-The AIA fetch never uses environment or OS proxies: with no session proxy it
-dials the issuer host itself after checking its address (an environment proxy
-made that check see the proxy instead), and with one it always goes through
-it, NO_PROXY included.
+Every connection the chase makes leaves the way wreq sends a request to that
+URL (`BaseSession._egress_for`, passed as `proxy_for`): the request's own
+`proxy=` when it gave a URL string, else the session's `proxy=`, else the
+environment's HTTP_PROXY / HTTPS_PROXY / ALL_PROXY and NO_PROXY, read by wreq's
+rules once, when the session was built (`wafer/_proxy.py`, `docs/ref-wreq.md`
+Upgrading step 8). The probe and the confirmation take the origin's
+route, each issuer fetch its own URL's. Before 2026-12-10 the chase used only
+the session `proxy=` and otherwise went direct, so a session on an environment
+proxy probed and fetched from the address the proxy hid.
+
+urllib never reads the environment here, and that part is deliberate: an
+environment proxy picked up by urllib's own handler made the address guard
+check the proxy host instead of the issuer host. The new path keeps that fix.
+A proxied fetch goes through `SessionProxyHandler`, and the URL guard
+(`_ca_issuer_urls`, `_is_fetchable_url`, `_GuardedRedirectHandler`) runs with
+`proxied=True`, so it checks only the URL's scheme and literal addresses and
+leaves names to the proxy; a direct fetch still disables urllib's proxy handler and checks and
+pins the issuer's own address. urllib's own NO_PROXY handling never runs: each
+URL's route comes from `proxy_for`, and a redirect whose route differs from the
+first hop's (across a NO_PROXY boundary, or between different HTTP and HTTPS
+proxies) is refused rather than followed by the wrong route.
 
 ## Scope and limits
 
@@ -285,6 +339,9 @@ it, NO_PROXY included.
 - Client publication is guarded by a generation compare-and-set, so a build
   that started before certificates landed cannot overwrite the client that
   has them.
+- The probe names an IDN host as wreq does (`_urls.ascii_host`, UTS 46) on
+  the CONNECT line, SNI and lookup: http.client's IDNA 2003 made
+  `straße.test` `strasse.test`, another host's certificate.
 - Credentials embedded in an http proxy URL are carried on the CONNECT as
   `Proxy-Authorization`. Without that the probe takes a 407 while the urllib
   fetch path survives (ProxyHandler reads them itself), an asymmetry that
@@ -303,9 +360,14 @@ it, NO_PROXY included.
   `resolve=` was the first design and it was wrong: fetchaller pins every
   fetch, so it would have meant the consumer that reported the bug never
   received the fix.
-- **Skipped for socks and https proxies.** Plain HTTP proxies are tunnelled
-  through with CONNECT; the others cannot be, here or on the native-TLS path,
-  and a direct probe would leak around the operator's egress path.
+- **Skipped for socks and https proxies, and for routes wafer cannot read.**
+  Plain HTTP proxies are tunnelled through with CONNECT; the others cannot be,
+  here or on the native-TLS path, and a direct probe would leak around the
+  operator's egress path. A per-request `wreq.Proxy` hides its URL, and an
+  environment value wafer cannot classify is `UNKNOWN`; both skip too. The
+  check runs before the origin is claimed, so a skip is no verdict: a later
+  request on a route the chase can follow still chases the origin. An issuer
+  URL whose own route is untunnelable is not fetched.
 - **Two extra handshakes per chase, on Python's TLS stack.** The probe and
   the confirmation each complete a stock CPython/OpenSSL handshake to the
   origin and close without sending a request, before wreq connects with the

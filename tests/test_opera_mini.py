@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from tests.test_native_tls import wreq_only_options
 from wafer._opera_mini import (
     _LOCALE_ACCEPT_LANG,
     _LOCALES,
@@ -461,6 +462,7 @@ class TestOperaMiniSetCookie:
             assert b"hi" in body_bytes
         finally:
             srv.shutdown()
+            srv.server_close()
             thread.join(timeout=5)
 
     def test_sync_session_cookies_all_preserved(self):
@@ -577,14 +579,145 @@ class TestOperaMiniProxy:
             resp = s.get("http://target.invalid/page")
         finally:
             srv.shutdown()
+            srv.server_close()
         assert resp.status_code == 200
         assert seen == ["http://target.invalid/page"]
+
+    def test_url_credentials_go_in_authorization_not_the_url(self):
+        # urllib kept a URL's userinfo in its host: the request line to the
+        # proxy carried the password, and without a proxy the local resolver
+        # was asked for "user:password@host". wreq sends it as Basic
+        # credentials, percent-decoded.
+        import base64
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            SyncSession(
+                profile=Profile.OPERA_MINI,
+                proxy=f"http://127.0.0.1:{srv.server_address[1]}",
+            ).get("http://user:p%40ss@target.invalid/page")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        basic = "Basic " + base64.b64encode(b"user:p@ss").decode()
+        assert seen == [("http://target.invalid/page", basic)]
 
     def test_a_proxy_urllib_cannot_reach_is_refused(self):
         from wafer import SyncSession
 
         with pytest.raises(ValueError, match="http:// proxies"):
             SyncSession(profile=Profile.OPERA_MINI, proxy="socks5://127.0.0.1:1080")
+
+    def test_all_proxy_carries_an_opera_mini_request(self, monkeypatch):
+        # wreq honours ALL_PROXY; urllib, which Opera Mini goes out over,
+        # does not, so the request left from the address it was hiding.
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        for name in [n for n in os.environ if "proxy" in n.lower()]:
+            monkeypatch.delenv(name)
+        monkeypatch.setenv("ALL_PROXY", f"http://127.0.0.1:{srv.server_address[1]}")
+        try:
+            resp = SyncSession(profile=Profile.OPERA_MINI).get(
+                "http://target.invalid/page"
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert resp.status_code == 200
+        assert seen == ["http://target.invalid/page"]
+
+    def test_proxy_credentials_stay_on_their_own_hop(self, monkeypatch):
+        # urllib copied the HTTP proxy's Proxy-Authorization onto the https
+        # hop of an upgrade redirect, which went to the HTTPS proxy, or with
+        # none straight to the site (loopback, 2026-12-10).
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import ConnectionFailed, SyncSession
+
+        seen = {"http": [], "connect": []}
+
+        class HttpProxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen["http"].append(self.headers.get("Proxy-Authorization"))
+                self.send_response(301)
+                self.send_header("Location", "https://target.invalid/page")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class HttpsProxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                seen["connect"].append(self.headers.get("Proxy-Authorization"))
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        servers = [
+            HTTPServer(("127.0.0.1", 0), HttpProxy),
+            HTTPServer(("127.0.0.1", 0), HttpsProxy),
+        ]
+        for srv in servers:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        for name in [n for n in os.environ if "proxy" in n.lower()]:
+            monkeypatch.delenv(name)
+        http_port, https_port = (srv.server_address[1] for srv in servers)
+        monkeypatch.setenv("HTTP_PROXY", f"http://alice:s3cret@127.0.0.1:{http_port}")
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{https_port}")
+        try:
+            with pytest.raises(ConnectionFailed):
+                SyncSession(profile=Profile.OPERA_MINI, max_retries=0).get(
+                    "http://target.invalid/page"
+                )
+        finally:
+            for srv in servers:
+                srv.shutdown()
+                srv.server_close()
+        assert seen["http"] == ["Basic YWxpY2U6czNjcmV0"]
+        assert seen["connect"] == [None]
 
 
 class TestOperaMiniTransportLimits:
@@ -594,6 +727,53 @@ class TestOperaMiniTransportLimits:
 
         with pytest.raises(ConnectionFailed):
             SyncSession(profile=Profile.OPERA_MINI).get("file:///etc/hosts")
+
+    @pytest.mark.parametrize("kind", ["sync", "async"])
+    @pytest.mark.parametrize(
+        "name", [*wreq_only_options(), "json", "form", "body"]
+    )
+    def test_an_option_urllib_cannot_apply_is_refused(self, kind, name):
+        # urllib never applies one: a bound request left from the default
+        # address while the caller believed it bound, as a per-request
+        # proxy= did; the HTTP version, redirect policy, emulation, header
+        # order, cookie jar, encodings and read timeout asked for were
+        # dropped, and so was the body of a GET (the only method it sends).
+        import asyncio
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import AsyncSession, SyncSession
+
+        value = {"json": {"a": 1}, "form": {"a": "1"}, "body": b"x"}.get(
+            name
+        ) or wreq_only_options()[name]
+        hits = []
+
+        class Origin(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Origin)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/bound"
+        try:
+            with pytest.raises(ValueError, match=f"{name}="):
+                if kind == "sync":
+                    SyncSession(profile=Profile.OPERA_MINI).get(url, **{name: value})
+                else:
+                    session = AsyncSession(profile=Profile.OPERA_MINI)
+                    asyncio.run(session.get(url, **{name: value}))
+            assert hits == []
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_the_session_proxy_ignores_no_proxy(self, monkeypatch):
         # urllib skips its proxy for any host NO_PROXY lists; the request then
@@ -627,5 +807,40 @@ class TestOperaMiniTransportLimits:
             resp = s.get("http://target.invalid/page")
         finally:
             srv.shutdown()
+            srv.server_close()
         assert resp.status_code == 200
         assert seen == ["http://target.invalid/page"]
+
+    def test_a_username_only_proxy_gets_its_credentials(self):
+        # wreq sends "token:" to a proxy given as http://token@host; urllib
+        # sent nothing without a password, and the proxy answered 407
+        # (loopback, wreq 0.13, 2026-12-10).
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from wafer import SyncSession
+
+        seen = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Proxy-Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            SyncSession(
+                profile=Profile.OPERA_MINI,
+                proxy=f"http://token@127.0.0.1:{srv.server_address[1]}",
+            ).get("http://target.invalid/page")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert seen == ["Basic dG9rZW46"]

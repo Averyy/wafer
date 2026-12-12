@@ -24,6 +24,7 @@ from tests.conftest import (
     make_async_session,
     make_sync_session,
 )
+from tests.test_native_tls import wreq_only_options
 from wafer._cookies import CookieCache
 from wafer._errors import RequestBlocked, ResponseTooLarge, TooManyRedirects
 from wafer._reddit_app import (
@@ -1005,6 +1006,80 @@ class TestSyncRoute:
         session.request(method, _JSON_URL, **kwargs)
         assert app.request_count == 0
         assert web.request_count == 1
+
+    @pytest.mark.parametrize(
+        ("method", "url", "kwargs"),
+        [
+            ("GET", _JSON_URL, {"cookies": {"reddit_session": "x"}}),
+            ("GET", _JSON_URL, {"auth": "Bearer mine"}),
+            ("GET", _JSON_URL, {"bearer_auth": "mine"}),
+            ("GET", _JSON_URL, {"basic_auth": ("me", "pw")}),
+            ("GET", _JSON_URL, {"interface": "lo0"}),
+            ("GET", _JSON_URL, {"local_address": "127.0.0.1"}),
+            ("GET", _JSON_URL, {"local_addresses": ("127.0.0.1", None)}),
+            ("POST", _GQL_URL, {"json": _GQL_QUERY, "bearer_auth": "mine"}),
+        ],
+    )
+    def test_options_the_app_route_cannot_apply_go_out_on_the_web(
+        self, method, url, kwargs
+    ):
+        # The app route sends only its own headers from the default address:
+        # a read with credentials went out anonymous, a bound one unbound.
+        session, app, web = _session([_token_response(), _listing()])
+        session.request(method, url, **kwargs)
+        assert app.request_count == 0
+        assert web.request_count == 1
+
+    @pytest.mark.parametrize("name", [*wreq_only_options(), "query"])
+    def test_every_wreq_option_the_app_route_ignores_sends_it_to_the_web(
+        self, name
+    ):
+        # The app route applied none of them: the HTTP version, redirect
+        # policy, emulation, header order, cookie jar, encodings, read
+        # timeout and query= asked for were dropped, a multipart= upload sent
+        # as an empty GraphQL POST. A read goes out on the web path; an
+        # anonymous GraphQL POST, which only the app route can make, raises.
+        from wafer._errors import ConnectionFailed
+
+        value = {"a": "1"} if name == "query" else wreq_only_options()[name]
+        session, app, web = _session([_token_response(), _listing()])
+        session.get(_JSON_URL, **{name: value})
+        assert app.request_count == 0
+        assert web.request_count == 1
+        session, app, web = _session([_token_response()])
+        with pytest.raises(ConnectionFailed, match=f"{name}="):
+            session.post(_GQL_URL, json=_GQL_QUERY, **{name: value})
+        assert app.request_count == 0
+        assert web.request_count == 0
+
+    @pytest.mark.parametrize(
+        "body", [{"query": "x"}, iter([b'{"query":"x"}'])], ids=["dict", "stream"]
+    )
+    def test_a_graphql_body_wreq_sends_as_a_form_or_stream_goes_out_as_asked(
+        self, body
+    ):
+        # The app route's payload writer takes text or bytes: a dict body=
+        # (a form, to wreq) or a streamed one raised "expected binary data"
+        # from inside wafer. Like form=, it goes out on the web path.
+        session, app, web = _session([_token_response()])
+        session.post(_GQL_URL, body=body)
+        assert app.request_count == 0
+        assert web.request_count == 1
+
+    @pytest.mark.parametrize("option", ["proxy", "interface"])
+    def test_anonymous_graphql_names_the_option_the_app_route_declines(
+        self, option
+    ):
+        # Only the app route can send it; with a per-request proxy= the
+        # error blamed resolve=, which the session did not have.
+        from wafer._errors import ConnectionFailed
+
+        value = "http://127.0.0.1:9" if option == "proxy" else "lo0"
+        session, app, web = _session([_token_response()])
+        with pytest.raises(ConnectionFailed, match=f"{option}="):
+            session.post(_GQL_URL, json=_GQL_QUERY, **{option: value})
+        assert app.request_count == 0
+        assert web.request_count == 0
 
     @pytest.mark.parametrize(
         "session_headers",

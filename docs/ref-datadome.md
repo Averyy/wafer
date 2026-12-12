@@ -2,7 +2,7 @@
 
 ## Status
 
-**Detection**: Done. Header-based (`x-datadome` on 403/429) and cookie-based (`datadome` cookie).
+**Detection**: Done. A `datadome` cookie set on a 403/429; without it, at 403/429, `datadome` in a script the page runs or a URL it loads (its tag, `js.datadome.co/tags.js`), or a `dd.js` load (not `add.js`). A page naming DataDome in its text, a link or a code sample is content (issue #4). The `x-datadome` header is not read.
 
 **What we solve**:
 
@@ -44,6 +44,8 @@ The bail-out was added March 2026. Previously the solver spent 15-30s on audio t
 
 **A mouse move Chrome never answers** (mouser.com): DD's interstitial is a full-page iframe, removed when the cleared page reloads; a `mouseMoved` in flight at that commit was never answered, and the solve waited in `mouse.move` until its timeout. The driver preload now bounds input (see `docs/ref-headless.md`).
 
+**"Locator.is_visible: value: expected boolean, got object"** (fetchaller's Linux image, 2026-12-10, logged as "DD confirm check error"): Patchright's own answer while the captcha iframe's document is being replaced, harmless. When the first query finds no button, Patchright 1.64.4's `isVisibleInternal` searches again through `_retryWithoutProgress(..., "returnOnNotResolved", null)`, which returns that `null` when the frame's utility-world `document` cannot be read, its element check answers `"error:notconnected"`, or the handle belongs to a context that is gone; the driver's result check (`FrameIsVisibleResult`, `value: tBoolean`) then rejects `{value: null}`. Reproduced on loopback with Chrome 159, a page whose DataDome-like iframe (URL containing `captcha-delivery`) changed while `is_visible` polled: a same-origin frame reloading every 20 ms gave the error on 127 of 255 checks, navigating every 30 ms on 45 of 488, a cross-origin one navigating on 80 of 556; an iframe replaced outright raised "Frame was detached". The same without wafer's driver preload (69 of 202 reloading), which passes these calls through untouched. Never while the button was there, also inside a closed shadow root or a cross-origin frame (always `True`). wafer now takes both answers as "not visible", as they are, and looks again next round, without logging an error (before: 104 of 436 checks logged it on the reloading frame). `is_visible` does not wait; its `timeout=1000` only bounds a stuck call, so the old "(1s timeout)" in the debug line is gone.
+
 ## Linux Without a GPU: No SwiftShader
 
 DataDome answers SwiftShader's WebGL renderer with its interactive captcha or its blocked page, neither of which can be solved. stopandshop.com in fetchaller's linux/amd64 image (Chrome for Testing 158, Xvfb), 2026-12-07, one load each, the Mac on the same network served throughout:
@@ -57,7 +59,7 @@ DataDome answers SwiftShader's WebGL renderer with its interactive captcha or it
 
 Akamai needs the opposite (it refused a browser with no WebGL, see `ref-headless.md`), so the launch follows the challenge: `solve()` for `datadome` launches with `webgl=False`, every other solve with SwiftShader, and a running browser of the other kind is relaunched. `render()` learns the vendor only after navigating, so one that lands on DataDome starts over in a relaunched browser. Hosts with a GPU, macOS and Windows are unaffected. Not measured: DataDome on llvmpipe, or on a Linux host with a GPU.
 
-**The container is still refused some of the time** (2026-12-08, same image, emulated amd64): the three Ahold sites refused 2 of 5 loads in an unautomated Chrome with no flags, and 2 of 3 in wafer minutes before, with the same blocked page. Both Europe/London and America/Toronto passed and failed. Before treating such a refusal as wafer's, load the page in plain Chrome in the same container, more than once.
+**The remaining refusals are amd64 emulation, not Linux or wafer.** On 2026-12-08 the emulated image refused the three Ahold sites 2 of 5 loads in an unautomated Chrome and 2 of 3 in wafer, and both Europe/London and America/Toronto passed and failed. On 2026-12-10 (18:04-18:43 UTC, one load at a time) the same image refused 16 of 16 loads on Stop & Shop, Food Lion, Giant Food and Hannaford, whether the browser was plain Chrome for Testing 158, plain stock Chrome 159 (no automation, outcome read from Chrome's NetLog) or wafer on either; DataDome's interstitial escalated to `/captcha/` every time. Within minutes, on the same network, a native linux/arm64 container with stock Chrome 159 was served: plain Chrome 4 of 4, wafer 4 of 5 (one Stop & Shop read escalated to the interactive challenge, and a later one passed); the browser's timezone did not separate them. The Mac was served too. A real amd64 host was not measured. How to check a Linux refusal: `ref-headless.md`, Gotchas.
 
 ## Cookie Replay
 

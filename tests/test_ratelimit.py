@@ -520,3 +520,446 @@ class TestRateLimitValidation:
 
         session = SyncSession(rate_limit=value)
         assert (session._rate_limiter is not None) is (value > 0)
+
+
+# ---------------------------------------------------------------------------
+# Every request on the wire is paced, whatever sends it
+# ---------------------------------------------------------------------------
+#
+# A loopback site answers from a script and notes when each request arrived on
+# a fake clock, which moves only when wafer sleeps. With rate_limit=5 and no
+# jitter, consecutive arrivals at one host must be at least 5 apart, and the
+# limiter must record each request exactly once.
+
+INTERVAL = 5.0
+_IMPERVA = (403, {"x-cdn": "Imperva", "Content-Type": "text/html"}, b"<html>incapsula")
+_JSON = (200, {"Content-Type": "application/json"}, b'{"ok": 1}')
+_HTML = (200, {"Content-Type": "text/html"}, b"<html><body>real page</body></html>")
+
+
+def _moved(location):
+    return (302, {"Location": location, "Content-Type": "text/html"}, b"")
+
+
+@pytest.fixture
+def paced_site(monkeypatch):
+    """Yields ``serve(script) -> (url, arrivals)`` on a fake clock: *script*
+    is the answer to each request in turn, *arrivals* the clock reading as
+    each came in. Every sleep (the limiter's, wafer's backoff) moves the clock
+    instead of waiting."""
+    import asyncio
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    import wafer._ratelimit
+
+    clock = SimpleNamespace(now=time.monotonic())
+
+    def sleep(seconds):
+        clock.now += max(0.0, seconds)
+
+    real_asleep = asyncio.sleep
+
+    async def asleep(seconds, result=None):
+        clock.now += max(0.0, seconds)
+        await real_asleep(0)
+        return result
+
+    monkeypatch.setattr(
+        wafer._ratelimit,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep),
+    )
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(asyncio, "sleep", asleep)
+    for name in [n for n in os.environ if "proxy" in n.lower()]:
+        monkeypatch.delenv(name)
+    servers = []
+
+    def serve(script):
+        answers = list(script)
+        arrivals: list[float] = []
+
+        class Site(BaseHTTPRequestHandler):
+            def _answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                arrivals.append(clock.now)
+                status, headers, body = answers.pop(0)
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        return f"http://127.0.0.1:{srv.server_address[1]}", arrivals
+
+    try:
+        yield serve
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+def _assert_paced(arrivals, records, expected):
+    assert len(arrivals) == expected
+    gaps = [later - earlier for earlier, later in zip(arrivals, arrivals[1:])]
+    assert all(gap >= INTERVAL - 1e-6 for gap in gaps), gaps
+    # Each request recorded once: a second record would push the next wait
+    # later, a missing one lets the next request go early.
+    assert records.call_count == expected
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_native_tls_hops_and_retries_are_paced(paced_site, asynchronous):
+    # The native-TLS attempt after wreq's Imperva page, its redirect hop and
+    # its retry went out with no wait (only the backoff, 2-3 s) and were not
+    # recorded, so they came faster than rate_limit allows.
+    from wafer import AsyncSession, SyncSession
+
+    origin, arrivals = paced_site(
+        # wreq's request; native: /api moved to /next, then the data.
+        [_IMPERVA, _moved("/next"), _JSON]
+        # The pinned host's next request: native challenged, then retried.
+        + [_IMPERVA, _JSON]
+    )
+    cls = AsyncSession if asynchronous else SyncSession
+    session = cls(rate_limit=INTERVAL, max_retries=0, max_rotations=0, timeout=600)
+    limiter = session._rate_limiter
+    with patch.object(limiter, "record", wraps=limiter.record) as records:
+        for _ in range(2):
+            resp = session.get(f"{origin}/api")
+            resp = await resp if asynchronous else resp
+            assert resp.status_code == 200
+    assert "127.0.0.1" in session._native_tls_domains
+    _assert_paced(arrivals, records, 5)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_opera_mini_redirect_hops_are_paced(paced_site, asynchronous):
+    # urllib followed the redirect with no wait, and the session recorded
+    # the request once, after the last hop.
+    from wafer import AsyncSession, Profile, SyncSession
+
+    origin, arrivals = paced_site([_moved("/b"), _HTML])
+    cls = AsyncSession if asynchronous else SyncSession
+    session = cls(profile=Profile.OPERA_MINI, rate_limit=INTERVAL, timeout=600)
+    limiter = session._rate_limiter
+    with patch.object(limiter, "record", wraps=limiter.record) as records:
+        resp = session.get(f"{origin}/a")
+        resp = await resp if asynchronous else resp
+    assert resp.status_code == 200
+    _assert_paced(arrivals, records, 2)
+
+
+@pytest.mark.parametrize(
+    ("options", "script", "expected"),
+    [
+        # urllib's opener for follow_redirects=False: the 3xx is the answer.
+        ({"follow_redirects": False}, [_moved("/b"), _moved("/b")], 2),
+        # Its opener for any max_redirects other than 10.
+        ({"max_redirects": 3}, [_moved("/b"), _HTML, _moved("/b"), _HTML], 4),
+    ],
+    ids=["no-redirects", "max-redirects"],
+)
+async def test_every_opera_mini_opener_paces_its_hops(
+    paced_site, options, script, expected
+):
+    # Only the default opener carried the hop pacing under test; the other
+    # two sent unrecorded.
+    from wafer import Profile, SyncSession
+
+    origin, arrivals = paced_site(script)
+    session = SyncSession(
+        profile=Profile.OPERA_MINI, rate_limit=INTERVAL, timeout=600, **options
+    )
+    limiter = session._rate_limiter
+    with patch.object(limiter, "record", wraps=limiter.record) as records:
+        for _ in range(2):
+            session.get(f"{origin}/a")
+    _assert_paced(arrivals, records, expected)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_wafers_own_follow_up_requests_are_paced(paced_site, asynchronous):
+    # Akamai's interstitial answered inline: wafer's verify POST went out the
+    # moment the page arrived, unrecorded. The site is reached as a proxy
+    # here, so the page's own host keeps its name.
+    from pathlib import Path
+
+    from wafer import AsyncSession, SyncSession
+
+    fixtures = Path(__file__).parent / "fixtures"
+    page = (fixtures / "amazon_akamai_interstitial_2026-11-03.html").read_bytes()
+    proxy, arrivals = paced_site(
+        [
+            (200, {"Content-Type": "text/html"}, page),
+            (200, {"Content-Type": "application/json"}, b'{"reload": true}'),
+            _HTML,
+        ]
+    )
+    cls = AsyncSession if asynchronous else SyncSession
+    session = cls(rate_limit=INTERVAL, max_retries=0, proxy=proxy, timeout=600)
+    limiter = session._rate_limiter
+    with patch.object(limiter, "record", wraps=limiter.record) as records:
+        resp = session.get("http://site.test/s?k=x")
+        resp = await resp if asynchronous else resp
+    assert "real page" in resp.text
+    _assert_paced(arrivals, records, 3)
+
+
+def _counting(limiter):
+    """Wrap *limiter* to note every wait and record: ([waited], [recorded])."""
+    waits, records = [], []
+    wait_sync, wait_async, record = (
+        limiter.wait_sync,
+        limiter.wait_async,
+        limiter.record,
+    )
+
+    def counted_wait(domain, max_wait=None):
+        waits.append(domain)
+        return wait_sync(domain, max_wait)
+
+    async def counted_async_wait(domain, max_wait=None):
+        waits.append(domain)
+        return await wait_async(domain, max_wait)
+
+    def counted_record(domain):
+        records.append(domain)
+        return record(domain)
+
+    limiter.wait_sync = counted_wait
+    limiter.wait_async = counted_async_wait
+    limiter.record = counted_record
+    return waits, records
+
+
+def _reddit_flow(asynchronous):
+    from tests.conftest import AsyncMockResponse
+    from tests.test_reddit import (
+        _JSON_URL,
+        _async_gate_response,
+        _async_solved_response,
+        _gate_response,
+        _solved_response,
+        _verification_html,
+    )
+
+    if asynchronous:
+        return _JSON_URL, [
+            _async_gate_response(),
+            AsyncMockResponse(200, {}, _verification_html()),
+            _async_solved_response(),
+            AsyncMockResponse(200, {"content-type": "application/json"}, "{}"),
+        ]
+    return _JSON_URL, [
+        _gate_response(),
+        MockResponse(200, {}, _verification_html()),
+        _solved_response(),
+        MockResponse(200, {"content-type": "application/json"}, "{}"),
+    ]
+
+
+def _amazon_flow(asynchronous):
+    html = {"content-type": "text/html"}
+    error = (
+        "<!doctype html><html><head><title>Amazon.ca Something Went Wrong"
+        '</title></head><body><img src="https://m.media-amazon.com/images/G/'
+        '15/error/500-title._TTD_.png"></body></html>'
+    )
+    captcha = (
+        '<html><body><form method="post" action="/errors/validateCaptcha">'
+        '<input type="hidden" name="amzn" value="abc">'
+        "<button>Continue shopping</button></form></body></html>"
+    )
+    return "https://www.amazon.ca/s?k=x", [
+        MockResponse(503, headers=html, body=error),
+        MockResponse(200, headers=html, body=captcha),
+        MockResponse(200, headers=html, body="<html>ok</html>"),
+        MockResponse(200, headers=html, body="<html>results</html>"),
+    ]
+
+
+def _tmd_flow(asynchronous):
+    from tests.test_solvers import _TMD_BODY
+
+    return "https://example.com/deep/page", [
+        MockResponse(200, {}, _TMD_BODY),
+        MockResponse(
+            200, {"set-cookie": "session=abc123; Path=/"}, "<html>homepage</html>"
+        ),
+        MockResponse(200, {}, "<html>real content</html>"),
+    ]
+
+
+@pytest.mark.parametrize("flow", [_reddit_flow, _amazon_flow, _tmd_flow])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_each_inline_follow_up_waits_its_turn_and_counts_once(
+    flow, asynchronous
+):
+    # Reddit's bootstrap legs, Amazon's captcha answer and a TMD homepage
+    # visit: no test sent one through a session with a limiter, so dropping
+    # any of their waits or records went unnoticed.
+    url, responses = flow(asynchronous)
+    limiter = RateLimiter(min_interval=0.0, jitter=0.0)
+    waits, records = _counting(limiter)
+    make = make_async_session if asynchronous else make_sync_session
+    session, mock = make(
+        responses,
+        max_retries=0,
+        max_rotations=0,
+        rate_limiter=limiter,
+        use_cookie_jar=True,
+    )
+    with patch("time.sleep"):
+        resp = session.get(url)
+        resp = await resp if asynchronous else resp
+    assert resp.status_code == 200
+    sent = len(mock.request_log)
+    assert sent == len(responses)
+    assert len(waits) == sent
+    assert len(records) == sent
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_the_wreq_request_after_native_tls_gives_up_waits_its_turn(
+    asynchronous,
+):
+    # A pinned host that native TLS cannot get past falls back to wreq and a
+    # browser solve. That wreq request went out on the native attempt's turn.
+    pytest.importorskip("wafer.browser")
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from tests.test_native_tls import (
+        HDRS,
+        NATIVE_CHALLENGE,
+        URL,
+        FakeNativeTransport,
+        _imperva_403,
+    )
+
+    class Solver:
+        def solve(self, url, challenge_type=None, timeout=None, **_):
+            cookie = {
+                "name": "reese84", "value": "t", "domain": ".realtor.ca",
+                "path": "/", "expires": -1, "secure": True, "httpOnly": True,
+                "sameSite": "None",
+            }
+            return SimpleNamespace(
+                cookies=[cookie], user_agent="Mozilla/5.0 Chrome/147.0.0.0",
+                extras=None, response=None,
+            )
+
+        def close(self):
+            pass
+
+    limiter = RateLimiter(min_interval=0.0, jitter=0.0)
+    waits, records = _counting(limiter)
+    make = make_async_session if asynchronous else make_sync_session
+    session, client = make(
+        [_imperva_403(), MockResponse(200, body='{"ok": 1}')],
+        max_rotations=2,
+        browser_solver=Solver(),
+        use_cookie_jar=True,
+        rate_limiter=limiter,
+    )
+    class PacedNative(FakeNativeTransport):
+        # Paces its one hop as the real transport does.
+        def request(self, method, url, headers, body=None, timeout=30.0,
+                    max_size=None, pace=None, **_):
+            if pace is not None:
+                pace.before(url)
+            answer = super().request(method, url, headers, body, timeout, max_size)
+            if pace is not None:
+                pace.after(url)
+            return answer
+
+    session._native_tls_domains.add("api2.realtor.ca")
+    session._native_tls = PacedNative([NATIVE_CHALLENGE] * 6)
+    with patch("time.sleep"), patch("asyncio.sleep", new=AsyncMock()):
+        resp = session.get(URL, headers=HDRS)
+        resp = await resp if asynchronous else resp
+    assert resp.status_code == 200
+    # Every request sent, native or wreq, waited once before it went.
+    sent = len(session._native_tls.calls) + len(client.request_log)
+    assert len(session._native_tls.calls) == 4
+    assert len(waits) == len(records) == sent
+
+
+def test_a_hop_already_waited_for_is_not_waited_for_again(monkeypatch):
+    # The request loop waits for a native-TLS request's first hop. Waiting
+    # again drew a second jitter: with rate_jitter > 0 the hop went out later
+    # than the limiter's own draw allowed.
+    from types import SimpleNamespace
+
+    import wafer._ratelimit
+    from wafer._ratelimit import HopPacer
+
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    draws = [0.5, 2.0]
+    monkeypatch.setattr(
+        wafer._ratelimit,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
+    )
+    monkeypatch.setattr(
+        wafer._ratelimit, "random", SimpleNamespace(uniform=lambda a, b: draws.pop(0))
+    )
+    limiter = RateLimiter(min_interval=5.0, jitter=2.0)
+    limiter.record("a.test")
+    limiter.wait_sync("a.test")  # the loop's wait, drawing 0.5
+    assert clock[0] == 5.5
+    pacer = HopPacer(limiter, None, first_waited=True)
+    pacer.before("https://a.test/x")
+    assert clock[0] == 5.5
+    pacer.after("https://a.test/x")
+    # The next hop waits its own turn.
+    pacer.before("https://a.test/y")
+    assert clock[0] == 5.5 + 7.0
+
+
+def test_a_follow_up_whose_budget_the_wait_spent_is_not_sent(monkeypatch):
+    # Amazon's captcha answer waits its rate-limit turn first, clamped to the
+    # request's deadline. When that wait spends the budget the answer is not
+    # sent: it would go out with no time left (or a negative timeout).
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    limiter = RateLimiter(min_interval=0.0, jitter=0.0)
+    waits = []
+
+    def wait_sync(domain, max_wait=None):
+        waits.append(domain)
+        if len(waits) == 3:
+            # The answer's turn comes only as the budget runs out.
+            clock[0] += max_wait
+        return 0.0
+
+    limiter.wait_sync = wait_sync
+    url, responses = _amazon_flow(False)
+    session, mock = make_sync_session(
+        responses, max_retries=0, max_rotations=0, rate_limiter=limiter
+    )
+    with patch("time.sleep"):
+        try:
+            session.get(url, timeout=30)
+        except Exception:
+            pass
+    assert len(waits) == 3
+    assert not any("/errors/validateCaptcha" in u for _, u, _ in mock.request_log)

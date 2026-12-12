@@ -9,7 +9,11 @@ each differently. Detection is shared; the solve path is not.
 
 - **403/429** with a `reese84` or `___utmvc` cookie, OR `x-cdn: incapsula|imperva`
   (header fast path).
-- **403/429** body markers: `incapsula` / `imperva`.
+- **403/429** body markers: `incapsula` / `imperva` in a script the page runs or
+  a URL its tags load (the block page's `_Incapsula_Resource` iframe or script),
+  or the interstitial's hooks running (below). A page with them only in its
+  text ("Request unsuccessful. Incapsula incident ID", "Powered by Imperva"), a
+  link or a code sample is content (issue #4).
 - **HTTP 200 interstitial** (the "Pardon Our Interruption" page): body contains
   `_incapsula_resource` AND either a tiny body (<5KB) or an interstitial-only JS
   hook (`reeseskipexpirationcheck`, `__imperva_interstitial_started__`,
@@ -151,8 +155,11 @@ pressure Imperva flags them, especially on POSTs.)
 
 Wiring in the request loop (`_async.py` / `_sync.py`):
 
-- **Trigger:** on `IMPERVA` detection (and only when `_native_tls_usable()` -
-  no proxy or an `http://` proxy), probe the native transport once. If it
+- **Trigger:** on `IMPERVA` detection (and only when `_native_tls_usable(url)`
+  - the URL's route, `_egress_for(url)`, is direct or an `http://` proxy: the
+  session's `proxy=`, else the environment's proxy as wreq applies it to that
+  URL, NO_PROXY included - and the request has no `proxy=` of its own), probe
+  the native transport once. If it
   returns a non-challenge response, **pin** the host (`_native_tls_domains`) and
   return. If it is also challenged and a `browser_solver` is set, exhaust the
   rotation budget so the next wreq attempt goes straight to the last-resort
@@ -165,6 +172,13 @@ Wiring in the request loop (`_async.py` / `_sync.py`):
   state) and a `browser_solver` is set, un-pin, exhaust rotations, and fall
   through to the wreq path -> browser solve (below). With no `browser_solver`
   (and `max_rotations>0`) the exhausted native path raises `ChallengeDetected`.
+- **Rate limit:** the session's `rate_limit` paces every native hop as it paces
+  wreq's (`HopPacer`, passed as `pace=` to `NativeTLSTransport.request`): the
+  wait for the hop's host before it goes out, the record once its response is
+  in. The first native attempt after wreq's challenged request, its redirect
+  hops and its retries all wait. Before 2026-12-10 none of them waited and only
+  a returned response was recorded, so with `rate_limit=6` a retry came 2-3 s
+  after the attempt before it (the backoff alone).
 
 ### Heavy state: reese84 token, earned once, reused
 
@@ -190,12 +204,71 @@ re-pins later if/when the free pass returns. (Aside: the escalation here is
 largely per-session-jar, not purely per-IP - a fresh session free-passes even
 while another from the same IP is throttled, so the browser path is rarely hit.)
 
-Properties: per-host sticky, per-session cookie jar, follows redirects, handles
-GET/POST (`form`/`json`/`body`). Proxy handling: with no proxy or an `http://`
-proxy the native path is used (an http proxy is honored via CONNECT tunnelling);
-with a `socks://`/`https://` proxy (which `http.client` can't tunnel without
-leaking the real IP) `_native_tls_usable()` returns False, so the trigger skips
-native entirely and the challenge is handled on the proxy-aware wreq path.
+Properties: per-host sticky, per-session cookie jar, follows redirects (changing
+the method as the wreq path does, `ref-wreq.md`, "No automatic redirect
+following"), any method with a `form`/`json`/`body` body. Proxy handling: each hop resolves its own
+route (`NativeTLSTransport(proxy_for=session._egress_for)`), so it leaves the
+way wreq would send that URL, environment proxies and NO_PROXY included (before
+2026-12-10 an environment proxy was ignored and the native request went direct
+from the address the proxy hid). With no proxy or an `http://` proxy the native
+path is used, and it reaches the proxy as wreq 0.13 does (measured on loopback,
+2026-12-10): an https URL through a CONNECT tunnel (`Host`, then
+`Proxy-Authorization`), a plain-http URL as an absolute-form request
+(`GET http://host/path`) with `proxy-authorization` as its last header. Before
+2026-12-10 it tunnelled plain-http URLs with CONNECT too. An IDN host goes in
+punycode everywhere, as wreq sends it (`_urls.ascii_host`, UTS 46): the CONNECT
+line, its `Host`, the absolute-form line, the request's `Host`, SNI and the
+DNS lookup. http.client wrote the CONNECT `Host` and the request's `Host` as
+raw latin-1, refused an absolute-form line past ASCII (a bare
+`UnicodeEncodeError`), and encoded the rest by IDNA 2003, which made
+`straße.test` `strasse.test`. The path and query go as the browser writes them
+(`docs/ref-wreq.md`, "The request target"); one past ASCII used to fail the
+same way. Credentials are sent
+for any userinfo in the proxy URL, as wreq sends them (`user@` as `user:`,
+`_proxy.proxy_authorization`), on this path, Opera Mini's and the AIA chase;
+urllib's own rule sent none without a password. With a `socks://`/`https://`
+proxy (which `http.client` can't tunnel without leaking the real IP), or a
+route wafer cannot read, `_native_tls_usable(url)` returns False, so the
+trigger skips native entirely and the challenge is handled on the proxy-aware
+wreq path. A redirect hop whose route is one of those raises `ConnectionFailed`
+rather than connecting directly, and so does a redirect to a scheme other than
+http(s), which wreq refuses to build (`BadScheme`): until 2026-12-11 this path
+sent a `ws://` or `ftp://` hop as plain HTTP, past the environment proxy (which
+has no slot for the scheme) and, on the same host and port, with the
+`Authorization` of an https request (loopback). A hop off https to any other
+scheme drops the credentials on every transport
+(`BaseSession._redirect_drops_credentials`).
+
+A URL's own `user:password@` goes as wreq sends it: `Authorization: Basic` with
+both parts percent-decoded, none when the user name is empty, and none when the
+request carries an `Authorization` of its own (`_urls.split_userinfo`, shared
+with Opera Mini; wreq 0.13.0 and 0.13.1 on loopback, 2026-12-11). wreq itself
+sends every `Authorization` it is given (the URL's, the session's and the
+request's headers, each of `auth=`, `bearer_auth=` and `basic_auth=`, an
+empty option as `""` or `Bearer `; same measurement), so wafer hands it only
+the one this transport sends: the request's header, else the last option
+given, else the session's header, else the URL's
+(`_base._one_wreq_authorization`). One wreq writes from an option or the URL
+went out over HTTP/1.1 as `authorization`, past the order wafer gives (after
+`Connection` for Safari and iOS Safari), where a header-given one goes as
+`Authorization` in the profile's slot; the header builder now places it as a
+header-given one and leaves the value to wreq, which writes it as sensitive
+(HPACK never-indexed, so HTTP/2 blocks are byte-identical to before;
+`BaseSession._wreq_written_authorization`, loopback captures of Chrome, Edge,
+Firefox, Safari and iOS Safari over http, https HTTP/1.1 and h2, 2026-12-11).
+On this path a header the caller gives as `""` is never written (an empty
+`Name:` line went out, here and on Opera Mini): it keeps this path's own value
+of that name off too, and an `Authorization` one keeps a URL's credentials
+off, while a `Content-Type` one leaves a body's type and a `Cookie` one the
+jar's cookies, as on the wreq path. The credential takes the slot the
+session's own credentials take, after `User-Agent` and `Accept`, and never
+goes in the
+request line (absolute form included), `Host` or the cookie
+jar's reading of the host. A hop to a relative `Location` keeps it, as on the
+wreq path, which joins the URL the same way. Until 2026-12-11 this path sent no
+credentials for it, and its jar read the host of `http://user:pw@host/` as
+`user:pw@host`, so a cookie the host held (a seeded `reese84` included) never
+went to such a URL.
 
 ## Gotchas
 

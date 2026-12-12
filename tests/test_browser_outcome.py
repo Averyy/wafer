@@ -117,7 +117,9 @@ class TestOutcomeOnTheError:
         session, _ = make_sync_session(
             [_cf()] * 3, browser_solver=solver, max_rotations=1, use_cookie_jar=True
         )
-        assert _raise(session).browser_outcome == "refused"
+        err = _raise(session)
+        assert err.browser_outcome == "refused"
+        assert err.response.browser_outcome == "refused"
         assert solver.solve_kwargs[0]["report_passed"]
         assert solver.render_calls == []
 
@@ -222,6 +224,20 @@ class TestReadingThePageAfterARefusedRetry:
         assert _raise(session).browser_outcome == "cleared"
 
     @patch("time.sleep")
+    def test_an_empty_error_to_the_browser_stays_cleared(self, _sleep):
+        # Render reports a 4xx with no body, which Chrome shows as its own
+        # error page, as that status with no body. get() returned it as the
+        # site's page, with no challenge on it and the refusal forgotten.
+        solver = ReportingSolver(
+            [(_cleared(), {})], renders=[_rendered(html="", status=403)]
+        )
+        session, _ = make_sync_session(
+            [_cf()] * 3, browser_solver=solver, max_rotations=1, use_cookie_jar=True
+        )
+        assert _raise(session).browser_outcome == "cleared"
+        assert solver.render_calls == [URL]
+
+    @patch("time.sleep")
     def test_a_post_is_not_rendered(self, _sleep):
         solver = ReportingSolver([(_cleared(), {})], renders=[_rendered()])
         session, _ = make_sync_session(
@@ -302,15 +318,59 @@ class TestTheBrowsersPageKeepsTheRequestsContract:
         assert _raise(session).browser_outcome == "cleared"
         assert solver.render_calls == [URL]
 
+    @pytest.mark.parametrize(
+        "history,another",
+        [
+            # As BrowserSolver.render reports a 302 to /moved: the hop in
+            # history, and the page the request's own redirect led to.
+            ([(302, URL)], False),
+            # A render reporting neither (a custom solver): the origin decides.
+            ([], None),
+        ],
+    )
     @patch("time.sleep")
-    def test_a_same_origin_redirect_is_returned(self, _sleep):
-        solver = ReportingSolver(
-            [(_cleared(), {})], renders=[_rendered_at("https://example.com/moved")]
-        )
+    def test_a_same_origin_redirect_is_returned(self, _sleep, history, another):
+        moved = "https://example.com/moved"
+        rendered = _rendered_at(moved)
+        rendered.response.history = list(history)
+        rendered.response._another_page = another
+        solver = ReportingSolver([(_cleared(), {})], renders=[rendered])
         session, _ = make_sync_session(
             [_cf()] * 3, browser_solver=solver, max_rotations=1, use_cookie_jar=True
         )
-        assert session.get(URL).url == "https://example.com/moved"
+        resp = session.get(URL)
+        assert resp.url == moved
+        assert resp.history == history
+
+    @pytest.mark.parametrize(
+        "landed,another,returned",
+        [
+            # BrowserSolver.render found the page is not the URL's answer: a
+            # meta refresh or a script's navigation loaded the home page
+            # (www.linkedin.com's guest 429 refreshes there, recorded
+            # 2026-12-11) ...
+            ("https://example.com/", True, False),
+            # ... or the page's script put the URL back in its address.
+            (URL, True, False),
+            # The URL's own document, whose script then changed the address
+            # with the History API.
+            ("https://example.com/", False, True),
+        ],
+    )
+    @patch("time.sleep")
+    def test_a_page_the_browser_went_to_by_itself_is_not_returned(
+        self, _sleep, landed, another, returned
+    ):
+        rendered = _rendered_at(landed)
+        rendered.response._another_page = another
+        solver = ReportingSolver([(_cleared(), {})], renders=[rendered])
+        session, _ = make_sync_session(
+            [_cf()] * 3, browser_solver=solver, max_rotations=1, use_cookie_jar=True
+        )
+        if returned:
+            assert session.get(URL).url == landed
+        else:
+            assert _raise(session).browser_outcome == "cleared"
 
     @pytest.mark.parametrize(
         "landed,returned",
@@ -330,6 +390,75 @@ class TestTheBrowsersPageKeepsTheRequestsContract:
         )
         if returned:
             assert session.get(URL).status_code == 200
+        else:
+            assert _raise(session).browser_outcome == "cleared"
+
+    @pytest.mark.parametrize(
+        "asked,landed",
+        [
+            # The caller's spelling, and the page Chrome 159 reported for it
+            # on loopback (2026-12-10).
+            (
+                "http://127.0.0.1:18080/crème/?q=é",
+                "http://127.0.0.1:18080/cr%C3%A8me/?q=%C3%A9",
+            ),
+            ("HTTP://127.0.0.1:18080/a", "http://127.0.0.1:18080/a"),
+            ("http://plain.test:80/a", "http://plain.test/a"),
+            ("http://PLAIN.TEST:18080/a", "http://plain.test:18080/a"),
+            (
+                "http://bücher.test:18080/x?y=ü",
+                "http://xn--bcher-kva.test:18080/x?y=%C3%BC",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("follow", [False, True])
+    @patch("time.sleep")
+    def test_the_requested_page_in_chromes_spelling_is_returned(
+        self, _sleep, follow, asked, landed
+    ):
+        solver = ReportingSolver(
+            [(_cleared(), {})], renders=[_rendered_at(landed)]
+        )
+        session, _ = make_sync_session(
+            [_cf()] * 3,
+            browser_solver=solver,
+            max_rotations=1,
+            use_cookie_jar=True,
+            follow_redirects=follow,
+        )
+        resp = session.get(asked)
+        assert resp.status_code == 200
+        assert resp.url == landed
+
+    @pytest.mark.parametrize(
+        "options,returned",
+        [
+            ({}, True),
+            ({"follow_redirects": False}, False),
+            ({"max_redirects": 0}, False),
+        ],
+    )
+    @patch("time.sleep")
+    def test_a_redirect_the_browser_followed_is_the_requests_too(
+        self, _sleep, options, returned
+    ):
+        # The browser was redirected and the page then put the requested URL
+        # back in its address (www.bjs.com's ?recToken=, 2026-12-10): the
+        # redirect is only in history.
+        rendered = _rendered_at(URL)
+        rendered.response.history = [(302, URL)]
+        solver = ReportingSolver([(_cleared(), {})], renders=[rendered])
+        session, _ = make_sync_session(
+            [_cf()] * 3,
+            browser_solver=solver,
+            max_rotations=1,
+            use_cookie_jar=True,
+            **options,
+        )
+        if returned:
+            resp = session.get(URL)
+            assert resp.url == URL
+            assert resp.history == [(302, URL)]
         else:
             assert _raise(session).browser_outcome == "cleared"
 
@@ -395,6 +524,27 @@ class TestTheBrowsersPageKeepsTheRequestsContract:
         with patch("asyncio.sleep"):
             assert (await second.get(URL)).status_code == 200
         assert second._cookie_cache.load("example.com") == []
+
+    @pytest.mark.asyncio
+    async def test_async_refuses_a_redirect_or_an_empty_error_too(self):
+        redirected = _rendered_at(URL)
+        redirected.response.history = [(302, URL)]
+        # A page that is not the URL's answer, its address put back.
+        elsewhere = _rendered_at(URL)
+        elsewhere.response._another_page = True
+        for read in (redirected, _rendered(html="", status=403), elsewhere):
+            solver = ReportingSolver([(_cleared(), {})], renders=[read])
+            session, _ = make_async_session(
+                [_cf()] * 3,
+                browser_solver=solver,
+                max_rotations=1,
+                use_cookie_jar=True,
+                follow_redirects=False,
+            )
+            with patch("asyncio.sleep"), pytest.raises(ChallengeDetected) as info:
+                await session.get(URL)
+            assert info.value.browser_outcome == "cleared"
+            assert solver.render_calls == [URL]
 
 
 class AsyncReportingSolver(ReportingSolver):
@@ -588,6 +738,24 @@ class TestAsync:
             await session.get(URL)
         assert info.value.browser_outcome is None
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("history,another", [([(302, URL)], False), ([], None)])
+    async def test_a_same_origin_redirect_is_returned(self, history, another):
+        # As TestTheBrowsersPageKeepsTheRequestsContract's sync case: the
+        # browser's own redirects follow the request's in history.
+        moved = "https://example.com/moved"
+        rendered = _rendered_at(moved)
+        rendered.response.history = list(history)
+        rendered.response._another_page = another
+        solver = ReportingSolver([(_cleared(), {})], renders=[rendered])
+        session, _ = make_async_session(
+            [_cf()] * 3, browser_solver=solver, max_rotations=1, use_cookie_jar=True
+        )
+        with patch("asyncio.sleep"):
+            resp = await session.get(URL)
+        assert resp.url == moved
+        assert resp.history == history
+
 
 class TestRenderRaise:
     def test_render_that_settles_on_a_challenge_is_refused(self):
@@ -607,6 +775,23 @@ class TestRenderRaise:
         with pytest.raises(ChallengeDetected) as info:
             session.render(URL, timeout=30)
         assert info.value.browser_outcome == "refused"
+        assert info.value.response.browser_outcome == "refused"
+
+    @pytest.mark.asyncio
+    async def test_async_render_that_settles_on_a_challenge_is_refused(self):
+        challenged = _rendered(
+            html="<html><title>Just a moment...</title>"
+            "<script>window._cf_chl_opt={}</script></html>",
+            status=403,
+            headers={"content-type": "text/html", "cf-mitigated": "challenge"},
+        )
+        session, _ = make_async_session(
+            [], browser_solver=ReportingSolver([], renders=[challenged])
+        )
+        with pytest.raises(ChallengeDetected) as info:
+            await session.render(URL, timeout=30)
+        assert info.value.browser_outcome == "refused"
+        assert info.value.response.browser_outcome == "refused"
 
 
 class TestHelpers:
@@ -735,3 +920,46 @@ class TestEachSolveAttemptHasItsOwnReport:
         assert len(solver.reports) >= 2
         assert len({id(r) for r in solver.reports}) == len(solver.reports)
         assert attempt["result"] == "failed"
+
+
+class TestOutcomeOnAReturnedChallenge:
+    """max_rotations=0 returns the challenge instead of raising, and the
+    response says how the browser attempt ended, as the error does. A solve
+    that ran out of time read the same as a refusal (fetchaller)."""
+
+    @pytest.mark.parametrize(
+        "report,outcome",
+        [
+            ({"navigated": True, "timed_out": True}, "failed"),
+            ({"navigated": True, "outcome": "refused"}, "refused"),
+        ],
+    )
+    @patch("time.sleep")
+    def test_sync(self, _sleep, report, outcome):
+        solver = ReportingSolver([(None, report)])
+        session, _ = make_sync_session(
+            [_cf()] * 2, browser_solver=solver, max_rotations=0, use_cookie_jar=True
+        )
+        resp = session.get(URL)
+        assert resp.challenge_type == "cloudflare"
+        assert resp.browser_outcome == outcome
+
+    @pytest.mark.asyncio
+    async def test_async(self):
+        solver = AsyncReportingSolver(
+            [(None, {"navigated": True, "timed_out": True})]
+        )
+        session, _ = make_async_session(
+            [_cf()] * 2, browser_solver=solver, max_rotations=0, use_cookie_jar=True
+        )
+        with patch("asyncio.sleep"):
+            resp = await session.get(URL)
+        assert resp.challenge_type == "cloudflare"
+        assert resp.browser_outcome == "failed"
+
+    @patch("time.sleep")
+    def test_none_without_a_browser(self, _sleep):
+        session, _ = make_sync_session([_cf()], max_rotations=0)
+        resp = session.get(URL)
+        assert resp.challenge_type == "cloudflare"
+        assert resp.browser_outcome is None

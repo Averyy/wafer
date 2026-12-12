@@ -545,7 +545,7 @@ def akamai_interstitial_next(answer: str, url: str) -> str | None:
 _AMAZON_DOMAIN_RE = re.compile(
     r"(?:^|\.)(?:amazon|amzn)\."
     r"(?:com|ca|co\.uk|de|fr|it|es|co\.jp|com\.au|in|com\.br|com\.mx|"
-    r"nl|sg|sa|ae|eg|pl|se|tr|to|com\.be|cn|com\.tr|com\.sg|co\.za)$",
+    r"nl|sg|sa|ae|eg|pl|se|tr|to|com\.be|cn|com\.tr|com\.sg|co\.za|ie)$",
     re.IGNORECASE,
 )
 

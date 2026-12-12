@@ -18,7 +18,6 @@ and a more realistic TLS fingerprint — real Opera Mini routes through
 nginx/OpenSSL proxy infrastructure, not BoringSSL/Chrome.
 """
 
-import base64
 import gzip
 import http.client
 import io
@@ -30,17 +29,20 @@ import urllib.error
 import zlib
 from datetime import date
 from http.cookiejar import CookieJar
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import (
+    BaseHandler,
     HTTPCookieProcessor,
     HTTPHandler,
     HTTPRedirectHandler,
     HTTPSHandler,
     ProxyHandler,
     Request,
-    _parse_proxy,
     build_opener,
 )
+
+from wafer._proxy import EnvProxies, EnvProxyHandler, SessionProxyHandler
+from wafer._urls import split_userinfo
 
 logger = logging.getLogger("wafer")
 
@@ -238,31 +240,32 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-class _SessionProxyHandler(ProxyHandler):
-    """The session's proxy for every request.
-
-    urllib's own handler skips its proxy for any host NO_PROXY or the macOS
-    proxy exceptions (*.local, 169.254/16) list, and those requests left from
-    the real address. wreq's Proxy.all ignores both; so does this.
-    """
-
-    def proxy_open(self, req, proxy, type):
-        orig_type = req.type
-        proxy_type, user, password, hostport = _parse_proxy(proxy)
-        if proxy_type is None:
-            proxy_type = orig_type
-        if user and password:
-            pair = f"{unquote(user)}:{unquote(password)}".encode()
-            req.add_header(
-                "Proxy-authorization", "Basic " + base64.b64encode(pair).decode()
-            )
-        req.set_proxy(unquote(hostport), proxy_type)
-        if orig_type == proxy_type or orig_type == "https":
-            return None
-        return self.parent.open(req, timeout=req.timeout)
-
-
 _CREDENTIAL_HEADERS = ("authorization", "cookie", "proxy-authorization")
+
+
+class _HopPacing(BaseHandler):
+    """Paces every hop urllib sends with the request's ``HopPacer`` (its
+    ``_wafer_pace``; the redirect handler hands it to each next hop): the
+    wait before the hop goes out, the record when its response is in."""
+
+    # Responses are seen before HTTPErrorProcessor (1000) turns a 3xx into
+    # the next hop's request, so each hop is recorded before the next waits.
+    handler_order = 900
+
+    def http_request(self, req):
+        pace = getattr(req, "_wafer_pace", None)
+        if pace is not None:
+            pace.before(req.full_url)
+        return req
+
+    def http_response(self, req, response):
+        pace = getattr(req, "_wafer_pace", None)
+        if pace is not None:
+            pace.after(req.full_url)
+        return response
+
+    https_request = http_request
+    https_response = http_response
 
 
 class _SafeRedirectHandler(HTTPRedirectHandler):
@@ -277,15 +280,19 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(newurl).scheme.lower() not in ("http", "https"):
             return None
+        from wafer._base import BaseSession, _without_trailing_dot
+
+        # A host without its trailing dot, as every hop wafer sends.
+        newurl = _without_trailing_dot(newurl)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        from wafer._base import BaseSession
 
         if BaseSession._redirect_drops_credentials(req.full_url, newurl):
             for store in (new.headers, new.unredirected_hdrs):
                 for name in [k for k in store if k.lower() in _CREDENTIAL_HEADERS]:
                     del store[name]
+        new._wafer_pace = getattr(req, "_wafer_pace", None)
         return new
 
 
@@ -325,6 +332,15 @@ class _PinnedHTTPSHandler(HTTPSHandler):
         return conn
 
 
+def _opener(*handlers):
+    """An opener that adds none of urllib's own headers: a request with no
+    User-Agent (its "" keeps Opera Mini's off) went out as
+    ``Python-urllib/3.x``."""
+    opener = build_opener(*handlers)
+    opener.addheaders = []
+    return opener
+
+
 class OperaMiniIdentity:
     """A bound Opera Mini device identity for a session.
 
@@ -354,11 +370,13 @@ class OperaMiniIdentity:
 
         self._ssl_ctx = _system_ssl_context()
         self._cookie_jar = CookieJar()
-        self._transport = [HTTPSHandler(context=self._ssl_ctx)]
-        self._build_openers()
+        self.use_transport(None, {})
 
     def use_transport(
-        self, proxy_url: str | None, resolve: dict[str, list[str]]
+        self,
+        proxy_url: str | None,
+        resolve: dict[str, list[str]],
+        env: EnvProxies | None = None,
     ) -> None:
         """Apply the session's ``proxy=`` and ``resolve=`` to this transport.
 
@@ -369,6 +387,11 @@ class OperaMiniIdentity:
         refused rather than sent direct. With pins and no proxy, environment
         and OS proxy settings are switched off, as on the wreq path, since a
         proxy resolves the host itself.
+
+        With neither, the environment's proxies apply by wreq's rules
+        (*env*, read now when not given), not urllib's: urllib ignored
+        ALL_PROXY, matched NO_PROXY differently and read the macOS system
+        settings, so the same session's requests left by different routes.
         """
         transport: list = []
         if proxy_url:
@@ -381,10 +404,14 @@ class OperaMiniIdentity:
                     + (repr(scheme) if scheme else "a URL with no scheme")
                 )
             transport.append(
-                _SessionProxyHandler({"http": proxy_url, "https": proxy_url})
+                SessionProxyHandler({"http": proxy_url, "https": proxy_url})
             )
         elif resolve:
             transport.append(ProxyHandler({}))
+        else:
+            transport.append(
+                EnvProxyHandler(EnvProxies.from_environ() if env is None else env)
+            )
         if resolve and not proxy_url:
             transport.append(_PinnedHTTPHandler(resolve))
             transport.append(_PinnedHTTPSHandler(self._ssl_ctx, resolve))
@@ -394,15 +421,17 @@ class OperaMiniIdentity:
         self._build_openers()
 
     def _build_openers(self) -> None:
-        self._opener = build_opener(
+        self._opener = _opener(
             *self._transport,
             HTTPCookieProcessor(self._cookie_jar),
             _SafeRedirectHandler(),
+            _HopPacing(),
         )
-        self._no_redirect_opener = build_opener(
+        self._no_redirect_opener = _opener(
             *self._transport,
             HTTPCookieProcessor(self._cookie_jar),
             _NoRedirectHandler,
+            _HopPacing(),
         )
 
     def _build_ua(self) -> str:
@@ -453,8 +482,12 @@ class OperaMiniIdentity:
         max_size: int | None = None,
         follow_redirects: bool = True,
         max_redirects: int = 10,
+        pace=None,
     ) -> tuple[int, dict[str, str], bytes, str, list[str]]:
         """Send an HTTP GET via stdlib urllib (bypasses wreq).
+
+        *pace* (a ``wafer._ratelimit.HopPacer``) paces every hop, redirects
+        included, by the session's rate limiter.
 
         Returns (status_code, headers_dict, body_bytes, final_url,
         set_cookies). body_bytes is the decompressed body - the caller
@@ -479,28 +512,56 @@ class OperaMiniIdentity:
             from wafer._errors import ConnectionFailed
 
             raise ConnectionFailed(url, "Opera Mini fetches only http(s) URLs")
-        merged = self.headers()
-        if headers:
-            merged.update(headers)
+        from wafer._base import _ascii_wire_url, _headers_over
+        from wafer._urls import url_for_log
 
-        req = Request(url)
+        # The URL's credentials go as wreq sends them, in Authorization,
+        # unless the request has its own; never in the URL urllib reads.
+        bare, userinfo_auth = split_userinfo(url)
+        try:
+            # As the browser writes it; urllib refused a path past ASCII and
+            # sent an IDN host by IDNA 2003 (straße.test as strasse.test).
+            wire = _ascii_wire_url(bare)
+        except (UnicodeError, ValueError):
+            from wafer._errors import ConnectionFailed
+
+            raise ConnectionFailed(url, "the host name cannot be encoded") from None
+        # The request's headers replace this identity's under any spelling. A
+        # "" keeps that header off the wire (a URL's credentials too, for
+        # Authorization), as on the wreq path, except Accept-Encoding, which
+        # keeps the identity's as wreq keeps its own.
+        merged = _headers_over(
+            self.headers(),
+            {
+                k: v
+                for k, v in (headers or {}).items()
+                if not (v == "" and k.lower() == "accept-encoding")
+            },
+        )
+        if userinfo_auth and not any(k.lower() == "authorization" for k in merged):
+            merged["Authorization"] = userinfo_auth
+
+        req = Request(wire)
         for k, v in merged.items():
-            req.add_header(k, v)
+            if v != "":
+                req.add_header(k, v)
+        req._wafer_pace = pace
 
         if not follow_redirects:
             opener = self._no_redirect_opener
         elif max_redirects != 10:
             handler = _SafeRedirectHandler()
             handler.max_redirections = max_redirects
-            opener = build_opener(
+            opener = _opener(
                 *self._transport,
                 HTTPCookieProcessor(self._cookie_jar),
                 handler,
+                _HopPacing(),
             )
         else:
             opener = self._opener
 
-        logger.debug("Opera Mini GET %s", url)
+        logger.debug("Opera Mini GET %s", url_for_log(url))
         try:
             resp = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -613,5 +674,6 @@ class OperaMiniIdentity:
             resp_headers[kl] = (
                 resp_headers[kl] + "; " + v if kl in resp_headers else v
             )
-        final_url = resp.url or url
+        # Your spelling unless a redirect moved the request elsewhere.
+        final_url = resp.url if resp.url and resp.url != wire else url
         return resp.status, resp_headers, raw, final_url, set_cookies

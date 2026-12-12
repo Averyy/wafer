@@ -100,6 +100,24 @@ class TestWarmUp:
         assert response.status_code == 200
         assert client.request_log[-1][2]["headers"]["Referer"] == HOME
 
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_safari_replay_is_a_navigation_not_a_redirect_hop(self, make):
+        # The Safari identity orders a redirect hop apart from a navigation
+        # (WebKit 26.6.2, 2026-12-11); the replay is a navigation on from the
+        # homepage, not a hop of the chain before the error page.
+        hop = MockResponse(301, {"location": SEARCH}, "")
+        session, client = make([hop, _refusal(), _home(), _results()], max_retries=0)
+        session._switch_to_safari()
+        session._client_headers = session._compute_client_headers()
+        response = session.get("https://www.amazon.ca/s?k=usb")
+        if make is make_async_session:
+            response = await response
+        assert response.status_code == 200
+        replay = client.request_log[-1][2]
+        assert replay["orig_headers"][:5] == [
+            "Host", "Sec-Fetch-Dest", "User-Agent", "Accept", "Referer",
+        ]
+
     def test_homepage_behind_aws_waf_goes_to_the_browser(self):
         session, client = make_sync_session(
             [_refusal(), _waf_home(), _results()],

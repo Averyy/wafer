@@ -177,6 +177,19 @@ class TestSyncSessionCap:
         session.get("https://example.com/", max_response_size=1000)
         assert "max_response_size" not in mock.last_kwargs
 
+    @pytest.mark.parametrize("cap", ["5000", 5000.0, True, -1])
+    def test_a_cap_that_is_no_byte_count_is_refused_before_sending(self, cap):
+        # "5000" went out and raised TypeError on the answer, and the native
+        # TLS route sent the request again until the timeout.
+        from wafer import SyncSession
+
+        session, mock = make_sync_session([MockResponse(200, body="ok")])
+        with pytest.raises((TypeError, ValueError)):
+            session.get("https://example.com/", max_response_size=cap)
+        assert mock.request_count == 0
+        with pytest.raises((TypeError, ValueError)):
+            SyncSession(max_response_size=cap)
+
 
 class TestAsyncSessionCap:
     @patch("time.sleep")
@@ -246,3 +259,52 @@ class TestAsyncSessionCap:
 
         resp = asyncio.run(run())
         assert len(resp.content) == 200_000
+
+
+class _ReachedSolver:
+    """A browser solver that records the URLs it is handed."""
+
+    def __init__(self):
+        self.reached = []
+
+    def solve(self, url, *args, **kwargs):
+        self.reached.append(url)
+
+    async def asolve(self, url, *args, **kwargs):
+        self.reached.append(url)
+
+    def render(self, url, *args, **kwargs):
+        self.reached.append(url)
+
+    async def arender(self, url, *args, **kwargs):
+        self.reached.append(url)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(("cap", "error"), [("5000", TypeError), (-1, ValueError)])
+@pytest.mark.parametrize(
+    "call", ["render", "browser_prime", "browser_solve_challenge"]
+)
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_the_browser_calls_refuse_a_cap_as_get_does(kind, call, cap, error):
+    # They handed "5000" or -1 to the browser solver: render() then raised
+    # ConnectionFailed, the others returned False.
+    solver = _ReachedSolver()
+    args = ["https://example.com/"]
+    if call == "browser_solve_challenge":
+        args.append("generic_js")
+    if kind == "sync":
+        session, _ = make_sync_session([], browser_solver=solver)
+        with pytest.raises(error):
+            getattr(session, call)(*args, max_response_size=cap)
+    else:
+
+        async def run():
+            session, _ = make_async_session([], browser_solver=solver)
+            return await getattr(session, call)(*args, max_response_size=cap)
+
+        with pytest.raises(error):
+            asyncio.run(run())
+    assert solver.reached == []

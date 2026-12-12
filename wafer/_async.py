@@ -14,6 +14,7 @@ from wreq import Method
 from wafer._base import (
     _REDIRECT_CREDENTIAL_KWARGS,
     _RENDER_CHALLENGE_BUDGET,
+    _SPENT_BODY_REASON,
     _TURNSTILE_PAGE_CHECK_BYTES,
     _TURNSTILE_PAGE_CHECK_SECONDS,
     BaseSession,
@@ -24,8 +25,11 @@ from wafer._base import (
     _browser_solve_timeout,
     _callable_accepts_keyword,
     _callable_names_keyword,
-    _canonicalize_url_host,
+    _caller_cookie_jar,
     _CapExceeded,
+    _check_max_response_size,
+    _check_opera_mini_options,
+    _check_request_kwargs,
     _check_request_url,
     _connection_failure_reason,
     _content_length_over_cap,
@@ -34,13 +38,22 @@ from wafer._base import (
     _extract_location,
     _is_binary_content_type,
     _is_challengeable_content_type,
+    _one_wreq_authorization,
+    _redirect_changes_method,
     _solver_report_outcome,
     _solver_takes_cookies,
+    _store_set_cookies,
+    _streamed_body_read,
     _tmd_browser_attempt_count,
     _tmd_browser_attempt_timeout,
     _tmd_punish_url_from_body,
     _to_method,
+    _watch_streamed_body,
+    _with_authorization_slot,
+    _without_authorization_slot,
+    _without_trailing_dot,
     is_certificate_verify_failure,
+    is_unbuildable_request,
 )
 from wafer._bytes import as_bytes
 from wafer._challenge import (
@@ -49,8 +62,12 @@ from wafer._challenge import (
     TERMINAL_CHALLENGES,
     ChallengeType,
     detect_challenge,
+    ebay_splash_return_url,
+    ebay_splashui_redirect,
     is_akamai_api_refusal,
     is_cloudflare_origin_refusal,
+    is_discourse_clearance_refusal,
+    is_ebay_splash_challenge,
     is_kasada_api_refusal,
     is_px_block_redirect,
     is_px_captcha_page,
@@ -67,7 +84,6 @@ from wafer._errors import (
     ConnectionFailed,
     EmptyResponse,
     RateLimited,
-    RequestBlocked,
     ResponseTooLarge,
     TooManyRedirects,
     WaferTimeout,
@@ -78,6 +94,7 @@ from wafer._fingerprint import (
 )
 from wafer._native_tls import NATIVE_MAX_RETRIES
 from wafer._profiles import Profile
+from wafer._ratelimit import HopPacer
 from wafer._reddit_app import (
     REDDIT_APP_OUTCOME_RATELIMIT,
     REDDIT_APP_OUTCOME_REDIRECT,
@@ -130,6 +147,7 @@ from wafer._solvers import (
     solve_pow,
     tmd_homepage_url,
 )
+from wafer._urls import url_for_log
 
 logger = logging.getLogger("wafer")
 
@@ -320,6 +338,18 @@ class AsyncSession(BaseSession):
             self.emulation,
         )
 
+    async def _paced(self, url: str, deadline: float | None) -> None:
+        """Wait the rate limiter's turn before a request of wafer's own to
+        *url* (an inline answer, a bootstrap leg), as the request loop waits
+        before each of its own. ``_record_paced`` records it."""
+        if self._rate_limiter:
+            await self._rate_limiter.wait_async(
+                extract_domain(url) or url,
+                max_wait=(
+                    deadline - time.monotonic() if deadline is not None else None
+                ),
+            )
+
     @staticmethod
     def _reddit_subrequest_kwargs(
         url: str,
@@ -343,23 +373,32 @@ class AsyncSession(BaseSession):
         url: str,
         deadline: float | None,
         total_timeout: float,
+        request_proxy=None,
     ) -> bool | None:
         """Solve on one captured client; None means the client changed."""
         origin = reddit_solve_origin(url)
         if origin is None:
             return False
+        proxy_kwargs = self._proxy_kwargs(request_proxy)
         try:
-            # Build the kwargs first: they raise WaferTimeout when the budget
-            # is already spent, and that attempt never reaches the network, so
-            # counting it would leave a bumped count beside a stale outcome.
+            # Each leg waits its rate-limit turn first. Then build the kwargs:
+            # they raise WaferTimeout when the budget is already spent, and
+            # that attempt never reaches the network, so counting it would
+            # leave a bumped count beside a stale outcome.
+            await self._paced(origin, deadline)
             request_kwargs = self._reddit_subrequest_kwargs(
                 url, deadline, total_timeout
             )
             self._record_reddit_bootstrap_attempt()
             leg_headers, leg_kwargs = self._reddit_leg_headers(origin)
             verification_resp = await client.get(
-                origin, headers=leg_headers, **leg_kwargs, **request_kwargs
+                origin,
+                headers=leg_headers,
+                **leg_kwargs,
+                **request_kwargs,
+                **proxy_kwargs,
             )
+            self._record_paced(origin)
             if self._reddit_client_changed(client, client_generation):
                 return None
             verification_cookies = verification_resp.headers.get_all("set-cookie")
@@ -457,12 +496,15 @@ class AsyncSession(BaseSession):
             # Sent the way the page's script submits the form.
             self._record_accept_ch(origin, verification_resp.headers)
             leg_headers, leg_kwargs = self._reddit_leg_headers(submission_url, origin)
+            await self._paced(submission_url, deadline)
             solved_resp = await client.get(
                 submission_url,
                 headers=leg_headers,
                 **leg_kwargs,
                 **self._reddit_subrequest_kwargs(url, deadline, total_timeout),
+                **proxy_kwargs,
             )
+            self._record_paced(submission_url)
             if self._reddit_client_changed(client, client_generation):
                 return None
             solved_cookies = solved_resp.headers.get_all("set-cookie")
@@ -490,7 +532,7 @@ class AsyncSession(BaseSession):
                 logger.warning(
                     "Reddit bootstrap failed: verification submitted to %s "
                     "answered HTTP %d (cookies=%s)",
-                    verification.action_url,
+                    url_for_log(verification.action_url),
                     solved_status,
                     format_reddit_cookie_names(solved_names),
                 )
@@ -505,7 +547,7 @@ class AsyncSession(BaseSession):
                     "Reddit bootstrap failed: %s accepted the verification "
                     "(HTTP %d) but set no anonymous cookies (cookies=%s, "
                     "expected loid plus token_v2 or csv)",
-                    verification.action_url,
+                    url_for_log(verification.action_url),
                     solved_status,
                     format_reddit_cookie_names(solved_names),
                 )
@@ -546,6 +588,7 @@ class AsyncSession(BaseSession):
         deadline: float | None,
         total_timeout: float,
         observed_bootstrap_generation: int,
+        request_proxy=None,
     ) -> int | None:
         """Deduplicate a bootstrap and return its client generation."""
         if reddit_solve_origin(url) is None:
@@ -583,6 +626,7 @@ class AsyncSession(BaseSession):
                     url,
                     deadline,
                     total_timeout,
+                    request_proxy,
                 )
                 if solved is None:
                     # Abandoned, not failed: another coroutine swapped the
@@ -600,6 +644,7 @@ class AsyncSession(BaseSession):
                     solved = await self._try_reddit_browser_bootstrap(
                         url,
                         deadline,
+                        request_proxy,
                     )
                     if not solved:
                         return None
@@ -617,6 +662,7 @@ class AsyncSession(BaseSession):
         self,
         url: str,
         deadline: float | None,
+        request_proxy=None,
     ) -> bool:
         """Recover a failed inline bootstrap on Reddit's fixed HTML origin."""
 
@@ -653,6 +699,7 @@ class AsyncSession(BaseSession):
             deadline,
             embedder=origin,
             use_solve_origin=False,
+            request_proxy=request_proxy,
         )
         if not result:
             self._record_reddit_browser_outcome(
@@ -685,6 +732,7 @@ class AsyncSession(BaseSession):
         seen_clearance: str | None = None,
         request_user_agent: str | None = None,
         drop_credentials: bool = False,
+        request_proxy=None,
     ) -> bool | str:
         """Attempt inline challenge solving. Returns True or a retry URL.
 
@@ -694,16 +742,16 @@ class AsyncSession(BaseSession):
         host rather than the WAF's own (Radware). ``seen_clearance`` is the
         clearance fingerprint a previous attempt in THIS request already
         replayed with, so an unchanged one is not mistaken for a fresh solve.
+        ``request_proxy`` is the request's own ``proxy=``, which every
+        sub-request is sent through.
         """
-        # Bound any solver sub-request (Amazon submit, TMD/Reddit bootstrap) by
-        # the caller's remaining budget so a slow response can't overshoot the
-        # overall timeout. ACW is pure computation -- no sub-request, no clamp.
-        sub_timeout = None
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            sub_timeout = datetime.timedelta(seconds=remaining)
+        # Nothing to do with no budget left. Each solver sub-request (Akamai
+        # verify, Amazon submit, TMD homepage) is bounded by what is left of
+        # it after its rate-limit wait (_paced_timeout), so a slow response
+        # can't overshoot the overall timeout. ACW is pure computation.
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return False
+        proxy_kw = self._proxy_kwargs(request_proxy)
         if challenge == ChallengeType.SEARCHGUARD:
             result = await asyncio.to_thread(
                 solve_searchguard,
@@ -810,21 +858,28 @@ class AsyncSession(BaseSession):
             target = parse_akamai_interstitial(body, url)
             if target:
                 try:
-                    sub_kw = {"timeout": sub_timeout} if sub_timeout is not None else {}
+                    # Paced like any request; its budget is read after the wait.
+                    await self._paced(target["url"], deadline)
+                    sub_kw = self._paced_timeout(target["url"], deadline)
                     # The script's synchronous XHR from the page, its body as
                     # JSON.stringify writes it.
                     xhr_headers, xhr_kw = self._page_xhr_headers(
-                        target["url"], url, {"Content-Type": "application/json"}
+                        target["url"],
+                        url,
+                        {"Content-Type": "application/json"},
+                        request_proxy,
                     )
                     verify = await self._client.post(
-                        target["url"],
+                        self._pinned_url(target["url"]),
                         body=json.dumps(target["json"], separators=(",", ":")),
                         headers=self._sub_request_headers(
                             xhr_headers, drop_credentials
                         ),
                         **xhr_kw,
                         **sub_kw,
+                        **proxy_kw,
                     )
+                    self._record_paced(target["url"])
                     status = verify.status.as_int()
                     answer = (await _aread_body_capped(verify, 64_000)).decode(
                         "utf-8", errors="replace"
@@ -843,26 +898,46 @@ class AsyncSession(BaseSession):
         elif challenge == ChallengeType.AMAZON:
             target = parse_amazon_captcha(body, url)
             if target:
+                # The page the click is made on, as the browser writes it.
+                page = self._page_url(url) or ""
                 try:
-                    sub_kw = {"timeout": sub_timeout} if sub_timeout is not None else {}
+                    # Paced like any request; its budget is read after the wait.
+                    await self._paced(target["url"], deadline)
+                    sub_kw = self._paced_timeout(target["url"], deadline)
+                    # The "Continue shopping" click on the page: a navigation
+                    # from it, so its Sec-Fetch-Site follows the Referer.
                     if target["method"] == "POST":
-                        solve_resp = await self._client.post(
+                        answer_headers, answer_kw = self._request_headers(
                             target["url"],
+                            {"Referer": page},
+                            method="POST",
+                            drop_credentials=drop_credentials,
+                            request_proxy=request_proxy,
+                        )
+                        solve_resp = await self._client.post(
+                            self._pinned_url(target["url"]),
                             form=target["params"],
-                            headers=self._sub_request_headers(
-                                {"Referer": url}, drop_credentials
-                            ),
+                            headers=answer_headers,
+                            **answer_kw,
                             **sub_kw,
+                            **proxy_kw,
                         )
                     else:
                         target_url = self._apply_params(target["url"], target["params"])
-                        solve_resp = await self._client.get(
+                        answer_headers, answer_kw = self._request_headers(
                             target_url,
-                            headers=self._sub_request_headers(
-                                {"Referer": url}, drop_credentials
-                            ),
-                            **sub_kw,
+                            {"Referer": page},
+                            drop_credentials=drop_credentials,
+                            request_proxy=request_proxy,
                         )
+                        solve_resp = await self._client.get(
+                            self._pinned_url(target_url),
+                            headers=answer_headers,
+                            **answer_kw,
+                            **sub_kw,
+                            **proxy_kw,
+                        )
+                    self._record_paced(target["url"])
                     await self._cache_response_cookies(target["url"], solve_resp)
                     logger.info(
                         "Amazon captcha submitted inline",
@@ -913,11 +988,24 @@ class AsyncSession(BaseSession):
         elif challenge == ChallengeType.TMD:
             homepage = tmd_homepage_url(url)
             try:
-                homepage_resp = await self._client.get(
+                # Paced like any request; its budget is read after the wait.
+                await self._paced(homepage, deadline)
+                sub_kw = self._paced_timeout(homepage, deadline)
+                # Typed into the address bar: no Referer.
+                homepage_headers, homepage_kw = self._request_headers(
                     homepage,
-                    headers=self._sub_request_headers(None, drop_credentials),
-                    **({"timeout": sub_timeout} if sub_timeout is not None else {}),
+                    {"Referer": ""},
+                    drop_credentials=drop_credentials,
+                    request_proxy=request_proxy,
                 )
+                homepage_resp = await self._client.get(
+                    self._pinned_url(homepage),
+                    headers=homepage_headers,
+                    **homepage_kw,
+                    **sub_kw,
+                    **proxy_kw,
+                )
+                self._record_paced(homepage)
                 homepage_status = homepage_resp.status.as_int()
                 homepage_headers = _decode_headers(homepage_resp.headers)
                 homepage_content = await _aread_body_capped(homepage_resp, 1_000_000)
@@ -984,12 +1072,14 @@ class AsyncSession(BaseSession):
         homepage: str,
         deadline: float | None,
         drop_credentials: bool = False,
+        request_proxy=None,
     ) -> bool:
         """Visit Amazon's homepage after its error page answered a request.
 
         Returns whether the session now holds the homepage's cookies. The
         homepage may itself be an AWS WAF challenge, which only the browser
-        solver can answer.
+        solver can answer. Every step leaves through the request's own
+        ``proxy=`` (*request_proxy*) when it has one.
         """
         domain = extract_domain(homepage) or homepage
         try:
@@ -1006,12 +1096,18 @@ class AsyncSession(BaseSession):
                 if remaining <= 0:
                     return False
                 request_kwargs["timeout"] = datetime.timedelta(seconds=remaining)
+            homepage_headers, homepage_kw = self._request_headers(
+                homepage,
+                {"Referer": ""},
+                drop_credentials=drop_credentials,
+                request_proxy=request_proxy,
+            )
             resp = await self._client.get(
-                _canonicalize_url_host(homepage) if self._resolve else homepage,
-                headers=self._build_headers(
-                    homepage, {"Referer": ""}, drop_credentials=drop_credentials
-                ),
+                self._pinned_url(homepage),
+                headers=homepage_headers,
+                **homepage_kw,
                 **request_kwargs,
+                **self._proxy_kwargs(request_proxy),
             )
             if self._rate_limiter:
                 self._rate_limiter.record(domain)
@@ -1026,6 +1122,7 @@ class AsyncSession(BaseSession):
         except Exception as exc:
             logger.debug("Amazon homepage fetch failed (%s)", type(exc).__name__)
             return False
+        proxied = {} if request_proxy is None else {"request_proxy": request_proxy}
         if challenge == ChallengeType.AMAZON:
             # The homepage itself asks to "Continue shopping" first.
             if not await self._try_inline_solve(
@@ -1034,11 +1131,12 @@ class AsyncSession(BaseSession):
                 homepage,
                 deadline,
                 **({"drop_credentials": True} if drop_credentials else {}),
+                **proxied,
             ):
                 return False
         elif challenge == ChallengeType.AWSWAF and self._browser_solver is not None:
             if not await self._try_browser_solve(
-                challenge, homepage, deadline, use_solve_origin=False
+                challenge, homepage, deadline, use_solve_origin=False, **proxied
             ):
                 return False
         elif challenge is not None or not 200 <= status < 300:
@@ -1050,7 +1148,7 @@ class AsyncSession(BaseSession):
         return True
 
     async def _page_runs_turnstile(
-        self, page: str, url: str, deadline: float | None
+        self, page: str, url: str, deadline: float | None, request_proxy=None
     ) -> bool:
         """Whether *page* runs a Turnstile widget of its own, read over HTTP.
 
@@ -1085,10 +1183,15 @@ class AsyncSession(BaseSession):
                     request_kwargs["timeout"] = datetime.timedelta(
                         seconds=min(remaining, _TURNSTILE_PAGE_CHECK_SECONDS)
                     )
+                page_headers, page_kw = self._request_headers(
+                    target, {"Referer": ""}, request_proxy=request_proxy
+                )
                 resp = await self._client.get(
-                    _canonicalize_url_host(target) if self._resolve else target,
-                    headers=self._build_headers(target, {"Referer": ""}),
+                    self._pinned_url(target),
+                    headers=page_headers,
+                    **page_kw,
                     **request_kwargs,
+                    **self._proxy_kwargs(request_proxy),
                 )
                 self._record_response_cookie_scopes(target, resp)
                 if self._rate_limiter:
@@ -1184,7 +1287,7 @@ class AsyncSession(BaseSession):
                 logger.warning(
                     "Skipping browser solve for %s: too little time left after "
                     "waiting for another request's solve (challenge_type=%s)",
-                    url,
+                    url_for_log(url),
                     challenge.value,
                 )
                 self._new_browser_attempt(attempt_log).update(
@@ -1221,6 +1324,7 @@ class AsyncSession(BaseSession):
         state_only: bool = False,
         attempt: dict | None = None,
         persist: bool = True,
+        request_proxy=None,
     ) -> WaferResponse | bool:
         """Attempt browser-based challenge solving.
 
@@ -1230,6 +1334,9 @@ class AsyncSession(BaseSession):
                 browser solve is clamped to the remaining budget so it
                 can't block the caller past their timeout. ``None`` means
                 use the solver's own ``solve_timeout`` default.
+            request_proxy: the request's own ``proxy=``. The solve is not
+                run unless the browser is known to leave through it too
+                (``_browser_proxy_refusal``).
             embedder: a same-site origin page to navigate/solve on instead
                 of the API ``url``. Fed by the session-level ``solve_origin``
                 (any challenge type) or the Imperva heuristic embedder
@@ -1279,6 +1386,34 @@ class AsyncSession(BaseSession):
         if attempt is not None:
             attempt["url"] = _attempt_url_key(url)
             attempt["on_url"] = True
+            # Which challenge it was sent to (_render_after_cleared_allowed).
+            attempt["challenge"] = challenge
+        # solve_origin generalizes the Imperva embedder to every challenge:
+        # navigate the browser to the caller-supplied origin page (where the
+        # WAF token is mintable) instead of the API ``url`` (raw JSON would
+        # never run the challenge JS). For Imperva it overrides the auto-derived
+        # embedder; for all other challenge types it is passed as the embedder
+        # so the solver navigates it, runs the challenge there, then the
+        # registrable-domain cookies replay to the API session on retry. The
+        # original ``url`` is still used below for cookie-domain filtering and
+        # caching so the token lands on the API host's registrable domain.
+        if use_solve_origin and self._solve_origin:
+            embedder = self._solve_origin
+        refusal = self._browser_proxy_refusal(request_proxy, (url, embedder))
+        if refusal is not None:
+            # Solved from any other address, the clearance is earned from the
+            # address the proxy hides, and replayed from another one.
+            logger.warning(
+                "Skipping browser solve for %s: %s (challenge_type=%s)",
+                url_for_log(url),
+                refusal,
+                challenge.value,
+            )
+            _mark("failed")
+            # The browser never ran: nothing was learned about the page.
+            if attempt is not None:
+                attempt["skipped"] = True
+            return False
         solve_timeout: float | None = None
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -1291,23 +1426,15 @@ class AsyncSession(BaseSession):
                 logger.warning(
                     "Skipping browser solve for %s: no time budget left "
                     "(challenge_type=%s)",
-                    url,
+                    url_for_log(url),
                     challenge.value,
                 )
                 _mark("failed")
+                # The browser never ran: nothing was learned about the page.
+                if attempt is not None:
+                    attempt["skipped"] = True
                 return False
 
-        # solve_origin generalizes the Imperva embedder to every challenge:
-        # navigate the browser to the caller-supplied origin page (where the
-        # WAF token is mintable) instead of the API ``url`` (raw JSON would
-        # never run the challenge JS). For Imperva it overrides the auto-derived
-        # embedder; for all other challenge types it is passed as the embedder
-        # so the solver navigates it, runs the challenge there, then the
-        # registrable-domain cookies replay to the API session on retry. The
-        # original ``url`` is still used below for cookie-domain filtering and
-        # caching so the token lands on the API host's registrable domain.
-        if use_solve_origin and self._solve_origin:
-            embedder = self._solve_origin
         if attempt is not None:
             attempt["on_url"] = embedder is None
         if challenge is ChallengeType.BRAVE:
@@ -1625,7 +1752,7 @@ class AsyncSession(BaseSession):
         # while wreq carries the token fine (the documented heavy-state path).
         # The immediate retry is left unpinned so it rides wreq; the existing
         # per-request native probe re-pins later if/when the free pass returns.
-        if challenge == ChallengeType.IMPERVA and self._native_tls_usable():
+        if challenge == ChallengeType.IMPERVA and self._native_tls_usable(url):
             try:
                 self._native_transport().add_cookies(target_cookies)
             except Exception as exc:
@@ -1699,17 +1826,23 @@ class AsyncSession(BaseSession):
         max_size: int | None,
         start_time: float,
         history: list,
+        request_proxy=None,
     ) -> WaferResponse | None:
         """The page at *url*, read in the browser, when a solve there got past
         the challenge but the HTTP retry with what it earned was refused (see
         ``_render_after_cleared_allowed``), else None.
 
         A solve hands back only cookies when the page it reached is not one
-        it passes through (under 1 KB, a redirect to another site, a slow
-        load); a refused retry then left the page unread although the browser
-        had reached it. A render that settles on the challenge marks the
-        attempt ``"refused"``; one that produces no document leaves it
-        ``"cleared"``.
+        it passes through (under 1 KB, a redirect to another site or one
+        the request would not follow, a page at another path that the
+        browser went to by itself, a slow load); a refused retry then left
+        the page unread although the browser had reached it. A render that
+        settles on the challenge marks the attempt ``"refused"``; one that
+        produces no document, an HTTP error with nothing in it, or a page
+        ``_render_landing_allowed`` does not return (another origin, a
+        redirect the request would not follow, a page that is not the URL's
+        answer by the solve's own rules) leaves it ``"cleared"``. The
+        browser's redirects follow the request's in ``history``.
         """
         if not self._render_after_cleared_allowed(log, challenge, url, method, kwargs):
             return None
@@ -1737,6 +1870,7 @@ class AsyncSession(BaseSession):
             # The HTTP retry was refused with these cookies: other sessions
             # sharing cache_dir must not load them.
             persist=False,
+            request_proxy=request_proxy,
         )
         if not isinstance(rendered, WaferResponse):
             attempt["result"] = "cleared"
@@ -1744,10 +1878,30 @@ class AsyncSession(BaseSession):
         if rendered.challenge_type is not None:
             attempt["result"] = "refused"
             return None
-        if not self._render_landing_allowed(url, rendered.url):
+        if rendered.status_code >= 400 and not rendered.content:
+            # Chrome's error page for an HTTP error with nothing in it, which
+            # render reports as that status with no body: there is no page to
+            # return, and returning it dropped the challenge from the answer.
+            logger.info(
+                "Browser read of %s got an empty %d; not returning it",
+                urlsplit(url).path or "/",
+                rendered.status_code,
+            )
+            attempt["result"] = "cleared"
+            return None
+        if not self._render_landing_allowed(
+            url,
+            rendered.url,
+            len(rendered.history),
+            len(history),
+            rendered._another_page,
+        ):
             # The browser follows redirects; a get() returns another origin's
             # page only by following them itself, and none at all under
-            # follow_redirects=False. A render remains the caller's call.
+            # follow_redirects=False. Nor a page the render found is not the
+            # URL's answer (one the browser went to by itself, one a
+            # challenge's own redirect led to). A render remains the caller's
+            # call.
             logger.info(
                 "Browser read of %s ended on another page; not returning it",
                 urlsplit(url).path or "/",
@@ -1755,7 +1909,8 @@ class AsyncSession(BaseSession):
             attempt["result"] = "cleared"
             return None
         rendered.elapsed = time.monotonic() - start_time
-        rendered.history = history
+        # The browser's own redirects follow this request's.
+        rendered.history = [*history, *rendered.history]
         return rendered
 
     async def _try_native_tls(
@@ -1769,6 +1924,7 @@ class AsyncSession(BaseSession):
         state,
         max_size: int | None = None,
         drop_credentials: bool = False,
+        first_waited: bool = False,
     ) -> WaferResponse | None:
         """Replay a request over system OpenSSL (urllib), off the wreq path.
 
@@ -1776,6 +1932,9 @@ class AsyncSession(BaseSession):
         is set if the bypass itself got challenged), or None on a transport
         error or exhausted time budget. ``max_size`` (the effective
         ``max_response_size``) bounds the native body read + decompression.
+        The rate limiter paces every hop the transport sends (``HopPacer``,
+        in the worker thread); ``first_waited`` says the caller already
+        waited for the first.
         """
         timeout = self.timeout.total_seconds()
         if deadline is not None:
@@ -1788,25 +1947,16 @@ class AsyncSession(BaseSession):
         # wreq's query= replaces the URL's query; this transport never saw it.
         url = self._url_with_query(url, kwargs.get("query"))
         transport = self._native_transport()
+        pace = (
+            HopPacer(self._rate_limiter, deadline, first_waited=first_waited)
+            if self._rate_limiter
+            else None
+        )
         try:
             # *rest keeps older 4-tuple transports (test fakes) working;
             # the real transport returns the Set-Cookie list as 5th item.
-            caller_cookie = "; ".join(
-                c
-                for c in (
-                    next(
-                        (
-                            v
-                            for k, v in self._session_per_request_headers(
-                                drop_credentials
-                            ).items()
-                            if k.lower() == "cookie"
-                        ),
-                        None,
-                    ),
-                    _credential_kwarg_headers(kwargs).get("Cookie"),
-                )
-                if c
+            caller_cookie = self._native_caller_cookie(
+                extra_headers, kwargs, drop_credentials
             )
             status, hdrs, body_bytes, final_url, *rest = await asyncio.to_thread(
                 transport.request,
@@ -1817,6 +1967,7 @@ class AsyncSession(BaseSession):
                 timeout,
                 max_size,
                 **({"cookie": caller_cookie} if caller_cookie else {}),
+                **({"pace": pace} if pace is not None else {}),
             )
         except (ResponseTooLarge, TooManyRedirects, WaferTimeout):
             # Hard limits (size cap, redirect loop, total-budget timeout),
@@ -1889,6 +2040,8 @@ class AsyncSession(BaseSession):
         path as a detected challenge. The caller must still retry and validate
         its application response; ``True`` only means browser state was earned.
         """
+        _check_max_response_size(max_response_size)
+        url = _without_trailing_dot(url)
 
         if self._browser_solver is None:
             return False
@@ -1935,6 +2088,8 @@ class AsyncSession(BaseSession):
         completion and imported the target-domain cookies; callers must still
         retry and validate their application response.
         """
+        _check_max_response_size(max_response_size)
+        url = _without_trailing_dot(url)
 
         try:
             challenge = ChallengeType(challenge_type)
@@ -1982,10 +2137,13 @@ class AsyncSession(BaseSession):
         navigates the browser solver to ``url``, waits for rendering to
         settle, and returns the resulting document.
 
-        The browser follows redirects regardless of ``follow_redirects``, so
-        ``WaferResponse.url`` is the final URL and ``history`` is empty.
-        Cookies the page set are merged into the session jar, so a following
-        :meth:`get` reuses them.
+        The browser follows redirects regardless of ``follow_redirects``:
+        ``WaferResponse.url`` is the address of the page it ended on (as the
+        page's own script left it), and ``history`` lists the server
+        redirects it followed from ``url``. Cookies the page set are merged
+        into the session jar, so a following :meth:`get` reuses them. A
+        rendered HTML page becomes its host's next automatic Referer, as a
+        fetched page does.
 
         A non-HTML resource (JSON, XML, an image) comes back as the bytes the
         server sent under its real content type, so :meth:`WaferResponse.json`
@@ -2002,10 +2160,17 @@ class AsyncSession(BaseSession):
 
         Raises ``ChallengeDetected`` if the document is still a WAF challenge
         after that attempt, and ``ConnectionFailed`` if the browser produced
-        no document within the timeout.
+        no document within the timeout, could not reach the server, or would
+        have to leave without the proxy wreq uses for ``url``.
         """
+        _check_max_response_size(max_response_size)
+        url = _without_trailing_dot(url)
 
         self._ensure_browser_solver()
+        refusal = self._browser_proxy_refusal(None, (url,))
+        if refusal is not None:
+            logger.warning("Refusing render of %s: %s", url_for_log(url), refusal)
+            raise ConnectionFailed(url, refusal)
         start_time = time.monotonic()
         timeout_secs = (
             timeout.total_seconds()
@@ -2040,14 +2205,18 @@ class AsyncSession(BaseSession):
         # challenge, not content, and the caller must be able to tell the two
         # apart.
         if result.challenge_type is not None:
+            # The browser loaded the URL and settled on the challenge.
+            result.browser_outcome = "refused"
             raise ChallengeDetected(
                 result.challenge_type,
                 url,
                 result.status_code,
                 response=result,
-                # The browser loaded the URL and settled on the challenge.
-                browser_outcome="refused",
+                browser_outcome=result.browser_outcome,
             )
+        # The page the browser now shows is where the next link click starts,
+        # as for a fetched page: a shown status and an HTML document only.
+        self._record_response_url(url, result)
         return result
 
     def _reddit_app_http(self):
@@ -2344,6 +2513,7 @@ class AsyncSession(BaseSession):
     async def request(self, method: str, url: str, **kwargs) -> WaferResponse:
         """Send an HTTP request with retry, backoff, and challenge handling."""
         _check_request_url(url)
+        _check_request_kwargs(kwargs)
         url = self._wire_url(url)
         # Cookies a browser solve earned, held back from cache_dir until the
         # retry answers. Whatever no answer rejected is written however the
@@ -2386,6 +2556,9 @@ class AsyncSession(BaseSession):
                 "pinning): the proxy resolves the target host, so the pin "
                 "would be silently ignored."
             )
+        # The request's own proxy=, handed to wreq as a wreq.Proxy and to
+        # every follow-up wafer makes for this request.
+        request_proxy = self._request_proxy(kwargs)
         if params:
             url = self._apply_params(url, params)
 
@@ -2426,13 +2599,10 @@ class AsyncSession(BaseSession):
                 raise ValueError(
                     f"Opera Mini profile only supports GET, got {method!r}"
                 )
-            if kwargs.get("proxy") is not None:
-                # urllib never reads it, so the request would leave from the
-                # real address while the caller believes it is proxied.
-                raise ValueError(
-                    "Opera Mini does not take a per-request proxy=; set the "
-                    "session's proxy="
-                )
+            # urllib applies few of wreq's options: with a per-request proxy=
+            # the request would leave from the real address while the caller
+            # believes it proxied, and so on (_OPERA_MINI_OPTIONS).
+            _check_opera_mini_options(kwargs)
             extra_headers = {
                 **_credential_kwarg_headers(kwargs),
                 **(extra_headers or {}),
@@ -2459,6 +2629,13 @@ class AsyncSession(BaseSession):
             loop = asyncio.get_running_loop()
             _fr = self.follow_redirects
             _mr = self.max_redirects
+            # urllib follows the redirects itself: each hop is paced (the
+            # wait above was the first's) and recorded once its answer is in.
+            _pace = (
+                {"pace": HopPacer(self._rate_limiter, deadline, first_waited=True)}
+                if self._rate_limiter
+                else {}
+            )
             (
                 status,
                 resp_headers,
@@ -2474,10 +2651,9 @@ class AsyncSession(BaseSession):
                     max_size=max_response_size,
                     follow_redirects=_fr,
                     max_redirects=_mr,
+                    **_pace,
                 ),
             )
-            if self._rate_limiter:
-                self._rate_limiter.record(domain)
             return WaferResponse(
                 status_code=status,
                 content=body_bytes,
@@ -2522,10 +2698,35 @@ class AsyncSession(BaseSession):
                     raise WaferTimeout(url, timeout_secs)
                 raise self._reddit_app_gql_unserved(url)
 
-        state = RetryState(self.max_retries, self.max_rotations)
+        # A stream body= can be sent once: sent again after a transport read
+        # it, it is what is left of it (nothing), and the server answers as
+        # for that. Once read, every path that would send the request again
+        # (a retry, rotation, solve, warm-up, Critical-CH resend or 307/308
+        # hop) ends it instead, as it ends when its retries are spent.
+        _watch_streamed_body(kwargs)
+        spent_noted = False
+
+        def body_spent() -> bool:
+            nonlocal spent_noted
+            if not _streamed_body_read(kwargs):
+                return False
+            if not spent_noted:
+                spent_noted = True
+                logger.info(
+                    "Not sending %s again: its streamed body= was read by "
+                    "the last attempt (pass bytes to allow retries)",
+                    url_for_log(current_url),
+                )
+            return True
+
+        state = RetryState(self.max_retries, self.max_rotations, spent=body_spent)
         m = _to_method(method) if isinstance(method, str) else method
         domain = extract_domain(url) or url
         current_url = url
+        # The page the request is for, which a challenge reached through
+        # redirects goes back to: the caller's URL, or the page that eBay's
+        # splash, asked for directly, goes back to.
+        request_page = url
         searchguard_replay_from: str | None = None
 
         # Snapshot of the caller's request as it stood before any redirect.
@@ -2573,6 +2774,17 @@ class AsyncSession(BaseSession):
         first_referer: str | None = None
         redirect_referer: str | None = None
         chain_fetch_site: str | None = None
+        # A navigation POST's Origin across 307/308 hops (_redirect_origin).
+        chain_origin: tuple[str, bool] | None = None
+        # Set once a redirect is followed: a Chromium navigation sends its
+        # hints after Sec-Fetch-Dest on every hop (Chrome 159, 2026-12-10).
+        redirected = False
+        # The URLs of the redirect chain before the current one, which
+        # decide a Safari hop's https order (_request_headers).
+        chain_urls: list[str] = []
+        # Set once a navigation POST (PUT, ...) is redirected: Chrome keeps its
+        # Cache-Control: max-age=0 on every later hop, a GET one too.
+        revalidate = False
         # Set once a redirect leaves the credentials' origin: the session's
         # own Authorization/Cookie stay out of the rest of the chain too.
         credentials_dropped = False
@@ -2583,6 +2795,13 @@ class AsyncSession(BaseSession):
             # Per-request deadline: abort retry loop if exceeded
             if deadline is not None and time.monotonic() > deadline:
                 raise WaferTimeout(url, timeout_secs)
+
+            # A hop whose environment proxy wafer cannot read would fail at
+            # the proxy wreq is given for it the same way on every attempt:
+            # refused now, not after max_retries of backoff.
+            unsendable = self._unreadable_proxy_note(current_url, request_proxy)
+            if unsendable is not None:
+                raise ConnectionFailed(current_url, unsendable)
 
             # Rate limiting: wait if too soon since last request to this domain
             if self._rate_limiter:
@@ -2597,9 +2816,11 @@ class AsyncSession(BaseSession):
             # (Imperva fingerprints wreq's BoringSSL stack and challenges it
             # even with valid cookies). Route straight through urllib — and
             # the native jar, not wreq's, holds the WAF cookies.
-            # A per-request proxy= is wreq's to honour; the native transport
-            # would send this request from the real address.
-            if domain in self._native_tls_domains and kwargs.get("proxy") is None:
+            # A per-request proxy=, binding or multipart= is wreq's to honour
+            # (_native_tls_takes).
+            if domain in self._native_tls_domains and self._native_tls_takes(kwargs):
+                # The transport paces each hop it sends; the wait just above
+                # was this one's first.
                 native_resp = await self._try_native_tls(
                     method,
                     current_url,
@@ -2610,12 +2831,11 @@ class AsyncSession(BaseSession):
                     state,
                     max_response_size,
                     drop_credentials=credentials_dropped,
+                    first_waited=True,
                 )
                 if native_resp is not None:
                     native_resp.history = history
                 if native_resp is not None and native_resp.challenge_type is None:
-                    if self._rate_limiter:
-                        self._rate_limiter.record(domain)
                     self._record_success(domain)
                     self._record_response_url(current_url, native_resp)
                     return native_resp
@@ -2635,7 +2855,7 @@ class AsyncSession(BaseSession):
                         "Native-TLS retry %d/%d for %s in %.1fs",
                         native_retries,
                         NATIVE_MAX_RETRIES,
-                        current_url,
+                        url_for_log(current_url),
                         delay,
                     )
                     await asyncio.sleep(self._clamp_delay(delay, deadline))
@@ -2658,23 +2878,23 @@ class AsyncSession(BaseSession):
                     # BoringSSL and also challenged here) so the next wreq
                     # attempt goes straight to the last-resort browser solve.
                     state.rotation_retries = state.max_rotations
-                    # fall through to the wreq request below
+                    # Fall through to the wreq request below, which waits its
+                    # turn after the native attempt like any other request.
+                    if self._rate_limiter:
+                        await self._rate_limiter.wait_async(
+                            domain,
+                            max_wait=(
+                                deadline - time.monotonic()
+                                if deadline is not None
+                                else None
+                            ),
+                        )
                 # No browser to mint the reese84 token. Mirror the usual
                 # contract: under no-rotation/.bulk() return the challenge
                 # response, otherwise raise.
-                elif self.max_rotations == 0:
-                    if self._rate_limiter:
-                        self._rate_limiter.record(domain)
-                    return native_resp
                 else:
-                    raise ChallengeDetected(
-                        native_resp.challenge_type or ChallengeType.IMPERVA.value,
-                        current_url,
-                        native_resp.status_code,
-                        response=native_resp,
-                        browser_outcome=self._browser_outcome(
-                            browser_attempt_log, current_url
-                        ),
+                    return self._challenge_outcome(
+                        native_resp, current_url, browser_attempt_log
                     )
 
             # TLS session rotation for unlinkable requests
@@ -2698,12 +2918,28 @@ class AsyncSession(BaseSession):
                     if k.lower() != "referer"
                 }
                 hop_headers["Referer"] = redirect_referer
-            kwargs["headers"] = self._build_headers(
+            # The Authorization wreq writes itself, if any, is ordered and
+            # spelled as a header of the request's own.
+            wreq_authorization = self._wreq_written_authorization(
+                current_url, hop_headers, kwargs, credentials_dropped
+            )
+            # Decided again on every hop: http and https differ. The options
+            # never go into kwargs, which every later hop and retry reuses.
+            kwargs["headers"], hop_options = self._request_headers(
                 current_url,
-                hop_headers,
+                _with_authorization_slot(hop_headers, wreq_authorization),
                 method=method,
                 drop_credentials=credentials_dropped,
                 chain_fetch_site=None if self._embed else chain_fetch_site,
+                chain_origin=None if self._embed else chain_origin,
+                redirected=redirected,
+                revalidate=revalidate,
+                callers=True,
+                request_proxy=request_proxy,
+                chain=tuple(chain_urls),
+            )
+            kwargs["headers"] = _without_authorization_slot(
+                kwargs["headers"], wreq_authorization
             )
 
             # Clamp per-attempt timeout to remaining deadline so a
@@ -2732,14 +2968,13 @@ class AsyncSession(BaseSession):
             # when nothing is due, and nothing at all when nothing was chased.
             self._expire_aia_anchors_if_due()
 
-            # Make the request. When a resolve pin is set, canonicalize the
-            # URL host (lowercase + trailing-dot strip) so wreq's DnsOptions -
-            # which matches its map against the URL host verbatim - can't miss
-            # the pin on a mixed-case/trailing-dot host and fall through to
-            # real DNS (the SSRF-rebinding hole). No-op when unpinned.
-            wreq_url = (
-                _canonicalize_url_host(current_url) if self._resolve else current_url
-            )
+            # Make the request, its path and query as the browser writes
+            # them. When a resolve pin is set, canonicalize the URL host
+            # (lowercase + trailing-dot strip) so wreq's DnsOptions - which
+            # matches its map against the URL host verbatim - can't miss the
+            # pin on a mixed-case/trailing-dot host and fall through to real
+            # DNS (the SSRF-rebinding hole).
+            wreq_url = self._pinned_url(current_url)
             if (
                 reddit_replay_client_generation is not None
                 and self._client_generation != reddit_replay_client_generation
@@ -2753,16 +2988,47 @@ class AsyncSession(BaseSession):
                 continue
             request_client = self._client
             reddit_replay_client_generation = None
-            request_kwargs = kwargs
+            # A caller's own per-request orig_headers= or default_headers=
+            # is theirs to set, on any hop.
+            request_kwargs = {**hop_options, **kwargs} if hop_options else kwargs
             if searchguard_replay_from is not None:
                 script_headers, script_options = self._script_navigation_headers(
-                    current_url, searchguard_replay_from, extra_headers
+                    current_url,
+                    searchguard_replay_from,
+                    _with_authorization_slot(extra_headers, wreq_authorization),
                 )
-                request_kwargs = {**kwargs, **script_options, "headers": script_headers}
+                request_kwargs = {
+                    **kwargs,
+                    **script_options,
+                    "headers": _without_authorization_slot(
+                        script_headers, wreq_authorization
+                    ),
+                }
+            wreq_url, request_kwargs = _one_wreq_authorization(
+                wreq_url, request_kwargs, hop_headers
+            )
+            # One Cookie line over HTTP/1.1, one field per cookie over
+            # HTTP/2, as Chrome sends the caller's cookies.
+            request_kwargs, caller_jar = _caller_cookie_jar(
+                wreq_url, request_kwargs, http1_only=self._profile is Profile.DART
+            )
+            if _streamed_body_read(kwargs):
+                # Never what is left of a read stream (see body_spent).
+                raise ConnectionFailed(current_url, _SPENT_BODY_REASON)
             try:
                 sent_at = time.monotonic()
                 resp = await request_client.request(m, wreq_url, **request_kwargs)
+                if caller_jar:
+                    _store_set_cookies(request_client.cookie_jar, resp, wreq_url)
+            except TypeError:
+                # wreq checks every option before it sends anything: a
+                # wrong one is the caller's, and the same on every retry.
+                raise
             except Exception as e:
+                # A request wreq could not build was never sent, and every
+                # attempt builds it the same way: no backoff can change it.
+                if is_unbuildable_request(e):
+                    raise ConnectionFailed(current_url, str(e)) from e
                 # Every attempt now carries a timeout kwarg -- attempt_timeout
                 # if set, else the remaining-budget clamp -- so any wreq
                 # TimeoutError stems from OUR deadline, not the network. Treat
@@ -2785,6 +3051,7 @@ class AsyncSession(BaseSession):
                         self._complete_chain_via_aia,
                         current_url,
                         max(0.0, deadline - time.monotonic()),
+                        request_proxy,
                     ):
                         # The chase installed certificates and republished the
                         # client, so this is worth one more attempt.
@@ -2884,6 +3151,7 @@ class AsyncSession(BaseSession):
                             self._cert_failure_note(current_url)
                             if is_certificate_verify_failure(e)
                             else None,
+                            lookup=self._resolves_locally(current_url, request_proxy),
                         ),
                     ) from e
                 state.use_retry()
@@ -2912,8 +3180,12 @@ class AsyncSession(BaseSession):
             # once when Critical-CH names a hint the request lacked, as
             # Chrome does before it uses the response.
             self._record_accept_ch(current_url, resp.headers)
-            if not critical_ch_retried and self._critical_ch_missing(
-                current_url, resp.headers, kwargs["headers"]
+            if (
+                not critical_ch_retried
+                and self._critical_ch_missing(
+                    current_url, resp.headers, kwargs["headers"]
+                )
+                and not body_spent()
             ):
                 critical_ch_retried = True
                 logger.debug("Critical-CH from %s; resending with its hints", domain)
@@ -2922,6 +3194,14 @@ class AsyncSession(BaseSession):
             # 3xx → follow redirect
             if self.follow_redirects and 300 <= status < 400 and status != 304:
                 location = _extract_location(resp.headers)
+                if (
+                    location
+                    and not _redirect_changes_method(method, status)
+                    and body_spent()
+                ):
+                    # The hop would send the body again: the redirect is
+                    # returned as it is, as with follow_redirects=False.
+                    location = None
                 if location:
                     if redirects_followed >= self.max_redirects:
                         raise TooManyRedirects(current_url, self.max_redirects)
@@ -2944,8 +3224,8 @@ class AsyncSession(BaseSession):
                         status,
                         redirects_followed,
                         self.max_redirects,
-                        current_url,
-                        new_url,
+                        url_for_log(current_url),
+                        url_for_log(new_url),
                     )
                     # A browser keeps the first request's Referer across
                     # redirects; the redirecting URL never becomes one.
@@ -2955,6 +3235,10 @@ class AsyncSession(BaseSession):
                         chain_fetch_site = self._chain_fetch_site(
                             first_referer, (current_url, new_url), chain_fetch_site
                         )
+                    chain_origin = self._redirect_origin(
+                        chain_origin, kwargs["headers"], method, status,
+                        current_url, new_url,
+                    )
                     # Each hop trims what the previous one sent, as Chromium
                     # does: once cut to an origin, it stays cut.
                     redirect_referer = self._redirect_referer(
@@ -2965,6 +3249,10 @@ class AsyncSession(BaseSession):
                     drop_credentials = self._redirect_drops_credentials(
                         current_url, new_url
                     )
+                    chain_urls.append(current_url)
+                    redirected = True
+                    if method.upper() not in ("GET", "HEAD"):
+                        revalidate = True
                     current_url = new_url
                     domain = extract_domain(current_url) or current_url
                     # A redirect to a new host gets its own native-TLS probe
@@ -2973,15 +3261,16 @@ class AsyncSession(BaseSession):
                     if cross_origin:
                         native_attempted = False
                         native_retries = 0
-                    # POST redirects (301, 302, 303) → GET per RFC
-                    method_changed = False
-                    if status in (301, 302, 303) and m != Method.GET:
+                    # A POST a 301 or 302 moved, and any method but GET and
+                    # HEAD a 303 moved, goes on as a GET with no body,
+                    # multipart= included; any other hop keeps its method and
+                    # body (Fetch, as browsers and native TLS follow).
+                    method_changed = _redirect_changes_method(method, status)
+                    if method_changed:
                         m = Method.GET
                         method = "GET"
-                        kwargs.pop("body", None)
-                        kwargs.pop("form", None)
-                        kwargs.pop("json", None)
-                        method_changed = True
+                        for name in ("body", "form", "json", "multipart"):
+                            kwargs.pop(name, None)
                     # Credentials stay with their host and off cleartext;
                     # body headers go on a method change (Fetch spec).
                     # The Location carries the URL to fetch, query included;
@@ -3078,22 +3367,47 @@ class AsyncSession(BaseSession):
                 and self._profile not in (Profile.OPERA_MINI, Profile.DART)
             ):
                 homepage = amazon_session_url(status, current_url, body)
-                if homepage is not None:
+                if homepage is not None and not body_spent():
                     amazon_warmed = True
                     logger.info("Amazon error page; visiting the homepage")
                     if await self._warm_amazon_session(
-                        homepage, deadline, credentials_dropped
+                        homepage, deadline, credentials_dropped, request_proxy
                     ):
                         # The retry is a navigation on from the homepage, not a
                         # hop of the earlier redirect chain.
                         first_referer = None
                         redirect_referer = None
                         chain_fetch_site = None
+                        chain_origin = None
+                        redirected = False
+                        chain_urls = []
+                        revalidate = False
                         continue
 
-            # 5xx → backoff + normal retry
-            if 500 <= status < 600:
+            # General challenge detection is limited to HTML. API refusal
+            # shapes are checked separately below. Skip the general path for:
+            # - Binary content (images, PDFs, etc.)
+            # - Non-HTML text (JSON, XML) — API endpoints may have
+            #   challenge markers in cookies/headers but browser-solving
+            #   the API URL itself can't work (renders raw JSON).
+            # - Opera Mini / Dart -- non-browser profiles.
+            challenge = (
+                detect_challenge(status, headers, body, url=current_url)
+                if body is not None
+                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
+                and _is_challengeable_content_type(content_type)
+                else None
+            )
+
+            # 5xx → backoff + normal retry. A challenge served at 5xx is a
+            # challenge, handled below as at 403.
+            if 500 <= status < 600 and challenge is None:
                 if not state.can_retry:
+                    # The site's error page, which a browser shows and links
+                    # from (Chrome 159 names it as the next Referer).
+                    self._record_page(
+                        current_url, status, content_type, empty=not raw_content
+                    )
                     return self._make_response(
                         status_code=status,
                         content=raw_content,
@@ -3118,20 +3432,6 @@ class AsyncSession(BaseSession):
                 await asyncio.sleep(self._clamp_delay(delay, deadline))
                 continue
 
-            # General challenge detection is limited to HTML. API refusal
-            # shapes are checked separately below. Skip the general path for:
-            # - Binary content (images, PDFs, etc.)
-            # - Non-HTML text (JSON, XML) — API endpoints may have
-            #   challenge markers in cookies/headers but browser-solving
-            #   the API URL itself can't work (renders raw JSON).
-            # - Opera Mini / Dart -- non-browser profiles.
-            challenge = (
-                detect_challenge(status, headers, body, url=current_url)
-                if body is not None
-                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
-                and _is_challengeable_content_type(content_type)
-                else None
-            )
             if (
                 challenge is None
                 and 300 <= status < 400
@@ -3146,6 +3446,18 @@ class AsyncSession(BaseSession):
                     challenge = ChallengeType.PERIMETERX
                 elif is_radware_challenge_redirect(location):
                     challenge = ChallengeType.RADWARE
+                else:
+                    # eBay's 307 to its splash or captcha (www.ebay.com,
+                    # 2026-12-11): the page there answers every client alike,
+                    # so the URL that answered the hop is the one to clear.
+                    challenge = ebay_splashui_redirect(location, current_url)
+                    if challenge is not None:
+                        logger.info(
+                            "Challenge detected (redirect): ebay %s",
+                            "captcha"
+                            if challenge is ChallengeType.EBAY_CAPTCHA
+                            else "splash",
+                        )
             if (
                 challenge is None
                 and self._profile not in (Profile.OPERA_MINI, Profile.DART)
@@ -3176,6 +3488,24 @@ class AsyncSession(BaseSession):
                     status,
                 )
                 challenge = ChallengeType.AKAMAI
+            # Discourse's hosting refuses a request without its challenge
+            # clearance with a plain-text 403 (meta.discourse.org), which the
+            # content-type exemption would hand back as an ordinary 403. Its
+            # clearance is a cookie a page's interstitial earns, so it is
+            # cleared in the browser and the request resent, never rotated.
+            discourse_refusal = (
+                challenge is None
+                and self._profile not in (Profile.OPERA_MINI, Profile.DART)
+                and is_discourse_clearance_refusal(status, headers, body)
+            )
+            if discourse_refusal:
+                logger.info(
+                    "Challenge detected (body): discourse clearance refusal "
+                    "(HTTP %d)",
+                    status,
+                )
+                challenge = ChallengeType.DISCOURSE
+            api_refusal = akamai_api_refusal or discourse_refusal
             if challenge == ChallengeType.REDDIT and not reddit_response:
                 challenge = None
             # A cold Reddit page can get the reCAPTCHA gate (a fresh real
@@ -3226,7 +3556,9 @@ class AsyncSession(BaseSession):
                 and status == 403
                 and (
                     reddit_bootstrap_solved
-                    or self._reddit_web_gate_is_final(current_url, extra_headers)
+                    or self._reddit_web_gate_is_final(
+                        current_url, extra_headers, kwargs
+                    )
                 )
             )
             # A refusal the site's own page can clear (see
@@ -3258,9 +3590,10 @@ class AsyncSession(BaseSession):
                     turnstile_page = self._turnstile_recovery_page(
                         current_url, extra_headers
                     )
-                    if turnstile_page is not None:
+                    # The solve is for the retry, which could not be sent.
+                    if turnstile_page is not None and not body_spent():
                         if not await self._page_runs_turnstile(
-                            turnstile_page, current_url, deadline
+                            turnstile_page, current_url, deadline, request_proxy
                         ):
                             self._note_turnstile_miss(turnstile_page)
                         else:
@@ -3274,6 +3607,9 @@ class AsyncSession(BaseSession):
                                 else "Origin refusal behind Cloudflare",
                                 status,
                             )
+                            turnstile_attempt = self._new_browser_attempt(
+                                browser_attempt_log
+                            )
                             turnstile_result = await self._try_browser_solve(
                                 ChallengeType.CLOUDFLARE_BLOCK,
                                 current_url,
@@ -3281,14 +3617,19 @@ class AsyncSession(BaseSession):
                                 embedder=turnstile_page,
                                 max_size=max_response_size,
                                 defer_cache=pending_browser_cookies,
-                                attempt=self._new_browser_attempt(browser_attempt_log),
+                                attempt=turnstile_attempt,
+                                request_proxy=request_proxy,
                             )
                             if turnstile_result is not False:
                                 continue
                             # A failed or timed-out solve stays with this
                             # session; a later refusal of this request must
-                            # not read it as a solve that passed.
-                            self._note_turnstile_miss(turnstile_page)
+                            # not read it as a solve that passed. A solve
+                            # that never ran (this request's proxy is not
+                            # the browser's, no time left) says nothing
+                            # about the page, for later requests either.
+                            if not turnstile_attempt.get("skipped"):
+                                self._note_turnstile_miss(turnstile_page)
                             turnstile_tried[refusal_key] = None
 
             if challenge is not None and (
@@ -3297,7 +3638,7 @@ class AsyncSession(BaseSession):
                 if reddit_blocked:
                     if reddit_bootstrap_solved:
                         self._reddit_note_web_json_refused(
-                            current_url, extra_headers
+                            current_url, extra_headers, kwargs
                         )
                     self._enforce_final_cap(
                         raw_content, current_url, max_response_size
@@ -3315,16 +3656,8 @@ class AsyncSession(BaseSession):
                     history=history,
                     raw=resp,
                 )
-                if self.max_rotations == 0:
-                    return blocked
-                raise RequestBlocked(
-                    challenge.value,
-                    current_url,
-                    status,
-                    response=blocked,
-                    browser_outcome=self._browser_outcome(
-                        browser_attempt_log, current_url
-                    ),
+                return self._challenge_outcome(
+                    blocked, current_url, browser_attempt_log, blocked=True
                 )
 
             # 429 without detected challenge → rate limit retry
@@ -3340,6 +3673,9 @@ class AsyncSession(BaseSession):
                 )
                 if not state.can_rotate or cannot_wait:
                     if self.max_rotations == 0:
+                        self._record_page(
+                            current_url, status, content_type, empty=not raw_content
+                        )
                         return self._make_response(
                             status_code=status,
                             content=raw_content,
@@ -3435,22 +3771,69 @@ class AsyncSession(BaseSession):
                 # target shows the captcha to everyone. Rewind the same way,
                 # but only a read: a POST the server answered with a redirect
                 # may have been processed, and rewinding would send it again.
-                if (
-                    challenge is ChallengeType.PERIMETERX
-                    and str(original_method).upper() in ("GET", "HEAD")
-                    and current_url != url
-                    and history
+                # eBay's captcha page is reached by a redirect too (a 307 to
+                # /splashui/captcha, www.ebay.com, 2026-12-10) and is rewound
+                # the same way: the browser loads the caller's URL and follows
+                # eBay's redirects itself, and the error names the caller's
+                # request, not the captcha URL (whose iid differed between
+                # the two visits recorded). So is eBay's splash (a 307 to
+                # /splashui/challenge): that URL answers its page to every
+                # client, cleared or not, and the page's script then goes
+                # back to the caller's URL. Retried there with the cookies
+                # the browser earned, it was the splash again and again,
+                # while the browser had gone on (www.ebay.com, 2026-12-11).
+                # A caller that asked for the splash URL itself (fetchaller,
+                # one session per hop) goes on to the page its ru= names,
+                # on the same origin, as if eBay had redirected it there.
+                ebay_splash = (
+                    challenge is ChallengeType.GENERIC_JS
                     and isinstance(body, str)
-                    and is_px_captcha_page(body)
+                    and is_ebay_splash_challenge(body)
+                )
+                splash_return = (
+                    ebay_splash_return_url(current_url)
+                    if ebay_splash and not history
+                    else None
+                )
+                if (
+                    str(original_method).upper() in ("GET", "HEAD")
+                    and splash_return is not None
                 ):
-                    current_url = url
-                    domain = extract_domain(url) or url
+                    logger.info(
+                        "Asked for eBay's splash; going on to the page it "
+                        "returns to (%s)",
+                        url_for_log(splash_return),
+                    )
+                    request_page = current_url = splash_return
+                    domain = extract_domain(current_url) or current_url
+                    # The URL carries its own query, as a redirect's does.
+                    kwargs.pop("query", None)
+                elif (
+                    str(original_method).upper() in ("GET", "HEAD")
+                    and current_url != request_page
+                    and history
+                    and (
+                        challenge is ChallengeType.EBAY_CAPTCHA
+                        or ebay_splash
+                        or (
+                            challenge is ChallengeType.PERIMETERX
+                            and isinstance(body, str)
+                            and is_px_captcha_page(body)
+                        )
+                    )
+                ):
+                    current_url = request_page
+                    domain = extract_domain(current_url) or current_url
                     redirects_followed = 0
                     history = []
                     first_referer = None
                     redirect_referer = None
                     credentials_dropped = False
                     chain_fetch_site = None
+                    chain_origin = None
+                    redirected = False
+                    chain_urls = []
+                    revalidate = False
                     m = original_m
                     method = original_method
                     kwargs.update(original_body_kwargs)
@@ -3465,6 +3848,10 @@ class AsyncSession(BaseSession):
                     redirect_referer = None
                     credentials_dropped = False
                     chain_fetch_site = None
+                    chain_origin = None
+                    redirected = False
+                    chain_urls = []
+                    revalidate = False
                     m = original_m
                     method = original_method
                     kwargs.update(original_body_kwargs)
@@ -3501,19 +3888,20 @@ class AsyncSession(BaseSession):
                 if (
                     challenge == ChallengeType.REDDIT
                     and inline_allowed
-                    and state.inline_solves < state.max_inline_solves
+                    and state.can_inline_solve
                 ):
                     solved_client_generation = await self._try_reddit_bootstrap(
                         current_url,
                         deadline,
                         timeout_secs,
                         observed_reddit_bootstrap_generation,
+                        request_proxy,
                     )
                     inline_solved = solved_client_generation is not None
                 elif (
                     challenge is not None
                     and inline_allowed
-                    and state.inline_solves < state.max_inline_solves
+                    and state.can_inline_solve
                 ):
                     inline_kwargs = {
                         "origin_url": url,
@@ -3521,6 +3909,8 @@ class AsyncSession(BaseSession):
                     }
                     if credentials_dropped:
                         inline_kwargs["drop_credentials"] = True
+                    if request_proxy is not None:
+                        inline_kwargs["request_proxy"] = request_proxy
                     if challenge is ChallengeType.SEARCHGUARD:
                         inline_kwargs["request_user_agent"] = next(
                             (value for key, value in kwargs["headers"].items()
@@ -3543,6 +3933,10 @@ class AsyncSession(BaseSession):
                             self._record_url(current_url)
                             searchguard_replay_from = current_url
                         current_url = inline_solved
+                        # A navigation of its own, not a redirect hop.
+                        redirected = False
+                        chain_urls = []
+                        revalidate = False
                     if challenge is ChallengeType.RADWARE:
                         # Remember what this replay rides on, so a block that
                         # comes back with the same cookies stops the loop.
@@ -3577,8 +3971,8 @@ class AsyncSession(BaseSession):
                     challenge == ChallengeType.IMPERVA
                     and domain not in self._native_tls_domains
                     and not native_attempted
-                    and self._native_tls_usable()
-                    and kwargs.get("proxy") is None
+                    and self._native_tls_takes(kwargs)
+                    and self._native_tls_usable(current_url)
                 ):
                     native_attempted = True
                     native_resp = await self._try_native_tls(
@@ -3599,8 +3993,6 @@ class AsyncSession(BaseSession):
                     # 404/500 from the origin still proves the bypass works).
                     if native_resp is not None and native_resp.challenge_type is None:
                         self._native_tls_domains.add(domain)
-                        if self._rate_limiter:
-                            self._rate_limiter.record(domain)
                         self._record_success(domain)
                         self._record_response_url(current_url, native_resp)
                         logger.info(
@@ -3609,7 +4001,7 @@ class AsyncSession(BaseSession):
                         return native_resp
                     logger.debug(
                         "Native-TLS did not bypass Imperva at %s",
-                        current_url,
+                        url_for_log(current_url),
                     )
                     # Fingerprint rotation can't help an Imperva TLS-stack
                     # challenge (Safari is BoringSSL too, and re-challenged),
@@ -3619,13 +4011,16 @@ class AsyncSession(BaseSession):
                         state.rotation_retries = state.max_rotations
 
                 # Early browser solve for JS-only challenges (rotation
-                # can't help — these require JS execution)
+                # can't help — these require JS execution). Not for a request
+                # that cannot be sent again (body_spent), which the solve is
+                # for.
                 if (
                     challenge is not None
-                    and (challenge in JS_ONLY_CHALLENGES or akamai_api_refusal)
+                    and (challenge in JS_ONLY_CHALLENGES or api_refusal)
                     and _browser_attempt_key(challenge, current_url)
                     not in browser_attempted
                     and self._browser_solver is not None
+                    and not body_spent()
                 ):
                     browser_result = await self._browser_solve_in_turn(
                         challenge,
@@ -3637,7 +4032,7 @@ class AsyncSession(BaseSession):
                         embedder=self._solve_embedder(
                             challenge, current_url, extra_headers, kwargs, body,
                             method, content_type,
-                            api_refusal=akamai_api_refusal,
+                            api_refusal=api_refusal,
                         ),
                         replay=self._browser_replay(
                             method,
@@ -3653,6 +4048,7 @@ class AsyncSession(BaseSession):
                             else None
                         ),
                         defer_cache=pending_browser_cookies,
+                        request_proxy=request_proxy,
                     )
                     if browser_result is None:
                         shared_clearance_used = True
@@ -3665,7 +4061,8 @@ class AsyncSession(BaseSession):
                         self._record_success(domain)
                         self._record_response_url(current_url, browser_result)
                         browser_result.elapsed = time.monotonic() - start_time
-                        browser_result.history = history
+                        # The browser's own redirects follow this request's.
+                        browser_result.history = [*history, *browser_result.history]
                         return browser_result
                     if browser_result:
                         # Browser solved and injected cookies — reset
@@ -3684,27 +4081,41 @@ class AsyncSession(BaseSession):
                     in browser_attempted
                 )
 
-                # Akamai API refusal is final after the single browser attempt
-                # (or immediately without a browser). Rotating here discards
-                # the clearance identity and repeats the refused API call.
+                # An API refusal (Akamai's, or Discourse's clearance refusal)
+                # is final after the single browser attempt (or immediately
+                # without a browser). Rotating here discards the clearance
+                # identity and repeats the refused API call. So is Discourse's
+                # interstitial: its clearance is a cookie, which a rotation
+                # drops, and a new identity meets the gate again. eBay's
+                # captcha is interactive and ends after its one browser solve
+                # too: nothing measured shows a new identity answered
+                # differently, and each rotation is one more trip to it. The
+                # render below declines a request that has had a browser
+                # attempt at it (a render would solve it again).
                 if (
                     (self._browser_solver is None and challenge in JS_ONLY_CHALLENGES)
                     or cloudflare_429_tried
-                    or akamai_api_refusal
+                    or api_refusal
                     or challenge
-                    in (ChallengeType.AKAMAI_DENIED, ChallengeType.BRAVE)
+                    in (
+                        ChallengeType.AKAMAI_DENIED,
+                        ChallengeType.BRAVE,
+                        ChallengeType.DISCOURSE,
+                        ChallengeType.EBAY_CAPTCHA,
+                    )
                 ):
                     rendered = await self._render_after_cleared(
                         browser_attempt_log, challenge, current_url, method, kwargs,
                         deadline, max_response_size, start_time, history,
+                        request_proxy=request_proxy,
                     )
                     if rendered is not None:
                         self._record_success(domain)
                         self._record_response_url(current_url, rendered)
                         return rendered
                     self._enforce_final_cap(raw_content, current_url, max_response_size)
-                    if self.max_rotations == 0:
-                        return self._make_response(
+                    return self._challenge_outcome(
+                        self._make_response(
                             status_code=status,
                             content=raw_content,
                             text=body,
@@ -3716,27 +4127,9 @@ class AsyncSession(BaseSession):
                             state=state,
                             history=history,
                             raw=resp,
-                        )
-                    raise ChallengeDetected(
-                        challenge.value,
+                        ),
                         current_url,
-                        status,
-                        response=self._make_response(
-                            status_code=status,
-                            content=raw_content,
-                            text=body,
-                            headers=headers,
-                            url=current_url,
-                            start_time=start_time,
-                            was_retried=was_retried,
-                            challenge_type=challenge.value,
-                            state=state,
-                            history=history,
-                            raw=resp,
-                        ),
-                        browser_outcome=self._browser_outcome(
-                            browser_attempt_log, current_url
-                        ),
+                        browser_attempt_log,
                     )
 
                 # Fallback: rotate fingerprint
@@ -3748,6 +4141,7 @@ class AsyncSession(BaseSession):
                         and _browser_attempt_key(challenge, current_url)
                     not in browser_attempted
                         and self._browser_solver is not None
+                        and not body_spent()
                     ):
                         browser_result = await self._browser_solve_in_turn(
                             challenge,
@@ -3764,7 +4158,7 @@ class AsyncSession(BaseSession):
                                 body,
                                 method,
                                 content_type,
-                                api_refusal=akamai_api_refusal,
+                                api_refusal=api_refusal,
                             ),
                             replay=self._browser_replay(
                                 method,
@@ -3775,6 +4169,7 @@ class AsyncSession(BaseSession):
                             ),
                             max_size=max_response_size,
                             defer_cache=pending_browser_cookies,
+                            request_proxy=request_proxy,
                         )
                         if browser_result is None:
                             shared_clearance_used = True
@@ -3787,7 +4182,8 @@ class AsyncSession(BaseSession):
                             self._record_success(domain)
                             self._record_response_url(current_url, browser_result)
                             browser_result.elapsed = time.monotonic() - start_time
-                            browser_result.history = history
+                            # The browser's own redirects follow this request's.
+                            browser_result.history = [*history, *browser_result.history]
                             return browser_result
                         if browser_result:
                             self._record_success(domain)
@@ -3796,6 +4192,7 @@ class AsyncSession(BaseSession):
                         rendered = await self._render_after_cleared(
                             browser_attempt_log, challenge, current_url, method, kwargs,
                             deadline, max_response_size, start_time, history,
+                            request_proxy=request_proxy,
                         )
                         if rendered is not None:
                             self._record_success(domain)
@@ -3804,8 +4201,8 @@ class AsyncSession(BaseSession):
                         self._enforce_final_cap(
                             raw_content, current_url, max_response_size
                         )
-                        if self.max_rotations == 0:
-                            return self._make_response(
+                        return self._challenge_outcome(
+                            self._make_response(
                                 status_code=status,
                                 content=raw_content,
                                 text=body,
@@ -3817,27 +4214,14 @@ class AsyncSession(BaseSession):
                                 state=state,
                                 history=history,
                                 raw=resp,
-                            )
-                        raise ChallengeDetected(
-                            challenge.value,
+                            ),
                             current_url,
-                            status,
-                            response=self._make_response(
-                                status_code=status,
-                                content=raw_content,
-                                text=body,
-                                headers=headers,
-                                url=current_url,
-                                start_time=start_time,
-                                was_retried=was_retried,
-                                challenge_type=challenge.value,
-                                state=state,
-                                history=history,
-                                raw=resp,
-                            ),
-                            browser_outcome=self._browser_outcome(
-                                browser_attempt_log, current_url
-                            ),
+                            browser_attempt_log,
+                        )
+                    if challenge is None:
+                        # A plain refusal page, returned as the page it is.
+                        self._record_page(
+                            current_url, status, content_type, empty=not raw_content
                         )
                     return self._make_response(
                         status_code=status,
@@ -3876,7 +4260,7 @@ class AsyncSession(BaseSession):
                 logger.debug(
                     "%s at %s, rotated (rotation %d/%d), waiting %.1fs",
                     challenge.value if challenge else "403",
-                    current_url,
+                    url_for_log(current_url),
                     state.rotation_retries,
                     self.max_rotations,
                     delay,
@@ -3884,8 +4268,15 @@ class AsyncSession(BaseSession):
                 await asyncio.sleep(self._clamp_delay(delay, deadline))
                 continue
 
-            # 200 with empty text body → normal retry (skip for binary)
-            if body is not None and status == 200 and not body.strip():
+            # 200 with empty text body → normal retry (skip for binary, and
+            # for HEAD, whose answer never has a body: every HEAD was retried
+            # and raised EmptyResponse)
+            if (
+                body is not None
+                and status == 200
+                and not body.strip()
+                and method.upper() != "HEAD"
+            ):
                 if not state.can_retry:
                     # max_retries=0 or max_rotations=0 (.bulk()): the
                     # documented contract is to RETURN the empty-200 response,
@@ -3961,7 +4352,9 @@ class AsyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
-            self._record_page(current_url, status, content_type)
+            self._record_page(
+                current_url, status, content_type, empty=not raw_content
+            )
             # Mark host 200-capable (non-empty 2xx body) so a later empty 200
             # is treated as an identity-hot signal worth a rotation.
             if 200 <= status < 300 and body and body.strip():
@@ -4010,6 +4403,7 @@ class AsyncSession(BaseSession):
         starts with its current value (WAF clearance cookies excepted), so the
         page loads with it as the session's own requests do.
         """
+        url = _without_trailing_dot(url)
         if self._profile is Profile.OPERA_MINI:
             raise NotImplementedError(
                 "add_cookie() is not supported with Opera Mini profile"

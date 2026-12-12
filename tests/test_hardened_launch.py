@@ -204,6 +204,17 @@ class TestProxyUdpContainment:
         assert set(proxied.args) - set(direct.args) == {"--disable-quic", _WEBRTC_ARG}
         assert direct.ignore_default_args == proxied.ignore_default_args
 
+    def test_only_direct_switches_off_the_system_proxy(self):
+        # --no-proxy-server overrides the --proxy-server Playwright's launch
+        # proxy= adds, so a caller who never asks for it keeps their proxy,
+        # and asking for it beside a proxy is refused.
+        plain = hardened_launch_config(headless=True, platform="darwin")
+        direct = hardened_launch_config(headless=True, direct=True, platform="darwin")
+        assert "--no-proxy-server" not in plain.args
+        assert set(direct.args) - set(plain.args) == {"--no-proxy-server"}
+        with pytest.raises(ValueError, match="proxied"):
+            hardened_launch_config(headless=True, direct=True, proxied=True)
+
 
 class TestHeadlessUserAgentSwitch:
     """Chrome builds "HeadlessChrome" into its default UA from --headless.
@@ -525,12 +536,21 @@ class TestSolverUsesTheSharedConfig:
         finally:
             solver.close()
 
-    def test_headed_launch_matches_exported_config(self):
+    @staticmethod
+    def _no_proxy_environment(monkeypatch):
+        # With a proxy variable set a solver takes it (or, on Linux, leaves
+        # Chrome to it): only a clean environment launches direct.
+        for name in [n for n in os.environ if "proxy" in n.lower()]:
+            monkeypatch.delenv(name)
+
+    def test_headed_launch_matches_exported_config(self, monkeypatch):
+        self._no_proxy_environment(monkeypatch)
         solver, launches = self._launch(
             headless=False, browsers=[_browser_reporting(_SCRUBBED_UA)]
         )
         try:
-            expected = hardened_launch_config(headless=False)
+            # An unproxied solver launches direct (see hardened_launch_config).
+            expected = hardened_launch_config(headless=False, direct=True)
             assert len(launches) == 1
             kwargs = launches[0].kwargs
             assert list(kwargs["args"]) == list(expected.args)
@@ -540,11 +560,12 @@ class TestSolverUsesTheSharedConfig:
         finally:
             solver.close()
 
-    def test_headless_reads_the_ua_then_relaunches_with_it(self):
+    def test_headless_reads_the_ua_then_relaunches_with_it(self, monkeypatch):
         # Chrome builds "HeadlessChrome" into its own default UA, which service
         # and shared workers read before any CDP session can change it. Only
         # the command line reaches them, so the solver reads the real UA from
         # a first launch and relaunches with it scrubbed.
+        self._no_proxy_environment(monkeypatch)
         first = _browser_reporting(_RAW_UA)
         final = _browser_reporting(_SCRUBBED_UA)
         solver, launches = self._launch(headless=True, browsers=[first, final])
@@ -557,8 +578,10 @@ class TestSolverUsesTheSharedConfig:
             assert list(launches[0].kwargs["args"]) == list(
                 hardened_launch_config(headless=True, viewport=viewport).args
             ) + _OFFLINE_ARGS
+            # The working launch of an unproxied solver goes direct; the probe
+            # keeps its dead proxy, which --no-proxy-server would override.
             expected = hardened_launch_config(
-                headless=True, user_agent=_SCRUBBED_UA, viewport=viewport
+                headless=True, user_agent=_SCRUBBED_UA, viewport=viewport, direct=True
             )
             assert list(launches[1].kwargs["args"]) == list(expected.args)
             assert list(launches[1].kwargs["ignore_default_args"]) == list(

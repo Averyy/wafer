@@ -272,19 +272,16 @@ async def _collect_async(page, record, url):
     return {"reports": dict(record.reports), "requests": list(record.requests)}
 
 
-# The documented UA probe launch gets no network (see README).
-_PROBE_ARGS = ["--proxy-server=http://127.0.0.1:9", "--disable-background-networking"]
-
-
 def _launch_kwargs(headless, user_agent=None, probe=False):
     from wafer.browser import hardened_launch_config
+    from wafer.browser._solver import _OFFLINE_ARGS  # the UA probe's (README)
 
     kwargs = {"user_agent": user_agent} if user_agent else {}
     config = hardened_launch_config(headless=headless, **kwargs)
     return {
         "headless": headless,
         "channel": "chrome",
-        "args": list(config.args) + (_PROBE_ARGS if probe else []),
+        "args": list(config.args) + (list(_OFFLINE_ARGS) if probe else []),
         "ignore_default_args": list(config.ignore_default_args),
     }
 

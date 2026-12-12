@@ -1,8 +1,10 @@
 """Shared mock objects and session factories for wafer tests."""
 
 import asyncio
+import contextlib
 import datetime
 import json
+import signal
 import threading
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
@@ -20,6 +22,7 @@ from wafer._base import (
 )
 from wafer._fingerprint import FingerprintManager
 from wafer._profiles import Profile
+from wafer._proxy import EnvProxies
 
 # ---------------------------------------------------------------------------
 # Mock wreq types
@@ -401,6 +404,46 @@ def to_async_responses(responses):
     return result
 
 
+@contextlib.contextmanager
+def hard_bound(seconds: float):
+    """A hang guard, not a timing assert: raise inside the block once
+    *seconds* pass, so a super-linear regression fails instead of hanging the
+    suite (SIGALRM interrupts a regex match too). Give it a bound far above
+    any normal run. A no-op without SIGALRM (Windows) or off the main thread.
+    """
+    if (
+        not hasattr(signal, "setitimer")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+
+    def overrun(signum, frame):
+        raise TimeoutError(f"over the {seconds} s bound")
+
+    previous = signal.signal(signal.SIGALRM, overrun)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+# (method, redirect status, method of the next hop) as Fetch follows a
+# redirect: only a POST changes on a 301 or 302, every method but GET and
+# HEAD on a 303. The body goes only where the method changes.
+FETCH_REDIRECT_METHODS = [
+    ("PUT", 301, "PUT"),
+    ("DELETE", 302, "DELETE"),
+    ("PATCH", 302, "PATCH"),
+    ("POST", 301, "GET"),
+    ("POST", 302, "GET"),
+    ("PUT", 303, "GET"),
+    ("DELETE", 303, "GET"),
+]
+
+
 # ---------------------------------------------------------------------------
 # Session factories
 # ---------------------------------------------------------------------------
@@ -494,6 +537,8 @@ def make_sync_session(responses, **session_kwargs):
     session._resolve = session_kwargs.get("resolve", None) or {}
     session._proxy = None
     session._proxy_url = None
+    # No environment proxies: the mock client never reads them.
+    session._env_proxies = EnvProxies()
     session._aia_extra_pems = []
     session._aia_cert_store = None
     session._aia_generation = 0
@@ -621,6 +666,8 @@ def make_async_session(responses, **session_kwargs):
     session._resolve = session_kwargs.get("resolve", None) or {}
     session._proxy = None
     session._proxy_url = None
+    # No environment proxies: the mock client never reads them.
+    session._env_proxies = EnvProxies()
     session._aia_extra_pems = []
     session._aia_cert_store = None
     session._aia_generation = 0
