@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # release-* runs CI before a release branch is merged (the repo takes no
+    # pull requests).
+    branches: [main, "release-*"]
   pull_request:
     branches: [main]
 
