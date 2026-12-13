@@ -1067,7 +1067,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", specifier = ">=42" },
+    { name = "cryptography", specifier = ">=44" },
     { name = "datasets", marker = "extra == 'dev'" },
     { name = "huggingface-hub", marker = "extra == 'browser'" },
     { name = "onnxruntime", marker = "extra == 'browser'" },

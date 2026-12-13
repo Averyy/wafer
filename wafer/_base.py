@@ -29,6 +29,9 @@ from wafer._bytes import as_text, is_binary
 from wafer._cookies import (
     CookieCache,
     _default_cookie_path,
+    cookie_entry,
+    extract_domain,
+    is_edge_cookie,
     is_waf_cookie,
     registrable_domain,
 )
@@ -123,6 +126,43 @@ from wafer._urls import (
 
 logger = logging.getLogger("wafer")
 
+
+@dataclass
+class _Visitor:
+    """Who a site let in during one request: the client it knows, and the
+    cookies that make a later session the same visitor.
+
+    Only the WAF's own and eBay's word that its splash was answered
+    (``is_edge_cookie``): the others are between the site and the caller, a
+    login among them. They are cache entries, written to ``cache_dir`` only
+    once a page of the host answers, as a refused visitor's would follow
+    every session that shares it."""
+
+    host: str
+    client: object
+    identity: str | None
+    # It has answered eBay's splash.
+    answered: bool = False
+    cookies: list[dict] = field(default_factory=list)
+
+    def is_at(self, client, url: str) -> bool:
+        """Whether *client* is the one the site knows, and *url* on the site.
+        A rotation or another host ends the visitor."""
+        return self.client is client and extract_domain(url) == self.host
+
+    def hold(self, url: str, raw_cookies: list[str]) -> None:
+        """Keep the cookies *url* has just set, in the order they came."""
+        for raw in raw_cookies:
+            entry = cookie_entry(raw, url, self.identity)
+            if entry and is_edge_cookie(entry["name"]):
+                self.cookies.append(entry)
+
+
+def _names_a_browser(headers: dict[str, str] | None) -> bool:
+    """Whether a caller's *headers* say which browser is asking."""
+    return any(name.lower() == "user-agent" for name in (headers or {}))
+
+
 _IDENTITY_PROFILES = (
     Profile.SAFARI,
     Profile.IOS_SAFARI,
@@ -154,6 +194,9 @@ _BROWSER_OUTCOMES = ("refused", "cleared", "failed")
 
 # Per-request kwargs wreq turns into credentials on the request (see
 # _drop_redirect_credentials).
+# The request kwargs a redirect hop can drop, which sending the request again
+# as it was has to put back.
+_REPLAYED_KWARGS = ("body", "form", "json", "multipart")
 _REDIRECT_CREDENTIAL_KWARGS = (
     "auth",
     "bearer_auth",
@@ -1673,6 +1716,11 @@ def _chrome_escape(text: str, escapes: frozenset) -> str:
 def _chrome_path(path: str, escapes: frozenset = _CHROME_PATH_ESCAPES) -> str:
     """*path* with its dot segments resolved (``%2e`` counts as a dot) and
     escaped as Chrome writes it (or with another browser's *escapes*)."""
+    return _chrome_escape(_without_dot_segments(path), escapes)
+
+
+def _without_dot_segments(path: str) -> str:
+    """*path* with its dot segments resolved, otherwise as written."""
     segments = path.split("/")[1:] if path.startswith("/") else path.split("/")
     out: list[str] = []
     for index, segment in enumerate(segments):
@@ -1687,7 +1735,7 @@ def _chrome_path(path: str, escapes: frozenset = _CHROME_PATH_ESCAPES) -> str:
             if last:
                 out.append("")
         else:
-            out.append(_chrome_escape(segment, escapes))
+            out.append(segment)
     return "/" + "/".join(out)
 
 
@@ -1707,6 +1755,14 @@ def _request_target(
     if query is not None:
         target += "?" + _chrome_escape(query, _CHROME_QUERY_ESCAPES)
     return target
+
+
+def _shown(url: str) -> str:
+    """*url* quoted for an error's text, without the user name and password
+    it may carry, however its host is spelled."""
+    return repr(
+        re.sub(r"^(\s*[a-z][a-z0-9+.-]*:[/\\]*)[^/?#]*@", r"\1", url, flags=re.I)
+    )
 
 
 def _browser_wire_url(url: str, path_escapes: frozenset = _CHROME_PATH_ESCAPES) -> str:
@@ -2013,6 +2069,15 @@ class BaseSession:
     # Why the browser solver could not be put on the environment's proxy, or
     # None (see _align_browser_solver).
     _browser_route_mismatch: str | None = None
+    # Whether the caller's own headers= name the browser.
+    _names_its_browser = False
+    # Whether the session has yet to send its first request, and that one may
+    # come from the identity that earned the host's cached cookies
+    # (_returns_as_safari): not where the caller said which one to be.
+    _may_return_as_safari = False
+    # The hosts whose cached cookies, as the client was given them, were all
+    # earned by Safari (_hydrate_jar_from_cache).
+    _safari_hosts: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -2189,6 +2254,14 @@ class BaseSession:
             Profile.SAFARI,
             Profile.IOS_SAFARI,
             Profile.DART,
+        )
+
+        self._names_its_browser = _names_a_browser(headers)
+        self._may_return_as_safari = (
+            profile is None
+            and emulation is None
+            and not fingerprint_pool
+            and not self._names_its_browser
         )
 
         # Cookie cache (disk persistence)
@@ -2881,19 +2954,117 @@ class BaseSession:
         every rotation on Chrome)."""
         return self._fingerprint is not None and self._fingerprint.locks_rotation
 
-    def _rotation_keeps_cookies(self, rotation_index: int) -> bool:
+    def _earning_identity(self) -> str | None:
+        """The name the cookie cache keeps with a visitor's cookies: Safari
+        once rotation put the session there, None for its own identity."""
+        if self._safari_identity is not None and self._profile is None:
+            return "safari"
+        return None
+
+    def _returns_as_safari(
+        self, domain: str, extra_headers: dict[str, str] | None
+    ) -> bool:
+        """Whether the session's first request should come from Safari, which
+        earned every cookie its client holds for *domain*.
+
+        A site whose Akamai turned the session's own identity away knows this
+        visitor as Safari. Starting over cost each session a refused request
+        and the visitor its cookies. Not for a request with its own
+        ``User-Agent``, which would name one browser over another's TLS.
+        """
+        return (
+            domain in self._safari_hosts
+            and not self._tried_safari
+            and not self._identity_locked()
+            and not _names_a_browser(extra_headers)
+        )
+
+    def _new_visitor(self, url: str, client=None) -> "_Visitor":
+        """The visitor *url*'s host knows *client* (the session's) as from
+        here on."""
+        return _Visitor(
+            extract_domain(url) or "", client or self._client, self._earning_identity()
+        )
+
+    def _visitor_was_answered(
+        self, visitor: "_Visitor | None", client, url: str, status: int
+    ) -> bool:
+        """Whether an answer from *url* that is no challenge shows *visitor*
+        was let in, and it has cookies to keep: the site's page, or its word
+        that there is none. Another refusal, a rate limit or a server error
+        says nothing."""
+        return (
+            visitor is not None
+            and bool(visitor.cookies)
+            and self._cookie_cache is not None
+            and visitor.is_at(client, url)
+            and (status < 400 or status in (404, 410))
+        )
+
+    def _keep_visitor(self, visitor: "_Visitor") -> None:
+        """Write *visitor*'s cookies to the cache for a later session."""
+        try:
+            self._cookie_cache.save(visitor.host, visitor.cookies)
+            logger.debug(
+                "Kept %d cookies of this visitor for %s",
+                len(visitor.cookies),
+                visitor.host,
+            )
+        except Exception:
+            logger.debug("Failed to cache a visitor's cookies")
+
+    def _ebay_splash_at(
+        self, url: str, status: int, headers: dict[str, str], in_hand: bool
+    ) -> str | None:
+        """Where the eBay splash that answered *url* is. There, when the
+        answer is the page itself (*in_hand*), whatever its Location says;
+        else where the 307 a caller that does not follow redirects got points,
+        on the same origin only: another is the caller's to vet, as the
+        redirect itself would be."""
+        if in_hand:
+            return url
+        if not 300 <= status < 400:
+            return None
+        try:
+            page = self._resolve_redirect_url(url, headers.get("location", ""))
+        except ValueError:
+            return None
+        return page if self._url_origin(page) == self._url_origin(url) else None
+
+    def _ebay_splash_return(self, url: str) -> str | None:
+        """Where eBay's splash at *url* goes back to (``ebay_splash_return_url``),
+        as wreq reads it. The redirect that named the splash chose its ``ru=``
+        too: one whose host two parsers read differently sent the request to a
+        host the caller never asked for, past its ``resolve=`` pins."""
+        from wafer._challenge import ebay_splash_return_url
+
+        page = ebay_splash_return_url(url)
+        if page is None:
+            return None
+        try:
+            page = self._wire_url(page)
+        except ValueError:
+            return None
+        if "@" in urlsplit(page).netloc:
+            return None
+        return page if self._url_origin(page) == self._url_origin(url) else None
+
+    def _rotation_keeps_cookies(
+        self, rotation_index: int, *, turned_away: bool = False
+    ) -> bool:
         """Whether a rotation keeps the domain's cookies.
 
         A solve's pin keeps them: they are bound to the identity it keeps. A
         preflight's pin keeps them on rotation 1, a fresh TLS session on the
         same identity, which is the browser's that a shared ``cache_dir``'s
         cookies may have been earned under; from rotation 2 the identity
-        changes and they go, as for any other session.
+        changes and they go, as for any other session. So they do on rotation
+        1 when Akamai turned that identity away (``_advance_rotation``).
         """
         fp = self._fingerprint
         if fp is None or not fp.pinned:
             return False
-        return fp.locks_rotation or rotation_index <= 1
+        return fp.locks_rotation or (rotation_index <= 1 and not turned_away)
 
     def _align_preflight_browser_identity(self) -> None:
         """Pin transport identity to an already-preflighted Chrome instance.
@@ -5222,7 +5393,9 @@ class BaseSession:
             family,
         )
 
-    def _advance_rotation(self, rotation_index: int) -> None:
+    def _advance_rotation(
+        self, rotation_index: int, *, turned_away: bool = False, let_in: bool = False
+    ) -> None:
         """Advance the session's identity for rotation step ``rotation_index``.
 
         ``rotation_index`` is ``state.rotation_retries`` AFTER ``use_rotation()``
@@ -5245,6 +5418,21 @@ class BaseSession:
           skipped to the NEXT rung so the cross-family order is preserved.
           Beyond the ladder it cycles versions within the current Emulation
           family.
+
+        *turned_away*: Akamai refused the identity itself
+        (``akamai_turned_away``), so the ladder goes to Safari at once. A fresh
+        session of the identity just refused was refused again, as was Firefox:
+        www.ebay.com turned away every browser that said Linux (1 of about 40
+        requests got in, Chrome 155 to 159 and Firefox 152) and served Safari,
+        which says macOS on any host, from the same machines in the same
+        minutes, 6 of 6 (2026-12-12; after some 25 new visitors in an hour it
+        refused Safari as well for a while). homedepot.com and Shoppers Drug
+        Mart's API had refused Linux and served macOS the same way.
+
+        *let_in*: the site had taken this visitor's answer before turning it
+        away, so it is the visitor that was refused, not Safari, which is
+        tried again as a new one (www.ebay.com near its threshold, the same
+        day). A Safari refused outright leaves the rest of the ladder its turn.
         """
         if self._fingerprint_pool is not None:
             # The identity we're leaving just failed: charge it a strike so it
@@ -5270,6 +5458,12 @@ class BaseSession:
         # out here. For profile= sessions rotation only refreshes the TLS
         # session / cookies (the caller's _rebuild_client); identity stays put.
         if self._profile in _IDENTITY_PROFILES:
+            return
+
+        if turned_away and not self._tried_safari:
+            self._switch_to_safari()
+            return
+        if turned_away and let_in and self._safari_identity is not None:
             return
 
         # Default cross-family ladder. rotation_index 1 == fresh-session retry
@@ -5478,7 +5672,7 @@ class BaseSession:
             raw_host = ""
         if _IDNA_DEVIATIONS.intersection(raw_host):
             raise ValueError(
-                f"{url!r} names a host IDNA 2003 and UTS 46 spell differently "
+                f"{_shown(url)} names a host IDNA 2003 and UTS 46 spell differently "
                 "(it holds \u00df, \u03c2 or a joiner); refused on a resolve= "
                 "session"
             )
@@ -5489,7 +5683,7 @@ class BaseSession:
                 before, after = None, ""
             if before != after:
                 raise ValueError(
-                    f"{url!r} names host {after!r} to an HTTP client but "
+                    f"{_shown(url)} names host {after!r} to an HTTP client but "
                     f"{before!r} to urllib.parse; refused on a resolve= session"
                 )
         # Forms the two parsers also read differently: a missing or extra
@@ -5497,7 +5691,7 @@ class BaseSession:
         # percent-encoded host, which a browser decodes and urlparse does not.
         if not _PLAIN_AUTHORITY_RE.match(wire):
             raise ValueError(
-                f"{url!r} has no plain scheme://host form; refused on a "
+                f"{_shown(url)} has no plain scheme://host form; refused on a "
                 "resolve= session"
             )
         return _without_trailing_dot(wire)
@@ -5683,7 +5877,19 @@ class BaseSession:
             # Protocol-relative: inherit scheme from base URL
             scheme = urlparse(base_url).scheme or "https"
             location = f"{scheme}:{location}"
-        resolved = urljoin(base_url, location)
+        target = urlsplit(location)
+        if target.scheme or target.netloc or target.path[:1] in ("", "/"):
+            resolved = urljoin(base_url, location)
+        else:
+            # A path beside the base's, as a browser takes it: the base's own
+            # dot segments go first ("next" on /a/b/.. is /a/next), and an
+            # empty segment stays ("//a/b" gives "//a/next"), where urljoin
+            # gets both wrong.
+            base = urlsplit(base_url)
+            beside = _without_dot_segments(base.path or "/").rpartition("/")[0]
+            cut = re.search(r"[?#]|\Z", location).start()
+            path = _without_dot_segments(f"{beside}/{location[:cut]}")
+            resolved = f"{base.scheme}://{base.netloc}{path}{location[cut:]}"
         # Ensure path is not empty (some servers omit it)
         parsed = urlparse(resolved)
         parsed.port  # noqa: B018 - raises for a malformed port

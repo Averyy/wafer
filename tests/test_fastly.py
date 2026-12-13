@@ -134,8 +134,8 @@ def test_a_page_naming_fastly_paths_is_content(page):
 
 @pytest.mark.parametrize(
     "assignment",
-    ["script . src = '", "script.src = /* runner */ '"],
-    ids=["spaced-property", "comment-before-the-literal"],
+    ["script . src = '", "script.src = /* runner */ '", f"script.src{' ' * 16}= '"],
+    ids=["spaced-property", "comment-before-the-literal", "far-from-the-literal"],
 )
 def test_the_runner_load_written_otherwise_is_the_challenge(assignment):
     # Only the captured spelling has been seen; JavaScript reads these the same.
@@ -304,3 +304,21 @@ def test_tracking_a_page_navigation_does_not_keep_the_page_alive():
     del page
     gc.collect()
     assert gone() is None
+
+
+def test_a_navigation_that_failed_is_not_clearance():
+    # Chrome's own error page has none of the interstitial's markup.
+    from types import SimpleNamespace
+
+    from wafer.browser import _fastly
+
+    clock = itertools.count(step=0.5)
+    page = MagicMock(url="chrome-error://chromewebdata/")
+    page.context.cookies.return_value = []
+    page.content.return_value = "<html><body>This site can't be reached</body></html>"
+    with (
+        patch.object(_fastly, "time", SimpleNamespace(monotonic=lambda: next(clock))),
+        patch.object(_fastly, "_navigation_pending", return_value=False),
+    ):
+        assert _fastly.wait_for_fastly(MagicMock(), page, 10_000) is False
+

@@ -4,14 +4,16 @@ import email.utils
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from wafer import _psl
 from wafer._bytes import as_text
+from wafer._urls import split_userinfo
 
 logger = logging.getLogger("wafer")
 
@@ -110,6 +112,21 @@ WAF_COOKIE_PREFIXES = (
 _REDDIT_STATE_COOKIES = frozenset({"loid", "token_v2", "csv"})
 
 
+# What Akamai, and Radware beside it on eBay, set on a site's pages, and what
+# eBay sets for a right answer to its splash. By exact name: a cookie of the
+# site's own may begin like theirs ("bm_login").
+_EDGE_COOKIES = re.compile(
+    r"_abck|ak_bmsc|bm_(?:lso|mi|s|so|ss|sv|sz)|sbsd(?:_o)?|sec_cpt|__uzm[a-f]"
+    r"|chlgref"
+)
+
+
+def is_edge_cookie(name: str) -> bool:
+    """Whether a page's cookie *name* is the gate's in front of the site, not
+    the site's own: one the sessions that share ``cache_dir`` can share."""
+    return _EDGE_COOKIES.fullmatch(name) is not None
+
+
 def is_waf_cookie(name: str, domain: str = "") -> bool:
     """Whether ``name`` (on ``domain``) is WAF or challenge state, not app state."""
     if name in WAF_COOKIE_NAMES or name.startswith(WAF_COOKIE_PREFIXES):
@@ -182,6 +199,35 @@ def _parse_cookie_expires(raw: str) -> float:
             pass
 
     return 0.0
+
+
+def cookie_entry(raw: str, url: str, identity: str | None = None) -> dict | None:
+    """The cache entry for a ``Set-Cookie`` value *url* has just answered with,
+    its lifetime counted from now. *identity* names the browser that earned it
+    when it is not the session's own. None for one with no name."""
+    name = _parse_cookie_name(raw)
+    if not name:
+        return None
+    entry = {
+        "name": name,
+        "raw": raw,
+        "url": url,
+        "expires": _parse_cookie_expires(raw),
+        "last_used": time.time(),
+    }
+    if identity:
+        entry["identity"] = identity
+    return entry
+
+
+def _entry_url(url: str) -> str:
+    """As much of *url* as a cookie's scope is read from: origin and path. The
+    rest (a password, a token in the query) is the caller's."""
+    try:
+        parts = urlsplit(split_userinfo(url)[0])
+    except ValueError:
+        return ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
 def _default_cookie_path(url: str) -> str:
@@ -333,6 +379,9 @@ class CookieCache:
             existing = self._load_raw(domain)
 
             by_identity: dict[tuple[str, str, str], dict] = {}
+            for e in (*existing, *cookies):
+                if isinstance(e.get("url"), str):
+                    e["url"] = _entry_url(e["url"])
             for e in existing:
                 identity = _cookie_identity(e)
                 if identity[0]:
@@ -370,22 +419,8 @@ class CookieCache:
         self, domain: str, raw_values: list, url: str
     ) -> None:
         """Parse Set-Cookie header bytes and save to cache."""
-        cookies = []
-        now = time.time()
-        for raw in raw_values:
-            raw = as_text(raw)
-            name = _parse_cookie_name(raw)
-            if not name:
-                continue
-            cookies.append(
-                {
-                    "name": name,
-                    "raw": raw,
-                    "url": url,
-                    "expires": _parse_cookie_expires(raw),
-                    "last_used": now,
-                }
-            )
+        entries = (cookie_entry(as_text(raw), url) for raw in raw_values)
+        cookies = [entry for entry in entries if entry]
         if cookies:
             self.save(domain, cookies)
             logger.debug(

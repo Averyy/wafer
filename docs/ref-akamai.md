@@ -200,9 +200,10 @@ claiming Chrome 154 (wafer before it presented 157); later 1 of 7 claiming
 ## Script refusal and the claimed version
 
 The refusal page is Akamai declining the request before any sensor runs; once
-its script has posted, the same navigation goes through, which is why the
-browser handler retries the navigation once (and gives up about 15s after a
-refusal that survives it).
+its script has posted, the same navigation can go through, which is why the
+browser handler retries the navigation once, after the script's last post, and
+gives up when the retry is refused and its script has gone quiet (or after 15 s).
+On eBay it did in November 2026 and no longer does from Linux (below).
 
 What draws it is the request itself, and two cases measured 2026-11-03 show
 how specific that is:
@@ -258,6 +259,55 @@ locks rotation (`locks_rotation`): the same request now reaches Firefox at
 rotation 2 and returns the results in 5.7 s. Only a browser solve's pin, whose
 cookies are bound to the identity, still keeps it.
 
+
+### eBay turns Linux away on sight, and mostly lets Safari in (2026-12-12)
+
+eBay's script refusal from Linux looked like a solve that failed. It is a verdict
+on the request. Cold plain requests to the same search, minutes or seconds
+apart, all from one network:
+
+| Identity | Let in |
+|---|---|
+| Chrome 155, 157, 158 and 159 and Firefox 152, saying Linux (Mac, container, VM) | 1 of about 25 |
+| Chrome 159 on Linux, wafer's browser, first load and reloads after the script | 0 of 18 |
+| Chrome 159 saying macOS | about half: all of them on 2026-12-11, fewer as the day's requests added up |
+| Safari | 6 of 6, beside Linux Chrome refused by the same two edge machines within 40 s. Refused too for at least ten minutes an hour later, after about 25 new visitors from that address (`ref-ebay.md`) |
+
+`bm_s` carries the edge machine: its base64 starts with four bytes of address
+after three of header (`0a 18 21 17` is 23.33.24.10).
+
+People on Linux desktops report the same page on eBay's community forum and
+reddit from September 2026 on, and getting past it by presenting another system.
+
+Ruled out, each with its own comparison: the container's network (a VM with a
+Linux network stack is refused too), eBay's cookies (a jar that worked that
+morning was refused), the HTTP/2 opening's bytes and timing (Chrome's exact bytes
+were let in and refused in the same minutes as wreq's), WebGL on SwiftShader or
+off, the time zone, and the whole report: a Linux browser whose script reported
+Intel graphics, audio devices and an x86 processor was refused 4 of 4.
+
+So `_advance_rotation` goes to Safari at once when `akamai_turned_away`: a 403 or
+429 with `bm_so`, or with `bm_s` from AkamaiGHost, that is not the behavioral
+page. homedepot.com and Shoppers Drug Mart's API refuse Linux and serve macOS the
+same way (below); wafer's Safari has not been tried on them.
+
+**Two faults in the solve, found on the way.** Neither was enough for eBay from
+Linux, and both were real:
+
+- **The reload came too early.** eBay's script (changed 2026-11-13) posts 263
+  bytes, 4.9 KB 0.4 s later and 5.8 KB 1.3 s after that, the last after mouse
+  movement. wafer reloaded a second after the first post. Shoppers' posts once,
+  which hid it. The handler now waits for 3 s without a post.
+- **The browser contradicted itself in a container.** The script reads the user
+  agent, client hints, platform, WebGL and time zone twice, in the page and in a
+  shared worker, and sends both. A headed Chrome for Testing said Google Chrome
+  in one and Chromium in the other (see `docs/ref-headless.md`).
+
+To see what that script reports without visiting the site: serve the captured
+page, cookies and script from loopback as the real host (`--host-resolver-rules`,
+`--ignore-certificate-errors`) and record `JSON.stringify`. Its text values are
+shifted along a 68-character alphabet (`a-zA-Z1-90([.:{'`), by 8 for the page's
+copy and 1 for the worker's.
 
 ## Linux: the claimed platform is weighed, not the container (2026-12-12)
 

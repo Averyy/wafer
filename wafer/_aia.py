@@ -552,7 +552,10 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._proxy_for = proxy_for
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _is_fetchable_url(newurl, proxied=bool(self._proxy_url)):
+        # Scheme and literal address first, then the route, and only then a
+        # name lookup: one for a host a proxy would have resolved tells the
+        # local resolver where the client is going.
+        if not _is_fetchable_url(newurl, proxied=True):
             logger.debug("AIA redirect to %s refused by the URL guard", newurl)
             return None
         if self._proxy_for is not None and self._proxy_for(newurl) != self._proxy_url:
@@ -560,6 +563,9 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
             # (across a NO_PROXY boundary, or between different HTTP and
             # HTTPS proxies) would leave by the wrong one, possibly direct.
             logger.debug("AIA redirect to %s would change the route; refused", newurl)
+            return None
+        if not self._proxy_url and not _is_fetchable_url(newurl):
+            logger.debug("AIA redirect to %s refused by the URL guard", newurl)
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -1034,6 +1040,9 @@ def resolve_missing_intermediates(
     collected: list[bytes] = []
     seen: set[bytes] = set()
     anchored = False
+    # Whether an issuer was not asked, or did not answer, at any depth: the
+    # chain was then not judged, and no verdict about it may be kept.
+    unheard = False
     for _ in range(_MAX_CHASE_DEPTH):
         issuing_root = _issuing_root(cert, roots)
         if issuing_root is not None and not _path_length_ok(
@@ -1070,13 +1079,11 @@ def resolve_missing_intermediates(
                 logger.debug(
                     "AIA issuer %s skipped: cannot follow its proxy", candidate_url
                 )
+                unheard = True
                 continue
             if candidate_proxy or _is_fetchable_url(candidate_url):
                 urls.append((candidate_url, candidate_proxy))
-        if not urls:
-            break
         issuer = None
-        transport_failed = False
         for candidate_url, candidate_proxy in urls:
             fetch_timeout = remaining(_FETCH_TIMEOUT)
             if fetch_timeout <= 0:
@@ -1090,7 +1097,7 @@ def resolve_missing_intermediates(
                     candidate_url, fetch_timeout, candidate_proxy, **fetch_rule
                 )
             except FetchFailed:
-                transport_failed = True
+                unheard = True
                 continue
             if candidate is None:
                 continue
@@ -1151,13 +1158,6 @@ def resolve_missing_intermediates(
             issuer = candidate
             break
         if issuer is None:
-            if transport_failed:
-                # Nothing was learned about this chain: the issuer endpoint
-                # never answered. Recording a verdict would let a momentary
-                # CA outage disable chasing for this origin all session.
-                raise ChaseInconclusive(
-                    "issuer endpoint unreachable; chain never examined"
-                )
             break
         # Kept, but not trusted yet. The next pass decides: either this
         # certificate is signed by a root in the store and the path is
@@ -1179,6 +1179,12 @@ def resolve_missing_intermediates(
         ):
             anchored = True
 
+    if not anchored and unheard:
+        # Another way up was not looked at: an issuer endpoint never answered,
+        # or its route is one wafer cannot follow. Recording a verdict would
+        # let a momentary CA outage, or a proxy the next request does not use,
+        # disable chasing for this origin all session.
+        raise ChaseInconclusive("issuer endpoint unreachable; chain never examined")
     if not anchored or not collected:
         logger.debug("AIA chase for %s did not reach a trusted root", host)
         return []

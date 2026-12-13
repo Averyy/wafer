@@ -29,6 +29,7 @@ from wafer._markup import (
     loaded_resources,
     markup_tags,
     running_scripts,
+    script_source,
     src_assignments,
     unread_script_tags,
     visible_text_length,
@@ -327,9 +328,9 @@ def _akamai_behavioral_markup(body: str, both: bool) -> bool:
 # The behavioral page's element ids and classes (sec-if-cpt-container,
 # behavioral-content), as attributes of its own tags: not a meta description
 # or a link naming them.
-_AKAMAI_CPT_ATTR_RE = re.compile(r"""\s(?:id|class)\s*=\s*["']?[^"'>]*sec-if-cpt""")
+_AKAMAI_CPT_ATTR_RE = re.compile(r"""\s(?:id|class)\s*+=\s*+["']?[^"'>]*sec-if-cpt""")
 _AKAMAI_BEHAVIORAL_ATTR_RE = re.compile(
-    r"""\s(?:id|class)\s*=\s*["']?[^"'>]*behavioral-content"""
+    r"""\s(?:id|class)\s*+=\s*+["']?[^"'>]*behavioral-content"""
 )
 
 
@@ -595,12 +596,9 @@ INLINE_CHALLENGES = frozenset({
 
 
 def _has_cookie(set_cookie: str, name: str) -> bool:
-    """Check if a Set-Cookie header sets a cookie with the given name.
-
-    Looks for 'name=' to avoid matching cookie names that are
-    substrings of other names (e.g., '_px3' in 'my_px3_token').
-    """
-    return f"{name}=" in set_cookie
+    """Whether *set_cookie* (every Set-Cookie, joined) sets the cookie *name*,
+    and not one whose name ends in it ('shop_bm_s' for 'bm_s')."""
+    return re.search(rf"(?:^|[;,\s]){re.escape(name)}=", set_cookie) is not None
 
 
 def is_ebay_splash_challenge(body: str) -> bool:
@@ -1286,6 +1284,60 @@ def is_akamai_access_denied(
     )
 
 
+# The script of Akamai's refusal page: a random path on the page's own host and
+# a UUID for a version.
+_AKAMAI_REFUSAL_SCRIPT = re.compile(
+    r"/[\w/-]+\?v=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+)
+
+
+def is_akamai_script_refusal(
+    status_code: int, headers: dict[str, str], body: str
+) -> bool:
+    """Akamai's script refusal of a session that already has its cookies.
+
+    A cold request's copy sets ``bm_so``, which the header fast path catches;
+    a later one sets ``bm_s`` alone (www.ebay.com, 2026-12-12). ``bm_s`` comes
+    with the site's own answers too, so the page has to load Akamai's script.
+    """
+    return (
+        status_code in (403, 429)
+        and headers.get("server", "").lower() == "akamaighost"
+        and _has_cookie(headers.get("set-cookie", ""), "bm_s")
+        and len(body) < 10_000
+        and any(
+            _AKAMAI_REFUSAL_SCRIPT.match(script_source(attributes))
+            for attributes, _ in running_scripts(body)
+        )
+    )
+
+
+def akamai_turned_away(
+    status_code: int, headers: dict[str, str], body: str | None
+) -> bool:
+    """Whether Akamai's edge refused the identity the request came with.
+
+    A 403 or 429 with Bot Manager's script-detection cookies. Its behavioral
+    page can carry the same status and is not one: any browser gets that, and
+    clears it by running it.
+    """
+    set_cookie = headers.get("set-cookie", "")
+    return (
+        status_code in (403, 429)
+        and (
+            _has_cookie(set_cookie, "bm_so")
+            or (
+                _has_cookie(set_cookie, "bm_s")
+                and headers.get("server", "").lower() == "akamaighost"
+            )
+        )
+        and not any(
+            marker in (body or "")[:10_000]
+            for marker in ("sec-if-cpt", "behavioral-content")
+        )
+    )
+
+
 def detect_challenge(
     status_code: int, headers: dict[str, str], body: str, url: str | None = None
 ) -> ChallengeType | None:
@@ -1321,6 +1373,10 @@ def detect_challenge(
 
     if is_akamai_access_denied(status_code, headers, body):
         logger.info("Challenge detected (body): akamai (Access Denied page)")
+        return ChallengeType.AKAMAI
+
+    if is_akamai_script_refusal(status_code, headers, body):
+        logger.info("Challenge detected (body): akamai (script refusal)")
         return ChallengeType.AKAMAI
 
     if url is not None and is_brave_challenge(body, url):
@@ -1511,10 +1567,13 @@ def detect_challenge(
     # eBay's captcha page, also a 200, reached by a 307 or asked for
     # directly (see is_ebay_captcha). A type of its own: the page does not
     # say which captcha it will show, so the browser handler solves whichever
-    # widget it renders.
+    # widget it renders. Only in a body served as a page, as for Fastly's below.
     if _is_ebay_captcha_page(body_lower):
-        logger.info("Challenge detected (body): ebay captcha")
-        return ChallengeType.EBAY_CAPTCHA
+        from wafer._base import _is_challengeable_content_type
+
+        if _is_challengeable_content_type(headers.get("content-type", "")):
+            logger.info("Challenge detected (body): ebay captcha")
+            return ChallengeType.EBAY_CAPTCHA
 
     # Fastly's client challenge, on any status (seen only as a 200; see
     # is_fastly_challenge). Ahead of the 403/429 generic-JS fallback, whose

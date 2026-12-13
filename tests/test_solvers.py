@@ -598,7 +598,7 @@ class TestPowSolverIntegration:
         entries = cache.load("forums.redflagdeals.com")
         assert [e["name"] for e in entries] == ["pow_bypass"]
         assert entries[0]["raw"].startswith(f"pow_bypass={_POW_NONCE}|")
-        assert entries[0]["url"] == _POW_URL
+        assert entries[0]["url"] == _POW_URL.partition("?")[0]
         assert before + 3500 < entries[0]["expires"] < before + 3700
 
     @patch("wafer._sync.time.sleep")
@@ -1205,6 +1205,95 @@ class TestRadwareClearanceReplay:
         resp = session.request("GET", _RADWARE_URL)
         assert "Ontario Public Service Careers" in resp.text
         assert mock.request_count == 2
+
+    @pytest.mark.parametrize(
+        "hops, sent",
+        [
+            # An order taken (303), and its receipt refused in place or by a
+            # redirect to Radware: the receipt is asked for again, not the order.
+            ([(303, "/receipt")], ["POST", "GET", "GET"]),
+            (
+                [(303, "/receipt"), (302, "https://validate.perfdrive.com/a")],
+                ["POST", "GET", "GET", "GET"],
+            ),
+            # Radware in front of the order, or of where the site sent it on
+            # to: it was never taken.
+            ([(302, "https://validate.perfdrive.com/a")], ["POST", "GET", "POST"]),
+            (
+                [(307, "/checkout"), (302, "https://validate.perfdrive.com/a")],
+                ["POST", "POST", "GET", "POST"],
+            ),
+        ],
+        ids=[
+            "receipt-refused", "receipt-redirected", "order-redirected",
+            "checkout-redirected",
+        ],
+    )
+    @pytest.mark.parametrize("make_session", [make_sync_session, make_async_session])
+    async def test_a_request_the_site_took_is_not_sent_twice(
+        self, make_session, hops, sent, monkeypatch
+    ):
+        monkeypatch.setattr("wafer._retry.calculate_backoff", lambda *a, **k: 0.0)
+        session, mock = make_session(
+            [
+                *(
+                    MockResponse(s, {"location": to, **_RADWARE_CLEARANCE})
+                    for s, to in hops
+                ),
+                MockResponse(503, _RADWARE_CLEARANCE, _RADWARE_BLOCK_BODY),
+                MockResponse(200, {}, _RADWARE_REAL_BODY),
+            ],
+            use_cookie_jar=True,
+            max_retries=0,
+            max_rotations=0,
+        )
+        upload = object()
+        order = "https://www.gojobs.gov.on.ca/order"
+        resp = session.request("POST", order, multipart=upload)
+        resp = await resp if make_session is make_async_session else resp
+        assert "Ontario Public Service Careers" in resp.text
+        methods = [str(call[0]).rpartition(".")[2] for call in mock.request_log]
+        assert methods == sent
+        if sent[-1] == "POST":
+            assert mock.last_kwargs["multipart"] is upload
+
+    @pytest.mark.parametrize("make_session", [make_sync_session, make_async_session])
+    async def test_the_replay_is_the_request_that_met_it(
+        self, make_session, monkeypatch
+    ):
+        # Another origin's page: its request had the caller's Referer cut to
+        # the origin and no credentials, and so has the one after the captcha.
+        monkeypatch.setattr("wafer._retry.calculate_backoff", lambda *a, **k: 0.0)
+        session, mock = make_session(
+            [
+                MockResponse(303, {"location": "https://www.gojobs.gov.on.ca/done"}),
+                MockResponse(
+                    302,
+                    {"location": "https://validate.perfdrive.com/a"}
+                    | _RADWARE_CLEARANCE,
+                ),
+                MockResponse(503, {}, _RADWARE_BLOCK_BODY),
+                MockResponse(200, {}, _RADWARE_REAL_BODY),
+            ],
+            use_cookie_jar=True,
+            max_retries=0,
+            max_rotations=0,
+        )
+        resp = session.request(
+            "POST",
+            "https://shop.example.com/order",
+            body="x",
+            headers={
+                "Referer": "https://shop.example.com/cart?token=secret",
+                "Authorization": "Bearer caller",
+            },
+        )
+        resp = await resp if make_session is make_async_session else resp
+        assert "Ontario Public Service Careers" in resp.text
+        met, replay = mock.request_log[1], mock.request_log[3]
+        assert replay[1] == met[1] == "https://www.gojobs.gov.on.ca/done"
+        assert "secret" not in str(replay) and "Bearer" not in str(replay)
+        assert replay[2]["headers"] == met[2]["headers"]
 
     @patch("wafer._sync.time.sleep")
     def test_replay_keeps_the_identity_that_earned_the_cookies(self, mock_sleep):

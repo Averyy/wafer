@@ -13901,6 +13901,7 @@ class TestRenderOnWorker:
         raw_body=b"",
         body_error=False,
         redirect_from=None,
+        content_length=None,
     ):
         """Build a solver whose page replays `extra_responses` during goto().
         *redirect_from*: a URL whose 302 the navigation followed to *url*."""
@@ -13913,6 +13914,8 @@ class TestRenderOnWorker:
         navigation = _fake_document_response(
             url, nav_status, content_type=content_type, raw_body=raw_body
         )
+        if content_length is not None:
+            navigation.headers = {"content-length": str(content_length)}
         hops = []
         if redirect_from is not None:
             # As Chromium reports it: the 3xx is a document response of its
@@ -14119,6 +14122,17 @@ class TestRenderOnWorker:
         assert result.response.url == "https://spa.example.com/"
         assert result.response.status == 404
         assert result.response.body == b""
+
+    def test_a_failed_navigation_away_from_an_http_error_is_not_its_answer(self):
+        # The 404 page had a body, so Chrome showed it; its script then went on
+        # to a page that failed at the network, whose error page this is.
+        solver, context, page = self._setup(
+            nav_status=404,
+            page_url="chrome-error://chromewebdata/",
+            dom="<html><body>" + "This site can't be reached " * 50 + "</body></html>",
+            content_length=5120,
+        )
+        assert self._run(solver, context, timeout=5) is None
 
     @staticmethod
     def _load_waits(page):

@@ -24,7 +24,7 @@ dependencies = [
     # already in the trust store. stdlib ssl enumerates roots but cannot
     # verify a signature, and trusting an unverified intermediate would
     # turn a fail-closed handshake into a fail-open one.
-    "cryptography>=42",
+    "cryptography>=44",
 ]
 
 [project.urls]

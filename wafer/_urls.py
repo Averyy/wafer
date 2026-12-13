@@ -35,7 +35,8 @@ def ascii_host(host: str) -> str:
     form (a joiner, a prohibited character, an over-long label)."""
     if host.isascii():
         return host.lower()
-    labels = _idna.dots.split(host)
+    # The capital sharp s is a deviation character too, once lowercase.
+    labels = _idna.dots.split(host.replace("\u1e9e", "\xdf"))
     trailing = labels and labels[-1] == ""
     if trailing:
         labels.pop()
@@ -107,7 +108,10 @@ def split_userinfo(url: str) -> tuple[str, str | None]:
     if "@" not in parts.netloc:
         return url, None
     userinfo, _, hostport = parts.netloc.rpartition("@")
-    bare = urlunsplit(parts._replace(netloc=hostport))
+    # Cut out, not rebuilt: urlunsplit drops the "?" of an empty query.
+    bare = url.replace(f"//{parts.netloc}", f"//{hostport}", 1)
+    if bare == url:
+        bare = urlunsplit(parts._replace(netloc=hostport))
     user, _, password = userinfo.partition(":")
     if not user:
         return bare, None

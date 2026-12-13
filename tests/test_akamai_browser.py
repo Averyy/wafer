@@ -230,6 +230,20 @@ class TestRefusalDocument:
             _akamai._DENY_SENSOR_WAIT + _akamai._DENY_RETRY_GRACE + 5
         )
 
+    def test_the_reload_waits_for_the_scripts_last_post(self):
+        # www.ebay.com, 2026-12-12: the script posts three times, and a reload
+        # after the first is refused again.
+        site = _PostingSite(passes_after=5842)
+        assert site.solve() is True
+        assert site.page.reload.call_count == 1
+
+    def test_a_reload_that_fails_is_not_a_second_refusal(self):
+        # The navigation errors (a timeout) and its page arrives later: the
+        # first page's script having gone quiet says nothing about it.
+        site = _PostingSite(passes_after=5842, reload_arrives_after=6.0)
+        assert site.solve() is True
+        assert site.page.reload.call_count == 1
+
     def test_an_abck_change_on_the_refusal_is_not_clearance(self):
         documents = [("u", 403)]
         page = _page([_REFUSAL])
@@ -244,6 +258,63 @@ class TestRefusalDocument:
         site = _Site([(403, _STUB), (200, _REAL)])
         assert site.solve() is True
         site.page.reload.assert_not_called()
+
+
+class _PostingSite:
+    """www.ebay.com's refusal: each load of it posts (seconds after the load,
+    body size) as measured, and the site lets a reload through once the script
+    has sent *passes_after* bytes in one post."""
+
+    POSTS = ((2.4, 263), (2.8, 4904), (4.1, 5842))
+
+    def __init__(self, passes_after, reload_arrives_after=None):
+        self.clock = _Clock()
+        self.arrives_at = None
+        self.passes_after = passes_after
+        self.heard = False
+        self.documents = []
+        self.listeners = []
+        self.page = MagicMock()
+        self.page.on.side_effect = lambda event, call: self.listeners.append(call)
+        self.page.evaluate.side_effect = lambda expression: json.dumps(
+            [len(self.html), self.html[:10000]]
+        )
+        self.page.context.cookies.side_effect = lambda: []
+
+        def reload(**kwargs):
+            if reload_arrives_after is None:
+                return self._load()
+            self.arrives_at = self.clock.now + reload_arrives_after
+            raise TimeoutError
+
+        self.page.reload.side_effect = reload
+        self._load()
+
+    def _load(self):
+        self.arrives_at = None
+        passed = self.heard
+        self.html = _REAL if passed else _REFUSAL
+        self.documents.append(("u", 200 if passed else 403))
+        self.loaded_at = self.clock.now
+        self.due = [] if passed else list(self.POSTS)
+
+    def monotonic(self):
+        now = self.clock.monotonic()
+        if self.arrives_at is not None and now >= self.arrives_at:
+            self._load()
+        while self.due and now >= self.loaded_at + self.due[0][0]:
+            _, size = self.due.pop(0)
+            self.heard = self.heard or size == self.passes_after
+            post = SimpleNamespace(request=SimpleNamespace(method="POST"))
+            for call in self.listeners:
+                call(post)
+        return now
+
+    def solve(self, timeout_ms=50_000):
+        with patch.object(_akamai, "time", SimpleNamespace(monotonic=self.monotonic)):
+            return wait_for_akamai(
+                _solver(), self.page, timeout_ms, documents=self.documents
+            )
 
 
 # What shoppersdrugmart.ca's behavioral page turned into once its sensor had run

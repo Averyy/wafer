@@ -38,24 +38,27 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int, documents=None) -> bool:
     """
     deadline = time.monotonic() + timeout_ms / 1000
 
+    def within(seconds: float) -> float:
+        """*seconds*, or what is left of the budget when that is less."""
+        return min(seconds, max(0.0, deadline - time.monotonic()))
+
     # Phase 1: Browse replay while waiting for iframe to load.
     # Natural "reading the page" behavior before interacting.
-    browse_duration = random.uniform(2.0, 4.0)
     state = solver._start_browse(
         page,
         random.uniform(300, 600),
         random.uniform(200, 400),
     )
-    solver._replay_browse_chunk(page, state, browse_duration)
+    solver._replay_browse_chunk(page, state, within(random.uniform(2.0, 4.0)))
 
     # Phase 2: Wait for checkbox frame to appear.
-    grace_deadline = time.monotonic() + 5.0
+    grace_deadline = min(deadline, time.monotonic() + 5.0)
     cb_frame = None
     while time.monotonic() < grace_deadline:
         cb_frame = _find_frame(page, "frame=checkbox")
         if cb_frame:
             break
-        idle(0.3)
+        idle(within(0.3))
 
     if not cb_frame:
         logger.info(
@@ -66,7 +69,10 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int, documents=None) -> bool:
 
     # Phase 3: Move mouse naturally to checkbox, then click.
     try:
-        box = cb_frame.locator("#checkbox").bounding_box(timeout=3000)
+        box = cb_frame.locator("#checkbox").bounding_box(
+            # Never 0, which is no timeout at all.
+            timeout=max(1, int(within(3.0) * 1000))
+        )
     except Exception:
         logger.debug("hCaptcha #checkbox not found in iframe")
         return False
@@ -85,13 +91,17 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int, documents=None) -> bool:
             state.current_y if state else random.uniform(200, 400),
             target_x,
             target_y,
+            deadline=deadline,
         )
     except Exception:
         # Fall back to direct move if no path recordings
         page.mouse.move(target_x, target_y)
 
     # Brief hover before clicking (humans don't click instantly)
-    idle(random.uniform(0.1, 0.3))
+    idle(within(random.uniform(0.1, 0.3)))
+    if time.monotonic() >= deadline:
+        logger.info("hCaptcha's checkbox showed as the time ran out")
+        return False
     documents_at_click = len(documents) if documents is not None else None
     page.mouse.click(target_x, target_y)
     logger.debug("Clicked hCaptcha checkbox at (%.0f, %.0f)", target_x, target_y)
@@ -133,6 +143,6 @@ def wait_for_hcaptcha(solver, page, timeout_ms: int, documents=None) -> bool:
             except Exception:
                 pass
 
-        solver._replay_browse_chunk(page, state, 1)
+        solver._replay_browse_chunk(page, state, within(1))
 
     return False

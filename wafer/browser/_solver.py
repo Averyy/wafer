@@ -3879,16 +3879,18 @@ def _apply_page_hardening(
     """Harden *page* and everything it starts, given its scripts and UA.
 
     The part :func:`harden_page` and the solver share once each has settled
-    which scripts and which user agent the page gets. In headless mode,
-    *browser* (``None`` when the context has no Browser object) also carries
-    the service- and shared-worker overrides.
+    which scripts and which user agent the page gets. *browser* (``None`` when
+    the context has no Browser object) also carries the service- and
+    shared-worker overrides, headed or not: Chrome for Testing is presented as
+    Google Chrome in a headed window too, and a script can ask a page and its
+    shared worker and compare (www.ebay.com's does).
     """
     for method, params in _page_hardening_commands(
         headless=headless, ua_params=ua_params, scripts=scripts
     ):
         cdp.send(method, params)
     held = False
-    if headless and ua_params:
+    if ua_params:
         held = _hold_service_workers(page, browser, ua_params)
         _harden_shared_workers(browser, ua_params)
     _harden_child_targets(
@@ -3918,7 +3920,7 @@ async def _apply_page_hardening_async(
     ):
         await cdp.send(method, params)
     held = False
-    if headless and ua_params:
+    if ua_params:
         held = await _hold_service_workers_async(page, browser, ua_params)
         await _harden_shared_workers_async(browser, ua_params)
     await _harden_child_targets_async(
@@ -3978,14 +3980,15 @@ def harden_page(page, *, headless: bool, user_agent: str | None = None) -> None:
     that release them: wait with ``page.wait_for_timeout``, never
     ``time.sleep``, while the page is live.
 
-    In headless mode it also holds each service worker the page or any of its
-    iframes registers until its override is in place (Chromium's main-script
-    throttle through a second page session, and a script-fetch hold for one
-    a cross-site iframe registers), and opens one browser-level CDP session
-    per browser for the service- and shared-worker overrides. Shared workers
-    are held only when the driver runs under :func:`hardened_driver_env`;
-    otherwise one that reads its high-entropy client hints within its first
-    milliseconds can still see them empty.
+    It also holds each service worker the page or any of its iframes registers
+    until its override is in place (Chromium's main-script throttle through a
+    second page session, and a script-fetch hold for one a cross-site iframe
+    registers), and opens one browser-level CDP session per browser for the
+    service- and shared-worker overrides. Every shared worker in the browser
+    gets the first hardened page's override, so use one user agent per browser.
+    Shared workers are held only when the driver runs under
+    :func:`hardened_driver_env`; otherwise one that reads its high-entropy
+    client hints within its first milliseconds can still see them empty.
 
     Requires a full Chrome, and in headless mode the launch must carry
     ``hardened_launch_config(user_agent=...)``: service and shared workers read
@@ -4156,6 +4159,20 @@ def _current_document(document_responses: list, navigation_response):
     return document_responses[-1] if document_responses else navigation_response
 
 
+def _served_a_body(response) -> bool:
+    """Whether *response* says it had a body (``Content-Length``). One sent in
+    chunks does not say, and reading it can wait on a page that is gone."""
+    try:
+        # Not _response_headers, which leaves the wire's framing out.
+        length = str(response.headers.get("content-length", ""))
+    except Exception:
+        return False
+    # Sent twice alike it is joined with a comma, and is that length.
+    lengths = {part.strip() for part in length.split(",")}
+    one = lengths.pop() if len(lengths) == 1 else ""
+    return one.isdecimal() and one.strip("0") != ""
+
+
 def _same_page_url(a: str, b: str) -> bool:
     """The same scheme, host, port, path and query; the fragment ignored.
 
@@ -4285,6 +4302,9 @@ class BrowserSolver:
         self._egress_guard_proxy = egress_guard_proxy
         # Set by a session whose requests go direct (configure_direct).
         self._direct = False
+        # Whether the running Chrome was left to read the environment's proxy
+        # itself (Linux).
+        self._on_environment = False
         if executable_path is not None:
             executable_path = os.fspath(executable_path)
             if not executable_path:
@@ -4409,7 +4429,8 @@ class BrowserSolver:
         A session with no proxy (``resolve=`` takes none) has it launch with
         ``--no-proxy-server`` instead, on every platform, unless it has a
         proxy or an egress guard of its own. Lock-free, so a busy shared
-        solver does not hold up the session; no effect once launched."""
+        solver does not hold up the session; a browser already running on the
+        environment's proxy is relaunched for its next solve."""
 
         self._direct = True
 
@@ -4587,6 +4608,11 @@ class BrowserSolver:
             elif not self._browser.is_connected():
                 logger.debug("Browser disconnected, relaunching")
                 self._close_browser(preserve_identity=True)
+            elif self._direct and self._on_environment:
+                # preflight() started it before a session that goes direct
+                # came: its solve would leave from the proxy's address.
+                logger.debug("Relaunching Chrome without the environment's proxy")
+                self._close_browser(preserve_identity=True)
             elif (
                 webgl is not None
                 and webgl != self._browser_webgl
@@ -4629,6 +4655,9 @@ class BrowserSolver:
             self._proxy_server = _environment_browser_proxy()
             adopted = self._proxy_server is not None
         proxied = bool(self._proxy_server or self._egress_guard_proxy)
+        on_environment = (
+            linux and not proxied and not self._direct and _environment_names_a_proxy()
+        )
         if linux and self._linux_gpu is None:
             self._linux_gpu = _linux_gpu_available()
 
@@ -4673,11 +4702,7 @@ class BrowserSolver:
                         # wreq does, so it is left to them, unless the
                         # session it serves goes direct (configure_direct):
                         # a resolve= session's wreq takes no proxy.
-                        direct=not proxied
-                        and (
-                            self._direct
-                            or not (linux and _environment_names_a_proxy())
-                        ),
+                        direct=not proxied and not on_environment,
                         user_agent=self._browser_ua if self._headless else None,
                         viewport=self._solver_viewport(),
                         gpu=self._linux_gpu,
@@ -4686,6 +4711,7 @@ class BrowserSolver:
                     deadline,
                 )
                 self._browser_webgl = webgl is not False
+                self._on_environment = on_environment
 
             launch()
             if linux and self._linux_gpu:
@@ -7620,7 +7646,14 @@ class BrowserSolver:
                     # returned it as a 200 page at chrome-error://chromewebdata/
                     # (or, under a small cap, as too large) when the navigation
                     # failed at the network (loopback, 2026-12-10).
-                    if final_response is None or status < 400:
+                    # So is an HTTP error's own page that went on to another
+                    # URL which failed: Chrome shows its page in place of an
+                    # HTTP error only when that had no body.
+                    if (
+                        final_response is None
+                        or status < 400
+                        or _served_a_body(final_response)
+                    ):
                         logger.warning(
                             "Render got no document for %s (browser error page)",
                             _url_for_log(url),

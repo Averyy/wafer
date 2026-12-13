@@ -1135,6 +1135,27 @@ class TestResolveRedirectURL:
         )
         assert result == "https://other.com/new"
 
+    @pytest.mark.parametrize(
+        "base, location, expected",
+        [
+            # Requested as /a/, beside which "next" is /a/next.
+            ("https://e.com/a/b/..", "next", "https://e.com/a/next"),
+            ("https://e.com/a/b/%2e%2e", "next", "https://e.com/a/next"),
+            # A path that begins with "//" names no host, and keeps it.
+            ("https://e.com//o.com/./x", "/next", "https://e.com/next"),
+            ("https://e.com//o.com/./x", "next", "https://e.com//o.com/next"),
+            ("https://e.com", "next?a=1#b", "https://e.com/next?a=1#b"),
+            # Nothing else is respelled: Firefox requests "|" as it is.
+            ("https://e.com/a|b/./c", "next", "https://e.com/a|b/next"),
+        ],
+    )
+    def test_dot_segments_of_the_request_are_resolved_first(
+        self, base, location, expected
+    ):
+        from wafer._base import BaseSession
+
+        assert BaseSession._resolve_redirect_url(base, location) == expected
+
     def test_protocol_relative_url(self):
         from wafer._base import BaseSession
 

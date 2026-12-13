@@ -247,8 +247,10 @@ async def test_a_redirect_to_ebays_splashui_is_a_challenge_at_the_url_it_answere
     assert error.browser_outcome == "cleared"
     assert [kwargs["url"] for kwargs in solver.solve_kwargs] == [url]
     requested = [sent for _, sent, *_ in client.request_log]
-    assert len(requested) >= 2
-    assert set(requested) == {url}
+    assert requested.count(url) >= 2
+    # The splash page is read for its puzzle (tests/test_ebay_splash.py); this
+    # redirect's has none, so the browser is asked.
+    assert set(requested) - {_SPLASH_URL} == {url}
 
 
 @pytest.mark.parametrize("make_session", [make_sync_session, make_async_session])
@@ -655,6 +657,28 @@ def test_a_click_that_takes_ebays_page_on_is_the_pass(navigates, expected):
     ):
         result = _ebay.wait_for_ebay_captcha(solver, page, 30_000, documents)
     assert result is expected
+
+
+def test_a_checkbox_shown_as_the_time_runs_out_is_not_clicked():
+    # Reading the page takes 2 to 4 s before the click: with less than that
+    # left the solve went on past its deadline.
+    clock = _Clock()
+    checkbox = MagicMock(url=_HCAPTCHA_CHECKBOX)
+    checkbox.locator.return_value.bounding_box.return_value = {
+        "x": 10.0, "y": 10.0, "width": 24.0, "height": 24.0
+    }
+    page = MagicMock(frames=[checkbox])
+    solver = MagicMock()
+    solver._replay_browse_chunk.side_effect = (
+        lambda page, state, seconds: clock.advance(seconds)
+    )
+    with (
+        patch.object(_hcaptcha, "time", SimpleNamespace(monotonic=clock.monotonic)),
+        patch.object(_hcaptcha, "idle", clock.advance),
+    ):
+        assert _hcaptcha.wait_for_hcaptcha(solver, page, 1_500) is False
+    page.mouse.click.assert_not_called()
+    assert clock.now <= 1.5
 
 
 def test_a_widget_shown_as_the_budget_runs_out_is_not_started():

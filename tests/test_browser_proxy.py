@@ -227,6 +227,24 @@ def test_a_direct_sessions_solver_launches_direct(platform, monkeypatch):
         solver.close()
 
 
+def test_a_browser_started_on_the_environments_proxy_is_replaced(monkeypatch):
+    # preflight() starts Linux Chrome before any session: it read the variable
+    # itself, and a resolve= session that came later, whose requests go
+    # direct, had its solves leave from the proxy's address.
+    from wafer import SyncSession
+
+    _clear_proxy_environment(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:32123")
+    monkeypatch.setattr("wafer.browser._solver.sys.platform", "linux")
+    solver = BrowserSolver(headless=False, executable_path="/opt/chrome")
+    try:
+        assert "--no-proxy-server" not in _launch_kwargs(solver)["args"]
+        SyncSession(resolve={"a.test": ["127.0.0.1"]}, browser_solver=solver)
+        assert "--no-proxy-server" in _launch_kwargs(solver)["args"]
+    finally:
+        solver.close()
+
+
 def test_a_direct_session_never_renders_through_a_proxy_set_since(monkeypatch):
     # A shared solver: a resolve= session marks it direct, then a session
     # under HTTPS_PROXY puts it on that proxy before it launches. The first

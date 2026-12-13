@@ -1161,14 +1161,28 @@ class TestHardenPage:
         harden_page(page, headless=True)
         page.evaluate.assert_not_called()
 
-    def test_headed_page_gets_no_window_patch_and_no_shared_worker_session(self):
+    def test_headed_page_gets_no_window_patch(self):
         cdp = _page_cdp()
-        browser = MagicMock(spec=["new_browser_cdp_session"])
-        page = _page(cdp, browser=browser)
-        harden_page(page, headless=False)
+        harden_page(_page(cdp), headless=False)
         assert "Page.addScriptToEvaluateOnNewDocument" not in cdp.methods()
         assert "Emulation.setUserAgentOverride" in cdp.methods()
-        browser.new_browser_cdp_session.assert_not_called()
+
+    def test_a_headed_pages_shared_workers_get_its_identity(self):
+        # Chrome for Testing in a container is headed, and presented as Google
+        # Chrome. Its shared workers still called themselves Chromium, and
+        # Akamai's script on www.ebay.com asks both (2026-12-12).
+        cdp = _page_cdp()
+        workers = FakeCDP({"Target.attachToTarget": {"sessionId": "nf"}})
+        browser = MagicMock(spec=["new_browser_cdp_session"])
+        browser.new_browser_cdp_session.return_value = workers
+        harden_page(_page(cdp, browser=browser), headless=False)
+        workers.emit("Target.attachedToTarget", _attached("flat", "shared_worker"))
+        page_identity = dict(cdp.sent)["Emulation.setUserAgentOverride"]
+        assert [
+            m["params"]
+            for _, m in _delivered(workers)
+            if m["method"] == "Emulation.setUserAgentOverride"
+        ] == [page_identity]
 
     def test_viewport_falls_back_to_the_measured_window(self, monkeypatch):
         monkeypatch.setattr(sys, "platform", "darwin")

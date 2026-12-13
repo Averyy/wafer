@@ -102,7 +102,30 @@ _SPACED_RE = re.compile(r"\s|\\[nrtfv]|\\u0020|\\x20")
 
 # The code right before a string literal assigns it to a property named src
 # (``script.src = '/x.js'``), matched on the syntax that precedes the literal.
-_SRC_ASSIGNMENT_RE = re.compile(r"\.\s*src\s*=\Z")
+_SRC_ASSIGNMENT_RE = re.compile(r"\.\s*src\s*=\s*\Z")
+
+
+# A numeric character reference of more than 4300 decimal digits makes
+# html.unescape raise (Python's int-string limit). One past U+10FFFF is U+FFFD
+# to a browser, so long ones become that first; leading zeros alone are
+# dropped, keeping the character.
+LONG_CHARREF_RE = re.compile(r"&#(?:[xX]([0-9A-Fa-f]{7,})|([0-9]{8,}));?")
+
+
+def short_charref(match: re.Match) -> str:
+    hexa, decimal = match.groups()
+    digits = (hexa if hexa is not None else decimal).lstrip("0") or "0"
+    if len(digits) > (6 if hexa is not None else 7):
+        return "&#65533;"
+    return ("&#x" if hexa is not None else "&#") + digits + ";"
+
+
+def decoded(text: str) -> str:
+    """*text*, from an attribute, with its character references decoded as a
+    browser decodes them."""
+    if "&" not in text:
+        return text
+    return html.unescape(LONG_CHARREF_RE.sub(short_charref, text))
 
 
 def script_runs(attributes: str) -> bool:
@@ -110,7 +133,7 @@ def script_runs(attributes: str) -> bool:
     (or by the page's own script loader, for a deferred type)."""
     # A browser decodes character references in attribute values
     # (type="text&#47;javascript" runs).
-    found = _TYPE_ATTR_RE.search(html.unescape(attributes))
+    found = _TYPE_ATTR_RE.search(decoded(attributes))
     if found is None:
         return True
     value = next(g for g in found.groups() if g is not None)
@@ -200,7 +223,11 @@ def code_without_quoted_text(
             quoted_spans.append((start, pos))
         if closer is not None:
             value = token[1:-1] if match.group(closer) is not None else token[1:]
-            if src_values is not None and _SRC_ASSIGNMENT_RE.search(prev):
+            if src_values is not None and (
+                _SRC_ASSIGNMENT_RE.search(prev)
+                # prev holds the last 16 characters: spaces can fill them.
+                or _SRC_ASSIGNMENT_RE.search(code, max(0, start - 200), start)
+            ):
                 src_values.append(value)
             if all_strings or _SPACED_RE.search(value):
                 out.append(first * 2)
@@ -329,7 +356,7 @@ def _attribute_values(body: str, name: str) -> tuple[str, ...]:
                 values = attribute.group(2, 3, 4)
                 value = next((v for v in values if v is not None), "")
         if value is not None and not tag.group(1):
-            found.append(value)
+            found.append(decoded(value))
     return tuple(found)
 
 
@@ -337,6 +364,13 @@ def element_ids(body: str) -> set[str]:
     """The id of each element the page's own start tags create, lowercased
     (see ``_attribute_values``)."""
     return set(_attribute_values(body, "id"))
+
+
+def script_source(attributes: str) -> str:
+    """The URL a <script> with these *attributes* loads, lowercased, "" for
+    none (see ``_attribute_values``)."""
+    values = _attribute_values(f"<script {attributes}>", "src")
+    return values[0].strip() if values else ""
 
 
 def element_classes(body: str) -> set[str]:
@@ -361,8 +395,10 @@ _LOADING_TAG_RE = re.compile(
 _SRC_ATTR_RE = re.compile(r"""\ssrc\s*=\s*["']?([^"'\s>]+)""")
 _DATA_ATTR_RE = re.compile(r"""\sdata\s*=\s*["']?([^"'\s>]+)""")
 _HREF_ATTR_RE = re.compile(r"""\shref\s*=\s*["']?([^"'\s>]+)""")
+# Possessive, as the value may begin with the same spaces: taken both ways, a
+# link of 8,000 spaces took a third of a second.
 _REL_LOADS_RE = re.compile(
-    r"""\srel\s*=\s*["']?[^"'>]*\b(?:stylesheet|preload|modulepreload)\b"""
+    r"""\srel\s*+=\s*+["']?[^"'>]*\b(?:stylesheet|preload|modulepreload)\b"""
 )
 
 

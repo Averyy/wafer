@@ -716,15 +716,16 @@ class TestSaveFromHeaders:
         loaded = cache.load("example.com")
         assert loaded[0]["raw"] == raw.decode()
 
-    def test_preserves_url(self, tmp_path):
+    def test_keeps_the_urls_origin_and_path_alone(self, tmp_path):
+        # The rest can be the caller's secrets, and the file is shared.
         cache = CookieCache(cache_dir=str(tmp_path))
         cache.save_from_headers(
             "e.com",
             [b"a=1; Max-Age=3600; Path=/"],
-            "https://e.com/path?q=1",
+            "https://me:secret@e.com/path?token=secret#secret",
         )
         loaded = cache.load("e.com")
-        assert loaded[0]["url"] == "https://e.com/path?q=1"
+        assert loaded[0]["url"] == "https://e.com/path"
 
     def test_with_max_age(self, tmp_path):
         cache = CookieCache(cache_dir=str(tmp_path))

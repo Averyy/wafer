@@ -4,6 +4,86 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.2 - 2026-12-12
+
+### Added
+
+- eBay's "Pardon Our Interruption" page (`/splashui/challenge`) is answered
+  without a browser: wafer solves the Argon2id puzzle it names and posts the
+  answers, then resends your request. The browser solver is used only if that
+  fails. Needs `cryptography` 44 or newer, now the minimum.
+
+### Changed
+
+- When Akamai turns an identity away before any page runs (a 403 or 429 that
+  sets `bm_so` or `bm_s`, not its behavioral page), the first rotation goes to
+  Safari instead of a fresh session of the identity just refused. wafer's Safari
+  says macOS on every host, and eBay refuses browsers that say Linux. Firefox
+  and the rest of the ladder follow as before. A session or request with its own
+  `User-Agent` keeps the old order.
+- With `cache_dir`, the next session is the same visitor: Akamai's own cookies
+  from a page read that way, and what eBay sets for a right answer to its
+  splash, are kept once the page answers. Where Safari earned them, a session
+  whose first request goes to that host sends it as Safari, not as the identity
+  that was refused, unless it was told who to be (`profile=`, `emulation=`,
+  `fingerprint_pool=`, a `User-Agent`).
+
+### Fixed
+
+- A headed Chrome for Testing or Chromium, the usual browser in a container, is
+  presented as Google Chrome in its shared and service workers too. They went on
+  naming Chromium, and Akamai's script on eBay asks the page and a shared
+  worker. Headless was already consistent.
+- Akamai's script refusal of a session that already has its cookies (only `bm_s`
+  set) is `akamai`. It read as `generic_js`, whose wait never reloads the page.
+- A browser solve of that refusal reloads once the page's script has finished
+  posting, not one second after its first post, and gives up sooner when the
+  reload is refused.
+- A cookie whose name only ends in a challenge cookie's (`shop_bm_s` for `bm_s`)
+  no longer counts as that cookie.
+- A request for eBay's splash URL itself went on to the page its `ru=` names
+  with a host that `urllib.parse` reads as eBay's and wreq as another's, past
+  `resolve=` pins. Such a URL is no longer followed.
+- A HEAD that eBay sends to its splash is answered for the page that was asked
+  for, not with the splash's own 200.
+- The password, query and fragment of a request's URL are no longer written to
+  `cache_dir` beside the cookies of a solve, and go from existing files when
+  they are next written.
+- A POST that the site took and answered with a redirect was sent a second time
+  when the page after it met Radware's captcha. Only that page is asked for
+  again now. Where Radware stood in front of the POST itself, the replay keeps a
+  `multipart=` upload, which it had lost.
+- A page with a numeric character reference of thousands of digits in a script's
+  attributes made `get()` raise `ValueError`, and one with a long run of spaces
+  in a `<link rel=` could hold a request, and an async session's event loop, for
+  seconds.
+- eBay's captcha page inside a text or JSON resource is content, not a challenge.
+- A challenge whose markup writes a class name's space as a character reference,
+  or puts a run of spaces before the `=` that loads Fastly's script, is found.
+- A browser that had failed to load the page was taken to have cleared Fastly's
+  challenge.
+- On Linux a browser that `preflight()` started on the environment's proxy went on
+  serving a `resolve=` session, whose requests go direct. It is restarted without
+  the proxy.
+- A proxy URL with a `?` or `#` right after its host (`http://a:80?x=@b:81`) is
+  refused: wreq read one proxy and the other transports another, which was sent
+  the password. One in an environment variable stops requests, as any value wafer
+  cannot read.
+- The error for a host a `resolve=` session refuses no longer shows a password
+  from the URL.
+- A HEAD is no longer the next request's Referer.
+- `body=memoryview(...)` is written by the native-TLS and browser transports as
+  wreq writes it.
+- A captcha checkbox that shows as a solve's time runs out is no longer clicked
+  past the deadline.
+- `render()` no longer returns an HTTP error with an empty body for a page that
+  went on to a URL which failed at the network.
+- A relative redirect from a URL with dot segments (`/a/b/..`) is resolved
+  against the path that was requested (`/a/`).
+- A certificate issuer behind a proxy wafer cannot use is no longer a verdict on
+  the origin for the whole session, and an issuer's redirect to a host with a
+  proxy of its own is refused without looking it up.
+
 ## 0.8.1 - 2026-12-12
 
 ### Changed

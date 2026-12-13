@@ -120,8 +120,12 @@ Where each came from, and what fixes it:
   The live suite, with a `blob:` shared worker asserted strictly, passed 10
   runs in 10. BrowserSolver starts its driver this way; callers driving their
   own Playwright wrap their start in it. Without a wafer session nobody
-  pauses a shared worker, so headed browsers and unhardened pages run them at
-  once. `TestHardenedDriverEnv` runs the installed driver's own
+  pauses a shared worker, so headed Google Chrome, which gets no override, and
+  unhardened pages run them at once. A headed Chrome for Testing or Chromium
+  does get one, and its shared and service workers are held for it as
+  headless ones are. Until 2026-12-12 they were not: the page said Google
+  Chrome and the worker Chromium, in every container, and Akamai's script on
+  www.ebay.com asks both. `TestHardenedDriverEnv` runs the installed driver's own
   `crConnection.js` under the preload, so a Patchright upgrade that moves what
   it patches fails there rather than silently restoring the race. Dropping
   `--user-agent` instead would give full high-entropy hints natively (0 of
@@ -333,8 +337,10 @@ Constraints the design carries:
   (`osascript` fails) a default 1512x982 MacBook Pro is used. Only the main
   display is described, so a Mac with a second display reports
   `screen.isExtended` false where headed Chrome reports true.
-- **Shared workers get the first page's override.** One browser session
-  serves the whole browser, and its fetch hold covers every page in it.
+- **Shared workers get the first page's override**, headed Chromium and Chrome
+  for Testing included. One browser session serves the whole browser, and its
+  fetch hold covers every page in it, so a browser that `harden_page` is used
+  on should present one user agent in all its contexts.
 - **The headless solver launches Chrome twice on first start**, once to read
   the UA and once with it; an idle relaunch reuses the UA it already has. Both
   launches share the solve deadline. The first launch gets no network

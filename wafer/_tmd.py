@@ -11,7 +11,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from wafer._markup import JS_SCRIPT_TYPES
+from wafer._markup import JS_SCRIPT_TYPES, LONG_CHARREF_RE, short_charref
 
 PUNISH_PATH = "/_____tmd_____/punish"
 _MARK = "_____tmd_____"
@@ -384,20 +384,6 @@ _TAGS = _RAW_TAGS | _FOREIGN_TAGS | _LOAD_ATTRS.keys() | {
 }
 _METADATA_ATTRS = ("name", "property", "itemprop")
 
-# A numeric character reference of more than 4300 decimal digits makes
-# html.unescape raise (Python's int-string limit), which would end the parse.
-# One past U+10FFFF is U+FFFD to a browser, so long ones become that first;
-# leading zeros alone are dropped, keeping the character.
-_LONG_CHARREF_RE = re.compile(r"&#(?:[xX]([0-9A-Fa-f]{7,})|([0-9]{8,}));?")
-
-
-def _short_charref(match: re.Match) -> str:
-    hexa, decimal = match.groups()
-    digits = (hexa if hexa is not None else decimal).lstrip("0") or "0"
-    if len(digits) > (6 if hexa is not None else 7):
-        return "&#65533;"
-    return ("&#x" if hexa is not None else "&#") + digits + ";"
-
 
 class _Found(Exception):
     """Stops the parse: the target is known."""
@@ -649,7 +635,7 @@ def find_tmd_punish_target(body: str) -> str | None:
     if _PUNISH_TAIL not in head:
         return None
     if "&#" in head:
-        head = _LONG_CHARREF_RE.sub(_short_charref, head)
+        head = LONG_CHARREF_RE.sub(short_charref, head)
     parser = _PunishDocument()
     try:
         parser.feed(head)

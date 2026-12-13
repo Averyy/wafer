@@ -536,6 +536,15 @@ a fresh TLS session, same family (empty jar; clears the domain's `cache_dir`
 cookies unless the session is aligned to a preflighted browser), (2) Firefox,
 (3) Safari, (4) Edge, (5) older Chrome versions, newest first. The default
 `max_rotations=2` reaches Firefox; the whole ladder needs `max_rotations>=4`.
+When Akamai refuses the identity itself (403/429 setting `bm_so` or `bm_s`, not
+its behavioral page), rotation 1 is Safari instead, and the domain's
+`cache_dir` cookies are cleared: wafer's Safari says macOS on every host, and
+some sites (eBay) refuse any browser that says Linux. With `cache_dir`, a later
+session whose first request goes to that host sends it as Safari with the
+cookies it earned, unless the session was given `profile=`, `emulation=`,
+`fingerprint_pool=` or a `User-Agent`, or the request its own `User-Agent` (which
+also keeps the ladder's usual order). Keep `cache_dir` for such sites: without
+it every session is a new visitor.
 Session `headers=` ride every rung (on Safari over Safari's own, which fill
 in the rest). A session starting on another family skips its own. `SAFARI`,
 `IOS_SAFARI` and `DART` rotate to a fresh TLS session and empty jar, same
@@ -567,8 +576,10 @@ one-time tokens or any non-idempotent call, use
   `max_rotations=0` returns) the challenge with `browser_outcome="failed"`.
 - **SyncSession** is not thread-safe: one per thread. Module-level functions
   are thread-safe.
-- **`cache_dir`** persists only solver cookies (browser and inline), not
-  ordinary `Set-Cookie`. A solve inside `get()` writes them once the retry
+- **`cache_dir`** persists only solver cookies (browser and inline) and the
+  WAF's own from a page that answers as Safari after Akamai refused the
+  session's identity, or after eBay's splash; never a page's other
+  `Set-Cookie`, nor the password or query of a URL. A solve inside `get()` writes them once the retry
   shows they were not rejected; passthroughs, `browser_prime()` and
   `browser_solve_challenge()` write at once. Safe across threads; processes
   may lose concurrent updates to one domain. Files are `0o600`, a created
@@ -667,7 +678,7 @@ browser; **browser** = needs a `BrowserSolver`.
                             Google may answer with its /sorry reCAPTCHA
 "brave"            browser  Brave Search proof of work
 "vercel"           browser  generic JS wait
-"generic_js"       browser  generic JS wait
+"generic_js"       browser  generic JS wait (eBay's splash is inline first)
 "geetest"          browser  GeeTest v4 slide
 "hcaptcha"         browser  checkbox only; image rounds not solved
 "recaptcha"        browser  v2 checkbox and image grid (v3: mint a token)
@@ -678,9 +689,11 @@ browser; **browser** = needs a `BrowserSolver`.
 "arkose"           not solved; handle it yourself
 ```
 
-- eBay's splash (`/splashui/challenge`, `generic_js`) reached by a GET's
-  redirect, and a 3xx to it or to the captcha under `follow_redirects=False`:
-  the solve, retry and error use your URL. A GET of the splash URL itself goes
+- eBay's splash (`/splashui/challenge`, `generic_js`) is answered inline for a
+  GET or HEAD (a hash puzzle; counts in `resp.inline_solves`), by
+  the browser only if that fails. Reached by a GET's redirect, and a 3xx to it
+  or to the captcha under `follow_redirects=False`: the solve, retry and error
+  use your URL. A GET of the splash URL itself goes
   on to the same-origin URL its `ru=` names.
 - Amazon's 503 "Something went wrong" page on a GET is no challenge type:
   wafer visits the marketplace homepage once (usually an AWS WAF challenge, so

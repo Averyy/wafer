@@ -496,14 +496,17 @@ def test_a_session_keeps_the_route_it_was_built_with(servers, monkeypatch, kind)
     assert [tag for tag, _ in seen] == ["ORIGIN"]
 
 
+@pytest.mark.parametrize("between", ["\\@", "?x=@"], ids=["backslash", "query"])
 @pytest.mark.parametrize("where", ["session", "request", "environment"])
-def test_a_proxy_two_parsers_read_apart_is_refused(servers, monkeypatch, where):
+def test_a_proxy_two_parsers_read_apart_is_refused(
+    servers, monkeypatch, where, between
+):
     # wreq (a WHATWG parser) reads this as PROXY; urllib.parse, which native
     # TLS, the AIA chase, Opera Mini and the browser's launch options read a
     # proxy with, as PROXY2: one session dialed both (2026-12-11).
     ports, seen = servers
     _clear_proxy_env(monkeypatch)
-    proxy = f"http://127.0.0.1:{ports['PROXY']}\\@127.0.0.1:{ports['PROXY2']}"
+    proxy = f"http://127.0.0.1:{ports['PROXY']}{between}127.0.0.1:{ports['PROXY2']}"
     url = f"http://a.test:{ports['ORIGIN']}/"
     seen.clear()
     if where == "session":

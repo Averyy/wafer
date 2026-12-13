@@ -20,11 +20,90 @@ vet.
 
 | Page | Bundle | `challenge_type` | Browser handling |
 |---|---|---|---|
-| `/splashui/challenge`, "Pardon Our Interruption" | `/rs/c/challenge-` | `generic_js` | generic wait; its script answers and returns to the original URL by itself (below) |
+| `/splashui/challenge`, "Pardon Our Interruption" | `/rs/c/challenge-` | `generic_js` | answered without a browser (below); if that fails, generic wait: its script answers and returns to the original URL by itself |
 | `/splashui/captcha`, "Security Measure" | `/rs/c/captcha-` | `ebay_captcha` | `wait_for_ebay_captcha` (`wafer/browser/_ebay.py`) |
 
 The splash challenge's route through Akamai's refusal is in
 `docs/ref-akamai.md`.
+
+## Reading eBay without a browser
+
+Two things stand in front of a cold request to www.ebay.com, www.ebay.ca and
+www.ebay.co.uk, and wafer can pass both over plain HTTP:
+
+1. **Akamai refuses any browser that says Linux** (403 "Error Page"), before any
+   page runs. wafer's first rotation after it is Safari, which says macOS on
+   every host (`akamai_turned_away`, `_advance_rotation(turned_away=True)`; the
+   measurements are in `docs/ref-akamai.md`).
+2. **The splash**, when eBay asks for it, is a puzzle wafer answers itself.
+
+From Linux on 2026-12-12 (UTC), `follow_redirects=False`, `max_rotations=2`. The
+VM runs on the Mac with its own kernel and network stack (arm64); the image is
+fetchaller's, linux/amd64, with a preflighted browser attached. No read that
+succeeded used a browser:
+
+| When | Where | Reads | Result |
+|---|---|---|---|
+| 17:24 to 18:18 | VM, a new visitor each time | 20: searches on ebay.com, .ca, .co.uk and .de, an item, a category, the home page | 20 of 20, 1.7 to 12.9 s |
+| 18:24 to 18:33 | image, new visitors | 3 searches | 0 of 3; at 18:33 Chrome, Safari, Firefox and the browser were refused in turn |
+| 18:34 | VM, a new visitor | 1 search | refused: Safari was let in and the splash answered, but not the request after it |
+| 19:40 | image, a new visitor | the search that had failed | 200, 4.9 s |
+| 20:00 | VM, a new visitor | 1 search | 200, 4.6 s |
+| 20:33 to 22:10 | the same two, back with their cookies, 15 to 32 minutes apart | 6 searches | 6 of 6, 1.1 to 2.1 s: no refusal and no splash |
+| 22:34 to 23:10 | VM, the reviewed code: two new visitors, each back once | 4 searches | 4 of 4: 4.9 and 5.7 s new, 1.3 and 1.5 s back |
+| 00:53 to 03:05 (12-13) | fetchaller's server image with 0.8.2: one new visitor, back three times, a server start each | 4 searches | 4 of 4: 5.2 s new, 2.8 to 10.1 s back |
+
+So Safari gets in from Linux, but not always. The refusals came after about 25
+new visitors from one address in an hour and were gone after an hour without
+any. That fits a limit on new visitors per address, which has not been tested on
+its own. It is why a session with a `cache_dir` whose first request goes to eBay
+comes back as the visitor eBay already knows: Safari, with the cookies it earned
+(`_returns_as_safari`).
+
+Which cookies those are, from recorded visits: the 307 to the splash sets
+`__uzma` to `__uzmf`, `bm_s` and `bm_so`; the splash page and the answer each
+set `dp1`, `nonsession`, `s`, `ds2` and `ebay`, and the answer `chlgref`; the
+results page sets them again, with `ns1`. After a day only `dp1`, `nonsession`,
+`ns1` and the first two groups are left. The runs above kept all of them. Since
+the review of the same day wafer keeps the first two groups and `chlgref` alone
+(`is_edge_cookie`): the others are the site's, and hold a login for a visitor
+who is signed in. They are written only when a page answers, as a visitor eBay
+turns away after its answer would otherwise follow every session that shares the
+directory.
+
+A sold-listings search still ends at eBay's sign-in (below).
+
+### The puzzle
+
+Read from the page and its bundle `/rs/c/challenge-3Oav2Vzb.js`, and checked
+against the 30 answers Chrome 159 posted on 2026-12-12 (30 of 30 valid). It is
+the same in the page of 2026-11-03.
+
+- Hidden inputs: `_cdetail` (JSON), `_crefId` (a signed copy of the same
+  parameters), `_iid`, `_appName`, `_p`, `_chlghost`, and `form#destForm`, whose
+  action is the URL to go back to.
+- `_cdetail.details`: `p2` passes, `p13` memory in KiB, `p12` lanes, `p7` hash
+  length, `p9` salt (base64), `p6` input length, `p15` how many answers, `p11`
+  the target, base64 without padding. Seen: 2 passes, 1024 KiB, 1 lane, 32
+  bytes, 32 bytes, 30 answers, and `"30"`, the one byte `0xDF`.
+- An answer is an input (random bytes ending in a 4-byte big-endian counter)
+  whose Argon2id hash, over the target's length, is not above the target: 7 in 8
+  are right. About 34 hashes at 2.3 ms each.
+- The script posts JSON to `<_chlghost>/splashui/challengesvc/answer` with
+  jQuery's `$.ajax` headers: `iid`, `appName`, `referenceId` (`_crefId`), `pvt`
+  and `crt` (the page's and the answer's time in ms), `encodedAnswers`
+  (`encodeURIComponent` of the base64 inputs joined with commas), `p` and `ru`.
+  The reply is `{}` with `chlgref` and eBay's session cookies, and the original
+  URL then answers.
+
+Nothing in the answer describes the browser. `parse_ebay_splash` and
+`solve_ebay_splash` (`wafer/_solvers.py`) bound what the page may ask for (16 MiB
+a hash, 4 passes, 100 answers, 10 s) and leave a form that is not a GET to the
+browser. The answers go to the fixed path on the origin the page came from, with
+the credentials the redirect chain still carried there: neither the page's
+`_chlghost` nor a Location beside the page can name another place. The
+answer is sent 0.8 s after the page, as Chrome's was. Argon2id needs
+`cryptography` 44.
 
 ## The splash page
 
@@ -35,7 +114,7 @@ Chrome 159.0.8154.59), with searches for `raspberry pi 5`, with and without
 - A cold wreq GET of either search answered 307 to
   `/splashui/challenge?ap=1&appName=orch&ru=<the search>&iid=...`, and that URL
   answered the splash (200).
-- The splash URL answers its page to every client. A wreq GET of it carrying
+- The splash URL answers its page to every client that has not answered it. A wreq GET of it carrying
   all 20 cookies a browser had just earned there (same names, domains and
   paths) got the splash again, and so did the browser loading it with the
   session's cookies. Its script takes the browser to `ru` about a second after

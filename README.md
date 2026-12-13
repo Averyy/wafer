@@ -314,12 +314,13 @@ Wafer identifies 28 WAF challenge/block types from status, headers, and body, an
 | hCaptcha | `hcaptcha.com` script, `h-captcha` div | browser |
 | reCAPTCHA | `google.com/recaptcha` script, `g-recaptcha` div | browser for v2 (checkbox + grid); v3 score tokens are minted browser-free via [`session.mint_recaptcha_v3()`](#recaptcha-v3-token-minting) |
 | eBay captcha (`ebay_captcha`) | eBay's `/splashui/captcha` page (200), redirected to or requested directly: the splashui logger in a script the page runs, and its `/rs/c/captcha-` bundle loaded; a same-site 3xx to it (`follow_redirects=False`) | browser: the hCaptcha checkbox or reCAPTCHA v2 it shows ([details](docs/ref-ebay.md)); one solve per request, then no rotation or browser re-read |
+| eBay splash (`generic_js`) | eBay's `/splashui/challenge` page ("Pardon Our Interruption", 200): the splashui logger and its `/rs/c/challenge-` bundle; a same-site 3xx to it (`follow_redirects=False`) | inline (Argon2id puzzle, answers posted back), else browser ([details](docs/ref-ebay.md)) |
 | Vercel | Vercel bot protection challenge | browser (generic JS wait) |
 | Generic JS | Unclassified JavaScript challenges | browser (generic JS wait) |
 | Cloudflare WAF block | Error 1020 / IP-ban page: `cf.errors.css` loaded, `challenge-platform` absent | **terminal** -raises `RequestBlocked` at once, no retry or rotation |
 
 When a challenge is detected, wafer escalates automatically:
-1. Inline solving/warm-up (ACW, PoW, cookie gate, Amazon, Reddit, Radware, and the first TMD warm-up)
+1. Inline solving/warm-up (ACW, PoW, cookie gate, Amazon, Reddit, Radware, eBay's splash, and the first TMD warm-up)
 2. For Imperva, a native OpenSSL transport that TLS-fingerprinting sites free-pass (no browser - see [Imperva bypass](#imperva--incapsula-no-browser-bypass))
 3. For a JS-only challenge (Cloudflare, DataDome, Kasada, AWS WAF, Fastly, Discourse, TMD, Vercel, generic JS, hCaptcha, reCAPTCHA, eBay's captcha, SearchGuard, `akamai_denied`, Brave), the browser solver at once if configured, then rotation if it did not clear the request (some types raise instead; see `llms.txt`). Without a browser solver it raises at once. Imperva (`reese84` under heavy load included) goes to the browser here too, once its native transport has failed
 4. Other challenges: cross-family fingerprint rotation (fresh current family -> Firefox -> Safari -> Edge), then the browser solver once rotations run out (except Reddit, which has its own browser cookie recovery)
@@ -372,6 +373,7 @@ session = SyncSession(cache_dir=None)                     # in-memory only (defa
 ```
 
 - Per-domain JSON files with thread-safe atomic writes, TTL expiry (`Expires` / `Max-Age`) and LRU eviction (max 50 entries per domain by default)
+- A page's ordinary cookies are never cached. The WAF's own are, when the page answers as Safari after Akamai refused the session's identity, or after eBay's splash, so that the next session comes back as the same visitor
 - Solver cookies are cached only once accepted: a solve's cookies are dropped when its retry is still challenged, and a render that ends on a WAF challenge keeps none, so a rejected solve never poisons other sessions sharing the directory
 
 ## Rate Limiting
@@ -405,6 +407,8 @@ Each family switch also swaps the HTTP header envelope (Accept, Accept-Language,
 3. **Safari** (rotation 3) -wafer's Safari 26.6.2 identity. A session's own `headers=` go over Safari's headers there.
 4. **Edge** (rotation 4) -`Emulation.Edge148`: Chromium TLS, "Microsoft Edge" brand.
 5. **Chrome version cycling** (rotation 5+) -returns to the newest Chrome, then steps to each older version in turn (154, 153, 152, ...).
+
+When Akamai turns the identity itself away (a 403 or 429 that sets `bm_so` or `bm_s`, not its behavioral page), rotation 1 goes straight to Safari. wafer's Safari says macOS on every host, and some sites refuse any browser that says Linux ([eBay](docs/ref-ebay.md)). With `cache_dir`, a later session whose first request goes to that host sends it as Safari, with the cookies it earned.
 
 The default `max_rotations=2` gives one cross-family jump (fresh Chrome session, then Firefox) before wafer raises; the full ladder needs `max_rotations>=4` (version cycling `>=5`). A session started on a non-Chrome `emulation=` skips its own starting family; `profile=` identities (Safari/iOS Safari/Dart/Opera Mini) are not forced into the ladder. A fingerprint pinned after earning browser-bound challenge state does not rotate (Reddit browser recovery and challenge-absent Cloudflare passthrough do not pin). A session created with a preflighted `browser_solver` starts on the browser's UA and client hints but still climbs the ladder (on a site that refuses Chrome and serves Firefox, that is what gets the page); with your own `User-Agent` in `headers=` the identity is yours and is kept.
 
@@ -654,7 +658,7 @@ Things that silently undo it:
 - **A `viewport=` on a headless macOS context.** It replaces the display with the viewport, so `harden_page` falls back to a plausible but not native window geometry (fixed from the viewport when it runs), and a `device_scale_factor` other than the display's leaves the top document disagreeing with its iframes (`harden_page` warns).
 - **`Page.evaluate` to patch or read page state.** Patchright evaluates in an isolated world the page cannot see, and Playwright flags every evaluation as a user gesture.
 
-With the sync API, wait with `page.wait_for_timeout`, not `time.sleep`: new iframes and workers are held paused until your thread's next Playwright call (in headless mode, so are worker scripts and `<object>` loads). `hardened_driver_env()` should wrap only the Playwright start; it lets `harden_page` decide when new shared workers and popups start, so each gets its full client hints (without it, headless ones can read them empty), and it sets the process-wide `NODE_OPTIONS` and `WAFER_UA_PARAMS` for the block. Popups are hardened as they appear; pages you create with `new_page()` need their own `harden_page` call.
+With the sync API, wait with `page.wait_for_timeout`, not `time.sleep`: new iframes and workers are held paused until your thread's next Playwright call (so are worker scripts, and in headless mode `<object>` loads). `hardened_driver_env()` should wrap only the Playwright start; it lets `harden_page` decide when new shared workers and popups start, so each gets its full client hints (without it, headless ones can read them empty), and it sets the process-wide `NODE_OPTIONS` and `WAFER_UA_PARAMS` for the block. Popups are hardened as they appear; pages you create with `new_page()` need their own `harden_page` call.
 
 Set `proxied=True` only when the browser runs behind a proxy: it adds UDP-containment switches that otherwise change the launch fingerprint for no benefit. `direct=True` adds `--no-proxy-server`, so a launch with no proxy connects directly instead of following the system proxy settings, as `BrowserSolver` does when it launches without a proxy (except on Linux when no session set it direct and the environment names a proxy). Chrome lets that switch override a Playwright `proxy=` launch option, so never pass it with one (with `proxied=True` it raises `ValueError`).
 

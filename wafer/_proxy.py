@@ -58,7 +58,7 @@ _NUMERIC_LABEL = re.compile(r"(?:\d+|0x[0-9a-f]*)")
 # scheme://[userinfo@]host[:port], then the path, query or fragment: the
 # form wreq's WHATWG parser and urllib.parse read as the same proxy.
 _PLAIN_PROXY_RE = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^/\\?#]*@)?[^/\\?#@%]+(?:[/?#]|\Z)"
+    r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^/\\?#]*@)?[^/\\?#@%]+(?:/|\Z)"
 )
 
 
@@ -71,8 +71,11 @@ def proxy_read_alike(url: str) -> bool:
     ``http://127.0.0.1:A\\@127.0.0.1:B`` is port A to wreq and B to
     urllib, so wreq dialed one proxy and the rest the other (loopback,
     2026-12-11); whitespace or a control character, which WHATWG drops; a
-    "%" in the host, which WHATWG decodes; non-ASCII; or no "//" after the
-    scheme (``http:127.0.0.1:8080`` is a proxy to wreq and none to urllib).
+    "%" in the host, which WHATWG decodes; non-ASCII; a "?" or "#" right
+    after the host, which urllib.request reads on past (it took
+    ``http://p.test:8080?x=@west.test:81`` for west.test:81, and sent it the
+    password); or no "//" after the scheme (``http:127.0.0.1:8080`` is a proxy
+    to wreq and none to urllib).
     """
     if not url.isascii() or any(ch <= " " or ch == "\x7f" for ch in url):
         return False

@@ -40,7 +40,7 @@ def _integer(value) -> int | None:
 def _real(value) -> float | None:
     """*value* as wreq's f64 extraction takes it (``__float__``, or an int
     a float can hold); never parsed from text."""
-    if isinstance(value, (str, bytes, bytearray)):
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
         return None
     try:
         return float(value)

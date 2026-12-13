@@ -2379,6 +2379,33 @@ class TestEbay:
         }
         assert detect_challenge(403, headers, _EBAY_REFUSAL) == ChallengeType.AKAMAI
 
+    def test_a_captcha_page_served_as_text_is_content(self):
+        # render() reads a text resource's own bytes, a saved page among them.
+        headers = {"content-type": "text/plain"}
+        assert detect_challenge(200, headers, _EBAY_CAPTCHA) is None
+
+    def test_akamai_refusal_of_a_session_that_has_its_cookies(self):
+        # The edge then sets bm_s alone (www.ebay.com, 2026-12-12). It read as
+        # generic_js, whose wait never reloads the page.
+        headers = {
+            "content-type": "text/html",
+            "server": "AkamaiGHost",
+            "set-cookie": "bm_s=YAAQ",
+        }
+        assert detect_challenge(403, headers, _EBAY_REFUSAL) == ChallengeType.AKAMAI
+        # A site's own 403 through the same edge, which refreshes bm_s too.
+        own = "<html><title>Forbidden</title><script src='/app.js?v=3'></script></html>"
+        assert detect_challenge(403, headers, own) != ChallengeType.AKAMAI
+        # Akamai's address in another attribute, and another cookie's name.
+        uuid = "0b6d1c5e-3c1f-4a57-9b7e-2f1d0c9a8e11"
+        elsewhere = ('data-src="{}"', ':src="{}"', """data-config="a src='{}'\"""")
+        for place in elsewhere:
+            attribute = place.format(f"/a/b?v={uuid}")
+            page = f'<script {attribute} src="/app.js"></script>'
+            assert detect_challenge(403, headers, page) != ChallengeType.AKAMAI
+        other = {**headers, "set-cookie": "shop_bm_s=1; Path=/"}
+        assert detect_challenge(403, other, _EBAY_REFUSAL) != ChallengeType.AKAMAI
+
     def test_refusal_without_its_cookies_stays_generic(self):
         assert (
             detect_challenge(403, {"content-type": "text/html"}, _EBAY_REFUSAL)
@@ -2405,3 +2432,21 @@ class TestEbay:
         from wafer.browser._solver import _is_passthrough_challenge_html
 
         assert _is_passthrough_challenge_html(_EBAY_CAPTCHA)
+
+
+class TestOddMarkup:
+    def test_an_endless_number_in_an_attribute_is_read_as_a_browser_does(self):
+        # Python reads no number past 4300 digits, and raised out of get().
+        page = f'<script type="&#{"9" * 5000};">datadome</script>'
+        headers = {"content-type": "text/html"}
+        assert detect_challenge(403, headers, page) is None
+
+    def test_a_long_run_of_spaces_in_a_link_is_read_once(self):
+        # Read two ways at once, these took minutes.
+        page = f"<p>datadome</p><link rel={' ' * 100_000}icon href=/favicon.ico>"
+        assert detect_challenge(403, {"content-type": "text/html"}, page) is None
+
+    def test_an_encoded_space_separates_class_names(self):
+        page = "<html><body><div class='g-recaptcha&#32;widget'></div></body></html>"
+        found = detect_challenge(403, {"content-type": "text/html"}, page)
+        assert found == ChallengeType.RECAPTCHA

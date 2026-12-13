@@ -14,6 +14,7 @@ from wreq import Method
 from wafer._base import (
     _REDIRECT_CREDENTIAL_KWARGS,
     _RENDER_CHALLENGE_BUDGET,
+    _REPLAYED_KWARGS,
     _SPENT_BODY_REASON,
     _TURNSTILE_PAGE_CHECK_BYTES,
     _TURNSTILE_PAGE_CHECK_SECONDS,
@@ -38,6 +39,7 @@ from wafer._base import (
     _extract_location,
     _is_binary_content_type,
     _is_challengeable_content_type,
+    _names_a_browser,
     _one_wreq_authorization,
     _redirect_changes_method,
     _solver_report_outcome,
@@ -48,6 +50,7 @@ from wafer._base import (
     _tmd_browser_attempt_timeout,
     _tmd_punish_url_from_body,
     _to_method,
+    _Visitor,
     _watch_streamed_body,
     _with_authorization_slot,
     _without_authorization_slot,
@@ -61,8 +64,8 @@ from wafer._challenge import (
     JS_ONLY_CHALLENGES,
     TERMINAL_CHALLENGES,
     ChallengeType,
+    akamai_turned_away,
     detect_challenge,
-    ebay_splash_return_url,
     ebay_splashui_redirect,
     is_akamai_api_refusal,
     is_cloudflare_origin_refusal,
@@ -133,10 +136,14 @@ from wafer._solvers import (
     REDDIT_VERIFICATION_MAX_BYTES,
     akamai_interstitial_next,
     amazon_session_url,
+    ebay_splash_answer,
+    ebay_splash_deadline,
+    ebay_splash_wait,
     format_reddit_cookie_names,
     is_reddit_captcha_gate,
     parse_akamai_interstitial,
     parse_amazon_captcha,
+    parse_ebay_splash,
     parse_reddit_verification,
     reddit_cookie_names,
     reddit_has_cookie_evidence,
@@ -144,6 +151,7 @@ from wafer._solvers import (
     reddit_submission_url,
     solve_acw,
     solve_cookie_gate,
+    solve_ebay_splash,
     solve_pow,
     tmd_homepage_url,
 )
@@ -235,9 +243,12 @@ class AsyncSession(BaseSession):
         """Load cached cookies from disk into the client's jar."""
         if self._cookie_cache is None:
             return
+        safari_hosts = set()
         try:
             for domain in self._cookie_cache.list_domains():
                 cookies = self._cookie_cache.load(domain)
+                if cookies and all(c.get("identity") == "safari" for c in cookies):
+                    safari_hosts.add(domain)
                 for cookie in cookies:
                     try:
                         self._record_cookie_scope(cookie["raw"], cookie["url"])
@@ -250,6 +261,7 @@ class AsyncSession(BaseSession):
                         )
         except Exception:
             logger.debug("Failed to hydrate cookies from cache")
+        self._safari_hosts = frozenset(safari_hosts)
 
     async def _cache_response_cookies(
         self,
@@ -318,14 +330,17 @@ class AsyncSession(BaseSession):
 
     async def _retire_session(self, domain: str) -> None:
         """Full identity reset: new fingerprint, empty jar, clear cache."""
+        # First, as it yields: the identity and its client change together, and
+        # a request that looks at both in between sends one's headers over the
+        # other.
+        if self._cookie_cache:
+            await asyncio.to_thread(self._clear_cached_cookies, domain)
         # Restore Chrome if rotated to Safari (not explicit Safari profile)
         if self._safari_identity is not None and self._profile is not Profile.SAFARI:
             self._switch_to_chrome()
         if self._fingerprint is not None:
             self._fingerprint.reset()
             self._sync_headers_to_fingerprint()
-        if self._cookie_cache:
-            await asyncio.to_thread(self._clear_cached_cookies, domain)
         self._client = self._publish_under_generation(
             lambda: wreq.Client(**self._build_client_kwargs())
         )
@@ -722,6 +737,107 @@ class AsyncSession(BaseSession):
         logger.info("Reddit anonymous cookies established in browser")
         return True
 
+    async def _answer_ebay_splash(
+        self,
+        splash_url: str,
+        body: str | None,
+        deadline: float | None,
+        drop_credentials: bool,
+        request_proxy,
+        visitor: _Visitor,
+        referer: str,
+    ) -> bool:
+        """Answer eBay's splash at *splash_url* (``_ebay_splash_at``) as its
+        page's script does (see ``parse_ebay_splash``). *body* is the page, or
+        the 307 to it for a caller that does not follow redirects; *referer* is
+        what the request that met it was sent with, as a hop of it keeps.
+
+        True as well when another request rotated the session meanwhile: its
+        headers are no longer those of *visitor*, whose splash this was, and
+        the page is asked for again as the new identity."""
+        proxy_kw = self._proxy_kwargs(request_proxy)
+        client = visitor.client
+        try:
+            if not is_ebay_splash_challenge(body or ""):
+                await self._paced(splash_url, deadline)
+                if self._client is not client:
+                    return True
+                sub_kw = self._paced_timeout(splash_url, deadline)
+                page_headers, page_kw = self._request_headers(
+                    splash_url,
+                    {"Referer": referer},
+                    drop_credentials=drop_credentials,
+                    redirected=True,
+                    request_proxy=request_proxy,
+                )
+                page = await client.get(
+                    self._pinned_url(splash_url),
+                    headers=page_headers,
+                    **page_kw,
+                    **sub_kw,
+                    **proxy_kw,
+                )
+                self._record_paced(splash_url)
+                body = (await _aread_body_capped(page, 64_000)).decode(
+                    "utf-8", errors="replace"
+                )
+                visitor.hold(
+                    splash_url,
+                    self._record_response_cookie_scopes(splash_url, page),
+                )
+            shown_at = time.time()
+            splash = parse_ebay_splash(body, splash_url)
+            if splash is None:
+                return False
+            # The time it waits for a free thread counts too.
+            stop = ebay_splash_deadline(deadline)
+            answers = await asyncio.wait_for(
+                asyncio.to_thread(solve_ebay_splash, splash, stop),
+                max(0.0, stop - time.monotonic()),
+            )
+            if answers is None:
+                return False
+            await asyncio.sleep(
+                self._clamp_delay(ebay_splash_wait(shown_at, time.time()), deadline)
+            )
+            await self._paced(splash.answer_url, deadline)
+            if self._client is not client:
+                return True
+            sub_kw = self._paced_timeout(splash.answer_url, deadline)
+            # jQuery's $.ajax from the page.
+            xhr_headers, xhr_kw = self._page_xhr_headers(
+                splash.answer_url,
+                splash_url,
+                {
+                    "Accept": "application/json, text/javascript, */*; q=0.01",
+                    "Content-Type": "application/json",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                request_proxy,
+            )
+            posted = await client.post(
+                self._pinned_url(splash.answer_url),
+                body=ebay_splash_answer(splash, answers, shown_at, time.time()),
+                headers=self._sub_request_headers(xhr_headers, drop_credentials),
+                **xhr_kw,
+                **sub_kw,
+                **proxy_kw,
+            )
+            self._record_paced(splash.answer_url)
+            status = posted.status.as_int()
+            if 200 <= status < 300:
+                visitor.hold(
+                    splash.answer_url,
+                    self._record_response_cookie_scopes(splash.answer_url, posted),
+                )
+                visitor.answered = True
+                logger.info("eBay splash answered inline")
+                return True
+            logger.debug("eBay splash answer got HTTP %d", status)
+        except Exception as exc:
+            logger.debug("eBay splash answer failed (%s)", type(exc).__name__)
+        return False
+
     async def _try_inline_solve(
         self,
         challenge: ChallengeType | None,
@@ -733,6 +849,9 @@ class AsyncSession(BaseSession):
         request_user_agent: str | None = None,
         drop_credentials: bool = False,
         request_proxy=None,
+        splash_url: str | None = None,
+        visitor: _Visitor | None = None,
+        referer: str = "",
     ) -> bool | str:
         """Attempt inline challenge solving. Returns True or a retry URL.
 
@@ -743,7 +862,9 @@ class AsyncSession(BaseSession):
         clearance fingerprint a previous attempt in THIS request already
         replayed with, so an unchanged one is not mistaken for a fresh solve.
         ``request_proxy`` is the request's own ``proxy=``, which every
-        sub-request is sent through.
+        sub-request is sent through. ``splash_url`` is where eBay's splash is,
+        when that is the challenge, ``visitor`` who answers it and ``referer``
+        what the request that met it was sent with.
         """
         # Nothing to do with no budget left. Each solver sub-request (Akamai
         # verify, Amazon submit, TMD homepage) is bounded by what is left of
@@ -850,6 +971,17 @@ class AsyncSession(BaseSession):
                     ", ".join(c.name for c in gate_cookies),
                 )
                 return True
+
+        elif challenge == ChallengeType.GENERIC_JS and splash_url and visitor:
+            return await self._answer_ebay_splash(
+                splash_url,
+                body,
+                deadline,
+                drop_credentials,
+                request_proxy,
+                visitor,
+                referer,
+            )
 
         elif challenge == ChallengeType.AKAMAI:
             # Akamai's bm-verify interstitial: make the page's own POST over
@@ -2722,6 +2854,17 @@ class AsyncSession(BaseSession):
         state = RetryState(self.max_retries, self.max_rotations, spent=body_spent)
         m = _to_method(method) if isinstance(method, str) else method
         domain = extract_domain(url) or url
+        # Who the site lets in here: Safari, where it turned the session's own
+        # identity away, or whoever answers eBay's splash.
+        visitor: _Visitor | None = None
+        if self._may_return_as_safari:
+            # Only a session's first request: it keeps one identity after.
+            self._may_return_as_safari = False
+            if self._returns_as_safari(domain, extra_headers):
+                logger.info("Back as Safari, which earned the cookies cached here")
+                self._switch_to_safari()
+                self._rebuild_client(keep_cookies=True)
+                visitor = self._new_visitor(url)
         current_url = url
         # The page the request is for, which a challenge reached through
         # redirects goes back to: the caller's URL, or the page that eBay's
@@ -2736,11 +2879,8 @@ class AsyncSession(BaseSession):
         # the request the caller actually made.
         original_m = m
         original_method = method
-        original_body_kwargs = {
-            key: kwargs[key]
-            for key in ("body", "form", "json", *_REDIRECT_CREDENTIAL_KWARGS)
-            if key in kwargs
-        }
+        replayed_kwargs = (*_REPLAYED_KWARGS, *_REDIRECT_CREDENTIAL_KWARGS)
+        original_body_kwargs = {k: kwargs[k] for k in replayed_kwargs if k in kwargs}
         original_extra_headers = extra_headers
 
         # One browser solve per (challenge type, host): a redirect onto
@@ -2768,6 +2908,8 @@ class AsyncSession(BaseSession):
         native_attempted = False
         native_retries = 0
         redirects_followed = 0
+        # The request that was redirected to Radware's captcha, as it was sent.
+        radware_met: tuple | None = None
         history: list[HistoryEntry] = []
         # The first request's Referer, kept across its redirects as a browser
         # keeps it (see _redirect_referer); None until a redirect is followed.
@@ -3170,7 +3312,9 @@ class AsyncSession(BaseSession):
 
             status = resp.status.as_int()
             searchguard_replay_from = None
-            self._record_response_cookie_scopes(current_url, resp)
+            raw_cookies = self._record_response_cookie_scopes(current_url, resp)
+            if visitor is not None and visitor.is_at(request_client, current_url):
+                visitor.hold(current_url, raw_cookies)
 
             # Record request timestamp for rate limiting
             if self._rate_limiter:
@@ -3195,6 +3339,14 @@ class AsyncSession(BaseSession):
             if self.follow_redirects and 300 <= status < 400 and status != 304:
                 location = _extract_location(resp.headers)
                 if (
+                    method.upper() == "HEAD"
+                    and self._profile is not Profile.DART
+                    and ebay_splashui_redirect(location, current_url) is not None
+                ):
+                    # eBay's splash answers a HEAD with a bare 200, nothing to
+                    # know it by: judged by this redirect instead, below.
+                    location = None
+                if (
                     location
                     and not _redirect_changes_method(method, status)
                     and body_spent()
@@ -3215,6 +3367,14 @@ class AsyncSession(BaseSession):
                             f"HTTP {status} redirect Location is not a URL: "
                             f"{location[:200]!r}",
                         ) from None
+                    if radware_met is None and is_radware_challenge_redirect(new_url):
+                        radware_met = (
+                            current_url, m, method, extra_headers,
+                            {k: kwargs[k] for k in replayed_kwargs if k in kwargs},
+                            credentials_dropped, list(history), redirects_followed,
+                            first_referer, redirect_referer, chain_fetch_site,
+                            chain_origin, redirected, list(chain_urls), revalidate,
+                        )
                     redirects_followed += 1
                     # Record the hop: the 3xx status and the URL that
                     # returned it (requests-style history chain).
@@ -3439,8 +3599,8 @@ class AsyncSession(BaseSession):
             ):
                 # A redirect into a challenge is judged by its Location alone,
                 # whatever its own content type (walmart.ca's PerimeterX hop
-                # may be text/plain): only a follow_redirects=False caller
-                # reaches here with one.
+                # may be text/plain): only a follow_redirects=False caller, or
+                # a HEAD to eBay's splash, reaches here with one.
                 location = headers.get("location", "")
                 if is_px_block_redirect(location):
                     challenge = ChallengeType.PERIMETERX
@@ -3790,8 +3950,21 @@ class AsyncSession(BaseSession):
                     and isinstance(body, str)
                     and is_ebay_splash_challenge(body)
                 )
+                # Where the page is, what met it, and whether the chain had
+                # dropped the caller's credentials by then, before the request
+                # goes back to the caller's URL: the answer goes to the page's
+                # origin, not to that one.
+                splash_url = None
+                if challenge is ChallengeType.GENERIC_JS and str(
+                    original_method
+                ).upper() in ("GET", "HEAD"):
+                    splash_url = self._ebay_splash_at(
+                        current_url, status, headers, ebay_splash
+                    )
+                splash_met_at = current_url
+                splash_drops_credentials = credentials_dropped
                 splash_return = (
-                    ebay_splash_return_url(current_url)
+                    self._ebay_splash_return(current_url)
                     if ebay_splash and not history
                     else None
                 )
@@ -3840,22 +4013,28 @@ class AsyncSession(BaseSession):
                     extra_headers = original_extra_headers
 
                 if challenge is ChallengeType.RADWARE and current_url != url:
-                    current_url = url
-                    domain = extract_domain(url) or url
-                    redirects_followed = 0
-                    history = []
-                    first_referer = None
-                    redirect_referer = None
-                    credentials_dropped = False
-                    chain_fetch_site = None
-                    chain_origin = None
-                    redirected = False
-                    chain_urls = []
-                    revalidate = False
-                    m = original_m
-                    method = original_method
-                    kwargs.update(original_body_kwargs)
-                    extra_headers = original_extra_headers
+                    # Clearing it, the session asks again. For the caller's own
+                    # URL, a read; for anything else only what Radware stood in
+                    # front of: the site may have taken the request and sent
+                    # the browser on (a 303 after an order), and sent again it
+                    # would be a second one.
+                    again = radware_met
+                    if str(original_method).upper() in ("GET", "HEAD"):
+                        again = (
+                            url, original_m, original_method, original_extra_headers,
+                            original_body_kwargs, False, [], 0,
+                            None, None, None, None, False, [], False,
+                        )
+                    if again is not None:
+                        (
+                            current_url, m, method, extra_headers, sent,
+                            credentials_dropped, history, redirects_followed,
+                            first_referer, redirect_referer, chain_fetch_site,
+                            chain_origin, redirected, chain_urls, revalidate,
+                        ) = again
+                        kwargs.update(sent)
+                        domain = extract_domain(current_url) or current_url
+                    radware_met = None
 
                 # Session health: track failure (defer retirement
                 # until after budget check to avoid destroying
@@ -3904,13 +4083,29 @@ class AsyncSession(BaseSession):
                     and state.can_inline_solve
                 ):
                     inline_kwargs = {
-                        "origin_url": url,
+                        # Where the clearance is: what the replay asks for.
+                        "origin_url": (
+                            current_url if challenge is ChallengeType.RADWARE else url
+                        ),
                         "seen_clearance": radware_clearance_seen,
                     }
                     if credentials_dropped:
                         inline_kwargs["drop_credentials"] = True
                     if request_proxy is not None:
                         inline_kwargs["request_proxy"] = request_proxy
+                    if splash_url is not None:
+                        if visitor is None or not visitor.is_at(
+                            request_client, splash_met_at
+                        ):
+                            visitor = self._new_visitor(splash_met_at, request_client)
+                            visitor.hold(splash_met_at, raw_cookies)
+                        inline_kwargs["splash_url"] = splash_url
+                        inline_kwargs["visitor"] = visitor
+                        inline_kwargs["referer"] = self._sent_referer(
+                            kwargs["headers"]
+                        )
+                        if splash_drops_credentials:
+                            inline_kwargs["drop_credentials"] = True
                     if challenge is ChallengeType.SEARCHGUARD:
                         inline_kwargs["request_user_agent"] = next(
                             (value for key, value in kwargs["headers"].items()
@@ -3926,6 +4121,9 @@ class AsyncSession(BaseSession):
                     )
                 if challenge is not None and inline_solved:
                     state.inline_solves += 1
+                    if splash_url is not None and visitor.answered:
+                        # Not a failure of this identity.
+                        self._record_success(domain)
                     if challenge == ChallengeType.REDDIT:
                         reddit_bootstrap_solved = True
                     if isinstance(inline_solved, str):
@@ -3941,7 +4139,7 @@ class AsyncSession(BaseSession):
                         # Remember what this replay rides on, so a block that
                         # comes back with the same cookies stops the loop.
                         radware_clearance_seen = (
-                            self._radware_clearance_fingerprint(url)
+                            self._radware_clearance_fingerprint(current_url)
                         )
                     if solved_client_generation is not None:
                         reddit_replay_client_generation = solved_client_generation
@@ -4243,8 +4441,20 @@ class AsyncSession(BaseSession):
                     # fingerprint is pinned (browser-solve matched the
                     # emulation, so cookies belong to THIS fingerprint).
                     pinned = self._identity_locked()
+                    # Not the identity's doing when the caller names one.
+                    turned_away = (
+                        challenge is ChallengeType.AKAMAI
+                        and akamai_turned_away(status, headers, body)
+                        and not self._names_its_browser
+                        and not _names_a_browser(extra_headers)
+                    )
+                    let_in = (
+                        visitor is not None
+                        and visitor.answered
+                        and visitor.is_at(request_client, current_url)
+                    )
                     if self._cookie_cache and not self._rotation_keeps_cookies(
-                        state.rotation_retries
+                        state.rotation_retries, turned_away=turned_away
                     ):
                         await asyncio.to_thread(self._clear_cached_cookies, domain)
                     if not pinned:
@@ -4254,8 +4464,14 @@ class AsyncSession(BaseSession):
                         # cycling, swapping the header envelope on each family
                         # switch. Pinned = keep the TLS identity the cookies
                         # are bound to (browser-solve matched the emulation).
-                        self._advance_rotation(state.rotation_retries)
+                        self._advance_rotation(
+                            state.rotation_retries,
+                            turned_away=turned_away,
+                            let_in=let_in,
+                        )
                     self._rebuild_client()
+                    if turned_away and self._earning_identity() is not None:
+                        visitor = self._new_visitor(current_url)
                 delay = self._rotation_delay()
                 logger.debug(
                     "%s at %s, rotated (rotation %d/%d), waiting %.1fs",
@@ -4352,9 +4568,15 @@ class AsyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
-            self._record_page(
-                current_url, status, content_type, empty=not raw_content
-            )
+            if self._visitor_was_answered(visitor, request_client, current_url, status):
+                await asyncio.to_thread(self._keep_visitor, visitor)
+            if method.upper() == "HEAD":
+                # It shows no page to be the next request's Referer.
+                self._record_requested_host(current_url)
+            else:
+                self._record_page(
+                    current_url, status, content_type, empty=not raw_content
+                )
             # Mark host 200-capable (non-empty 2xx body) so a later empty 200
             # is treated as an identity-hot signal worth a rotation.
             if 200 <= status < 300 and body and body.strip():

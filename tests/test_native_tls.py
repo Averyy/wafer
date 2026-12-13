@@ -125,10 +125,11 @@ _PARAMS = [
         # other JSON, neither with a Content-Type.
         {"body": {"a": 1, "b": True}},
         {"body": [1, {"x": 2.5e-8}]},
+        {"body": memoryview(b"123")},
     ],
     ids=[
         "json", "form", "query", "form-none", "json-int-key", "body-form",
-        "body-json",
+        "body-json", "body-memoryview",
     ],
 )
 def test_native_bodies_are_wreqs_bytes(body_recorder, kwargs):

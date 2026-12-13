@@ -322,8 +322,9 @@ class TestBuildClientKwargsLoopback:
         # resolved for the second, past its pin. Refused before anything is
         # sent, like a URL two parsers read differently.
         s = SyncSession(resolve={"fass.invalid": ["127.0.0.1"]}, max_retries=0)
-        with pytest.raises(ValueError, match="IDNA"):
-            s.get(f"http://{host}/")
+        with pytest.raises(ValueError, match="IDNA") as error:
+            s.get(f"http://me:secret@{host}/")
+        assert "secret" not in str(error.value)
 
     def test_per_request_proxy_on_a_pinned_session_raises(self):
         from wreq import Proxy

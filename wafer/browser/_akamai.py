@@ -59,12 +59,18 @@ _BEHAVIORAL_GRACE = 15.0
 # same navigation goes through: stock Chrome for Testing on Linux was refused
 # by www.ebay.ca, and after 8s and one reload landed on eBay's splash
 # challenge and then the results page (2026-11-03). Nothing else moves it, so
-# polling it ran the whole solve budget (142s on homedepot.com). The
-# navigation is retried once, after the script's POST or _DENY_SENSOR_WAIT,
-# and a refusal that survives the retry for _DENY_RETRY_GRACE is final. A
-# second retry was refused again, so there is only one. A denial with no
-# script (another Akamai rule's can be the bare page) has nothing to wait for.
+# polling it ran the whole solve budget (142s on homedepot.com).
+#
+# The navigation is retried once, when the script has posted and then been
+# quiet for _DENY_QUIET, and after _DENY_SENSOR_WAIT at most. The script can
+# post several times: www.ebay.com's sends a 263-byte opener, 4.9 KB 0.3s later
+# and 5.8 KB 1.3s after that, and wafer used to reload 1s after the first
+# (2026-12-12). A refusal of the retry is final once its own script has gone
+# quiet, or after _DENY_RETRY_GRACE: a second and a third retry were refused 8
+# times in 8. A denial with no script (another Akamai rule's can be the bare
+# page) has nothing to wait for.
 _DENY_SENSOR_WAIT = 8.0
+_DENY_QUIET = 3.0
 _DENY_RETRY_GRACE = 15.0
 _DENY_STATIC_WAIT = 1.0
 
@@ -177,7 +183,10 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
     )
     refused_at = time.monotonic()
     retried_at: float | None = None
-    # The first POST answered since the newest main document: the refusal's
+    # How many documents there had been then: the retry is answered by a newer
+    # one, which a navigation that errors (a timeout) may leave to come later.
+    retried_after = 0
+    # The last POST answered since the newest main document: the refusal's
     # script. Listened for from the start, as a refusal that follows the
     # behavioral page can post before the next look.
     script_posted: dict = {}
@@ -188,9 +197,7 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
                 return
         except Exception:
             return
-        document = len(documents or ())
-        if script_posted.get("document") != document:
-            script_posted.update(document=document, at=time.monotonic())
+        script_posted.update(document=len(documents or ()), at=time.monotonic())
 
     page.on("response", _on_post)
 
@@ -247,21 +254,21 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
             # bookkeeping, not clearance.
             now = time.monotonic()
             static = _is_static(length, head)
+            # The script has posted, and said all it will.
+            heard = (
+                script_posted.get("document") == len(documents or ())
+                and now - script_posted["at"] >= _DENY_QUIET
+            )
             if retried_at is None:
-                posted = (
-                    script_posted["at"]
-                    if script_posted.get("document") == len(documents or ())
-                    else None
-                )
-                if (posted is not None and now - posted >= 1.0) or (
-                    now - refused_at
-                    >= (_DENY_STATIC_WAIT if static else _DENY_SENSOR_WAIT)
+                if heard or now - refused_at >= (
+                    _DENY_STATIC_WAIT if static else _DENY_SENSOR_WAIT
                 ):
                     logger.info(
                         "Akamai refused the navigation (HTTP %s); retrying it once",
                         status,
                     )
                     retried_at = now
+                    retried_after = len(documents or ())
                     try:
                         page.reload(
                             wait_until="domcontentloaded",
@@ -273,7 +280,9 @@ def wait_for_akamai(solver, page, timeout_ms: int, documents=None) -> bool:
                             type(exc).__name__,
                         )
                     continue
-            elif now - retried_at >= (
+            elif (
+                heard and len(documents or ()) > retried_after
+            ) or now - retried_at >= (
                 _DENY_STATIC_WAIT if static else _DENY_RETRY_GRACE
             ):
                 logger.info(

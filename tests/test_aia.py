@@ -493,6 +493,34 @@ class TestResolveMissingIntermediates:
         fetch.assert_called()
         assert out == []
 
+    def test_an_issuer_behind_a_proxy_it_cannot_use_is_no_verdict(self, pki):
+        # HTTP_PROXY=socks5h://...: the issuer was not asked, so nothing is
+        # known about the chain, and the next request may go another way. The
+        # origin was marked as failed for the whole session.
+        def route(url):
+            return None if url.startswith("https:") else "socks5h://p.test:1080"
+
+        with (
+            patch.object(_aia, "_probe_chain", return_value=[pki["leaf"]]),
+            patch.object(_aia, "_fetch_certificate") as fetch,
+            pytest.raises(_aia.ChaseInconclusive),
+        ):
+            resolve_missing_intermediates(
+                "https://leaf.test/", pki["root_pems"], proxy_for=route
+            )
+        fetch.assert_not_called()
+
+    def test_a_redirect_to_a_proxied_host_is_refused_without_looking_it_up(self):
+        handler = _aia._GuardedRedirectHandler(
+            None, lambda url: "http://p.test:8080" if "inner.test" in url else None
+        )
+        with patch.object(_aia.socket, "getaddrinfo") as lookup:
+            hop = handler.redirect_request(
+                None, None, 302, "Found", {}, "http://inner.test/ca.crt"
+            )
+        assert hop is None
+        lookup.assert_not_called()
+
     def test_does_not_chase_when_the_server_sent_a_complete_chain(self, pki):
         """An expired leaf with a good chain must not trigger a fetch.
 

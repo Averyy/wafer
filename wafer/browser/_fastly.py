@@ -53,7 +53,11 @@ def wait_for_fastly(solver, page, timeout_ms: int) -> bool:
         # between the token check above and this read.
         if not _navigation_pending(page):
             try:
-                if not is_fastly_challenge(page.content()):
+                # Chrome's own page for a navigation that failed has none of
+                # the interstitial either, and is no clearance.
+                if page.url.startswith(("http://", "https://")) and (
+                    not is_fastly_challenge(page.content())
+                ):
                     return True
             except Exception:
                 # Mid-navigation: the reload has started; keep polling.

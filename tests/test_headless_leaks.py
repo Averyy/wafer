@@ -472,39 +472,64 @@ def test_harden_page_async_persistent_headless(site, truth):
     _assert_indistinguishable(asyncio.run(run()), truth)
 
 
+def _solver_report(solver, record, url):
+    """What every frame and worker of a page *solver* opened reported."""
+
+    def run():
+        solver._ensure_browser()
+        # A headed solver sets its UA once identity is captured; every
+        # later context used to carry it, and Playwright's metadata with it.
+        solver._capture_preflight_identity()
+        context = solver._create_context()
+        try:
+            page = context.new_page()
+            solver._setup_headless_patches(page)
+
+            def solver_reads(page):
+                # What a solve does right after navigation; none of it
+                # may mark the page user-activated before it reports.
+                from wafer.browser._solver import _DOCUMENT_LENGTH, _quiet_read
+
+                solver._verify_headless_patches(page)
+                _quiet_read(page, _DOCUMENT_LENGTH)
+
+            return _collect(page, record, url, after_goto=solver_reads)
+        finally:
+            context.close()
+
+    try:
+        return solver._run_on_worker(run)
+    finally:
+        solver.close()
+
+
+def test_headed_chrome_for_testing_is_one_browser(site):
+    # A container's browser: headed, and presented as Google Chrome. Its shared
+    # and service workers went on calling themselves Chromium (2026-12-12).
+    from patchright.sync_api import sync_playwright
+
+    from wafer.browser import BrowserSolver
+
+    with sync_playwright() as p:
+        path = p.chromium.executable_path
+    if not os.path.exists(path):
+        pytest.skip("Chrome for Testing is not installed")
+    record, url = site
+    solver = BrowserSolver(headless=False, executable_path=path)
+    reports = _solver_report(solver, record, url)["reports"]
+    assert _CONTEXTS <= set(reports), f"missing contexts: {_CONTEXTS - set(reports)}"
+    assert "Google Chrome/" in reports["top"]["brands"]
+    for field in ("ua", "brands", "full", "arch", "bitness", "pv", "langs"):
+        values = {name: reports[name].get(field) for name in sorted(_CONTEXTS)}
+        assert len(set(values.values())) == 1, (field, values)
+
+
 @pytest.mark.parametrize("headless", [True, False])
 def test_browser_solver(site, truth, headless):
     from wafer.browser import BrowserSolver
 
     record, url = site
-    solver = BrowserSolver(headless=headless)
-    try:
-
-        def run():
-            solver._ensure_browser()
-            # A headed solver sets its UA once identity is captured; every
-            # later context used to carry it, and Playwright's metadata with it.
-            solver._capture_preflight_identity()
-            context = solver._create_context()
-            try:
-                page = context.new_page()
-                solver._setup_headless_patches(page)
-
-                def solver_reads(page):
-                    # What a solve does right after navigation; none of it
-                    # may mark the page user-activated before it reports.
-                    from wafer.browser._solver import _DOCUMENT_LENGTH, _quiet_read
-
-                    solver._verify_headless_patches(page)
-                    _quiet_read(page, _DOCUMENT_LENGTH)
-
-                return _collect(page, record, url, after_goto=solver_reads)
-            finally:
-                context.close()
-
-        observed = solver._run_on_worker(run)
-    finally:
-        solver.close()
+    observed = _solver_report(BrowserSolver(headless=headless), record, url)
     _assert_indistinguishable(observed, truth)
     if not headless:
         # A user-agent override moves User-Agent up in a worker's request.

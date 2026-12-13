@@ -83,6 +83,19 @@ class TestSync:
         assert not cache.load("example.com")
         assert resp.challenge_type == "cloudflare"
 
+    def test_a_head_is_not_the_next_referer(self):
+        session, client = make_sync_session(
+            [
+                MockResponse(200, _HTML, "<html>a</html>"),
+                MockResponse(200, _HTML, ""),
+                MockResponse(200, _HTML, "<html>next</html>"),
+            ]
+        )
+        session.get("https://example.com/a")
+        session.head("https://example.com/file?token=1")
+        session.get("https://example.com/next")
+        assert client.last_kwargs["headers"]["Referer"] == "https://example.com/a"
+
     @patch("time.sleep")
     def test_a_returned_challenge_is_not_the_next_referer(self, _sleep):
         # Returned as a server error, the 503 challenge became the Referer of

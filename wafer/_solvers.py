@@ -2,19 +2,23 @@
 
 ACW: Alibaba Cloud WAF -- shuffle + XOR (~1ms)
 PoW: home-grown SHA-256 proof-of-work gate -- hash loop + cookie (~1ms)
+eBay: its splash's Argon2id puzzle -- 30 answers, posted back (~0.1s)
 Amazon: Rate-limit captcha -- form parsing + submission (~100ms)
 TMD: Alibaba TMD -- session warming via homepage fetch
 Reddit: Logged-out verification form parsing + solution derivation
 """
 
+import base64
 import hashlib
+import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse
 
 from wafer._bytes import as_text
 from wafer._cookies import cookie_domain_matches, registrable_domain
@@ -289,6 +293,192 @@ def solve_pow(
         name=POW_COOKIE_NAME,
         max_age=max_age,
         iterations=counter,
+    )
+
+
+# ── eBay splash ───────────────────────────────────────────────────────────────
+# /splashui/challenge ("Pardon Our Interruption"), where eBay sends a request it
+# wants to check. The page names an Argon2id puzzle; its script finds inputs
+# whose hash is not above a target, posts them, and goes back to the page that
+# was asked for. The answer holds nothing about the browser. Read from the page
+# and its bundle, and checked against the 30 answers Chrome posted
+# (2026-12-12). See docs/ref-ebay.md.
+
+EBAY_SPLASH_MAX_PAGE_BYTES = 60_000
+# Chrome's answer left 0.8 s after the page arrived. Hashing takes about 0.1 s
+# here, and the answer carries both times.
+EBAY_SPLASH_ANSWER_AFTER = 0.8
+# The page sets the cost, so it is bounded. Seen, 2026-11-03 and 2026-12-12:
+# 1 MiB and 2 passes a hash, 30 answers, 7 guesses in 8 right.
+_EBAY_SPLASH_MAX_KIB = 16 * 1024
+_EBAY_SPLASH_MAX_PASSES = 4
+_EBAY_SPLASH_MAX_ANSWERS = 100
+_EBAY_SPLASH_MAX_SECONDS = 10.0
+_EBAY_SPLASH_ANSWER_PATH = "/splashui/challengesvc/answer"
+# The page's own origin, which its script puts before that path. Nothing else
+# may stand there: a path or query would send the answers elsewhere, and
+# urllib.parse and wreq read "//a\\@b" as two different hosts.
+_EBAY_SPLASH_ORIGIN = re.compile(r"https?://[a-z0-9.-]+(?::[0-9]+)?/?", re.IGNORECASE)
+
+
+class _EbaySplashParser(HTMLParser):
+    """The page's hidden inputs by id, and the form that goes back."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs: dict[str, str] = {}
+        self.form: dict[str, str | None] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "input" and a.get("id"):
+            self.inputs.setdefault(a["id"], a.get("value") or "")
+        elif tag == "form" and a.get("id") == "destForm" and self.form is None:
+            self.form = a
+
+
+@dataclass(frozen=True)
+class EbaySplash:
+    """The puzzle on one splash page."""
+
+    answer_url: str
+    echoed: dict[str, str]
+    """What the page's script sends back unchanged."""
+    salt: bytes
+    target: bytes
+    guess_size: int
+    answers: int
+    hash_options: dict[str, int]
+
+
+def parse_ebay_splash(body: str, url: str) -> EbaySplash | None:
+    """The puzzle on eBay's splash page at *url*.
+
+    None for a page wafer will not answer: no puzzle or a malformed one, one
+    too costly, a form that is not a GET (the request it holds up was a POST),
+    or answers that would go anywhere but to the page's own origin.
+    """
+    parser = _EbaySplashParser()
+    try:
+        parser.feed(body[:EBAY_SPLASH_MAX_PAGE_BYTES])
+        inputs, form = parser.inputs, parser.form
+        if form is None or (form.get("method") or "GET").upper() != "GET":
+            return None
+        details = json.loads(inputs["_cdetail"])["details"]
+        salt = base64.b64decode(details["p9"], validate=True)
+        # atob() takes it without padding; "30" is the one byte 0xDF.
+        target = details["p11"]
+        target = base64.b64decode(target + "=" * (-len(target) % 4), validate=True)
+        passes, guess_size, length, lanes, kib, answers = (
+            int(details[name]) for name in ("p2", "p6", "p7", "p12", "p13", "p15")
+        )
+        origin = inputs["_chlghost"]
+        if not _EBAY_SPLASH_ORIGIN.fullmatch(origin) or (
+            _origin_of(origin) != _origin_of(url)
+        ):
+            return None
+        answer_url = urljoin(url, _EBAY_SPLASH_ANSWER_PATH)
+        echoed = {
+            "iid": inputs["_iid"],
+            "appName": inputs["_appName"],
+            "referenceId": inputs["_crefId"],
+            "p": inputs.get("_p", ""),
+            "ru": urljoin(url, form.get("action") or ""),
+        }
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        logger.debug("eBay splash page has no readable puzzle: %r", exc)
+        return None
+    if not (
+        1 <= passes <= _EBAY_SPLASH_MAX_PASSES
+        and 8 <= guess_size <= 64
+        and 4 <= length <= 64
+        and 1 <= lanes <= 8
+        and 8 * lanes <= kib <= _EBAY_SPLASH_MAX_KIB
+        and 1 <= answers <= _EBAY_SPLASH_MAX_ANSWERS
+        and 8 <= len(salt) <= 64
+        and 1 <= len(target) <= length
+    ):
+        logger.debug("eBay splash puzzle outside the bounds: %s", details)
+        return None
+    return EbaySplash(
+        answer_url=answer_url,
+        echoed=echoed,
+        salt=salt,
+        target=target,
+        guess_size=guess_size,
+        answers=answers,
+        hash_options={
+            "length": length,
+            "iterations": passes,
+            "lanes": lanes,
+            "memory_cost": kib,
+        },
+    )
+
+
+def ebay_splash_deadline(deadline: float | None) -> float:
+    """When work on a puzzle begun now has to stop (``time.monotonic()``)."""
+    stop = time.monotonic() + _EBAY_SPLASH_MAX_SECONDS
+    return stop if deadline is None else min(stop, deadline)
+
+
+def solve_ebay_splash(
+    splash: EbaySplash, deadline: float | None = None
+) -> list[str] | None:
+    """The answers to *splash*, or None once *deadline* (``time.monotonic()``)
+    passes or where Argon2id is not available.
+
+    As the page's script does it: random bytes ending in a big-endian counter,
+    hashed until the digest's first bytes are not above the target.
+    """
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+
+    stop = ebay_splash_deadline(deadline)
+    found: list[str] = []
+    try:
+        while len(found) < splash.answers:
+            head = os.urandom(splash.guess_size - 4)
+            counter = 0
+            while True:
+                if time.monotonic() >= stop:
+                    logger.debug("eBay splash puzzle abandoned: out of time")
+                    return None
+                guess = head + counter.to_bytes(4, "big")
+                digest = Argon2id(salt=splash.salt, **splash.hash_options).derive(guess)
+                if digest[: len(splash.target)] <= splash.target:
+                    found.append(base64.b64encode(guess).decode())
+                    break
+                counter += 1
+    except UnsupportedAlgorithm:
+        logger.debug("eBay splash puzzle needs an OpenSSL with Argon2id")
+        return None
+    return found
+
+
+def ebay_splash_wait(shown_at: float, now: float) -> float:
+    """Seconds until a browser shown the page at *shown_at* would answer."""
+    return max(0.0, EBAY_SPLASH_ANSWER_AFTER - (now - shown_at))
+
+
+def ebay_splash_answer(
+    splash: EbaySplash, answers: list[str], shown_at: float, now: float
+) -> str:
+    """The JSON the page's script posts, *shown_at* and *now* as epoch seconds."""
+    return json.dumps(
+        {
+            "iid": splash.echoed["iid"],
+            "appName": splash.echoed["appName"],
+            "referenceId": splash.echoed["referenceId"],
+            "pvt": str(int(shown_at * 1000)),
+            "crt": int(now * 1000),
+            # encodeURIComponent
+            "encodedAnswers": quote(",".join(answers), safe="!'()*-._~"),
+            "p": splash.echoed["p"],
+            "ru": splash.echoed["ru"],
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
     )
 
 
