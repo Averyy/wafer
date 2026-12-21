@@ -50,13 +50,15 @@ async function __probe(extra) {
   let he = {};
   try {
     he = await d.getHighEntropyValues(
-      ['architecture', 'bitness', 'platformVersion', 'fullVersionList']);
+      ['architecture', 'bitness', 'platformVersion', 'fullVersionList',
+       'formFactors']);
   } catch (e) {}
   return Object.assign({
     ua: n.userAgent,
     brands: d.brands.map(b => b.brand + '/' + b.version).join(', '),
     full: (he.fullVersionList || []).map(b => b.brand + '/' + b.version).join(', '),
     arch: he.architecture, bitness: he.bitness, pv: he.platformVersion,
+    forms: (he.formFactors || []).join(','),
     langs: n.languages.join(','),
   }, extra || {});
 }
@@ -316,7 +318,7 @@ def _assert_indistinguishable(observed, truth, *, native=True):
     blob = json.dumps(observed)
     assert "HeadlessChrome" not in blob
 
-    for field in ("ua", "brands", "full", "arch", "bitness", "pv", "langs"):
+    for field in ("ua", "brands", "full", "arch", "bitness", "pv", "forms", "langs"):
         expected = truth["reports"]["top"][field]
         wrong = {
             name: reports[name].get(field)
@@ -519,7 +521,7 @@ def test_headed_chrome_for_testing_is_one_browser(site):
     reports = _solver_report(solver, record, url)["reports"]
     assert _CONTEXTS <= set(reports), f"missing contexts: {_CONTEXTS - set(reports)}"
     assert "Google Chrome/" in reports["top"]["brands"]
-    for field in ("ua", "brands", "full", "arch", "bitness", "pv", "langs"):
+    for field in ("ua", "brands", "full", "arch", "bitness", "pv", "forms", "langs"):
         values = {name: reports[name].get(field) for name in sorted(_CONTEXTS)}
         assert len(set(values.values())) == 1, (field, values)
 

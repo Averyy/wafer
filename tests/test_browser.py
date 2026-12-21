@@ -57,6 +57,21 @@ from wafer.browser._solver import (
 # ---------------------------------------------------------------------------
 
 
+def _clearance_result():
+    return SolveResult(
+        cookies=[
+            {
+                "name": "cf_clearance",
+                "value": "solved",
+                "domain": ".example.com",
+                "path": "/",
+                "expires": time.time() + 3600,
+            }
+        ],
+        user_agent="Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
+    )
+
+
 class MockBrowserSolver:
     """Mock BrowserSolver that returns predefined results."""
 
@@ -1101,6 +1116,44 @@ class TestSyncBrowserSolveIntegration:
         assert session.get_cookie("_m_h5_tk", "https://www.example.com/") == "token_123"
         assert mock_solver.solve_calls == [("https://www.example.com/", "generic_js")]
         assert mock_solver.solve_kwargs[0]["max_size"] == 4321
+
+    @pytest.mark.parametrize(
+        ("opened", "landed"),
+        [
+            ("https://www.example.com/", None),
+            ("http://example.com/", "https://www.example.com/"),
+        ],
+    )
+    def test_an_api_call_after_a_prime_names_the_primed_page(self, opened, landed):
+        result = _clearance_result()
+        result.page_url = landed
+        session, client = make_sync_session(
+            [MockResponse(200, {"content-type": "application/json"}, "{}")],
+            browser_solver=MockBrowserSolver(result=result),
+            use_cookie_jar=True,
+        )
+
+        assert session.browser_prime(opened, timeout=5)
+        session.get("https://www.example.com/api/v5/suggestions?q=1")
+
+        assert client.last_kwargs["headers"]["Referer"] == "https://www.example.com/"
+
+    @patch("time.sleep")
+    def test_a_call_cleared_on_the_solve_origin_is_retried_from_it(self, mock_sleep):
+        challenge = MockResponse(403, {"cf-mitigated": "challenge"}, "<html></html>")
+        answer = MockResponse(200, {"content-type": "application/json"}, "{}")
+        session, client = make_sync_session(
+            [challenge, answer],
+            max_rotations=0,
+            browser_solver=MockBrowserSolver(result=_clearance_result()),
+            solve_origin="https://www.example.com/",
+            use_cookie_jar=True,
+        )
+
+        assert session.get("https://www.example.com/api/v5/x").status_code == 200
+
+        sent = [kw["headers"].get("Referer") for _, _, kw in client.request_log]
+        assert sent == [None, "https://www.example.com/"]
 
     def test_configured_size_cap_preserves_legacy_custom_solver_protocol(self):
         calls = []
@@ -2670,6 +2723,32 @@ class TestAsyncBrowserSolveIntegration:
             timeout=5,
         )
         assert len(calls) == 1
+
+    @patch("asyncio.sleep")
+    async def test_api_calls_after_a_prime_or_a_solve_name_its_page(self, mock_sleep):
+        challenge = MockResponse(403, {"cf-mitigated": "challenge"}, "<html></html>")
+        answer = MockResponse(200, {"content-type": "application/json"}, "{}")
+        page, api = "https://www.example.com/", "https://www.example.com/api/v5/x"
+
+        primed, client = make_async_session(
+            [answer],
+            browser_solver=MockBrowserSolver(result=_clearance_result()),
+            use_cookie_jar=True,
+        )
+        assert await primed.browser_prime(page, timeout=5)
+        await primed.get(api)
+        assert client.last_kwargs["headers"]["Referer"] == page
+
+        solved, client = make_async_session(
+            [challenge, answer],
+            max_rotations=0,
+            browser_solver=MockBrowserSolver(result=_clearance_result()),
+            solve_origin=page,
+            use_cookie_jar=True,
+        )
+        assert (await solved.get(api)).status_code == 200
+        sent = [kw["headers"].get("Referer") for _, _, kw in client.request_log]
+        assert sent == [None, page]
 
     async def test_browser_prime_without_solver_is_false(self):
         session, _ = make_async_session([MockResponse(200)], browser_solver=None)

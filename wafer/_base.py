@@ -628,6 +628,12 @@ def _check_opera_mini_options(kwargs: dict) -> None:
         raise ValueError(f"Opera Mini does not take {name}=")
 
 
+def _claims_chromeos(browser_solver) -> bool:
+    """Whether *browser_solver* presents its browser as Chrome OS's, which the
+    Chrome identities of its sessions then share."""
+    return getattr(browser_solver, "platform", None) == "chromeos"
+
+
 def _is_page_content_type(content_type: str) -> bool:
     """Whether a response's Content-Type is a page a browser would show."""
     media = content_type.split(";", 1)[0].strip().lower()
@@ -2206,7 +2212,10 @@ class BaseSession:
             # bypasses wreq entirely. None need FingerprintManager.
             self._fingerprint = None
         else:
-            self._fingerprint = FingerprintManager(emulation or DEFAULT_EMULATION)
+            self._fingerprint = FingerprintManager(
+                emulation or DEFAULT_EMULATION,
+                chromeos=_claims_chromeos(browser_solver),
+            )
 
         # Opt-in fingerprint pool: a fixed list of Emulation identities to
         # rotate through on failure with per-identity backoff, INSTEAD of the
@@ -3245,6 +3254,7 @@ class BaseSession:
                 ua,
                 ch_major_version=self._fingerprint.ch_version_override,
                 ch_full_version=self._fingerprint.ch_full_version_override,
+                ch_user_agent=self._fingerprint.ua_override,
             )
             return env
         # Non-Emulation identity profile (Safari / iOS Safari / Dart /
@@ -5348,7 +5358,9 @@ class BaseSession:
         Restores Chrome TLS identity with a different version than default.
         """
         self._safari_identity = None
-        self._fingerprint = FingerprintManager(DEFAULT_EMULATION)
+        self._fingerprint = FingerprintManager(
+            DEFAULT_EMULATION, chromeos=_claims_chromeos(self._browser_solver)
+        )
         self._fingerprint.rotate()
         self.headers = (
             dict(self._chrome_headers)
@@ -5379,7 +5391,9 @@ class BaseSession:
         so their headers ride every rotated family.
         """
         self._safari_identity = None
-        self._fingerprint = FingerprintManager(emulation)
+        self._fingerprint = FingerprintManager(
+            emulation, chromeos=_claims_chromeos(self._browser_solver)
+        )
         family = emulation_family(emulation)
         if self._chrome_headers is not None and self._user_headers:
             # User passed explicit headers= -- honor the full-replace contract.

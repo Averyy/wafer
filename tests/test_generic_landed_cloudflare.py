@@ -65,6 +65,10 @@ class TestGenericSolveLandedOnCloudflare:
         _result, dispatched = _solve([(URL, 403, dict(CHALLENGE_HEADERS))])
         assert dispatched == ["cloudflare"]
 
+    def test_the_result_names_the_page_the_solve_ended_on(self):
+        result, _dispatched = _solve([(URL, 403, dict(CHALLENGE_HEADERS))])
+        assert result.page_url == URL
+
     def test_marked_challenge_at_429_gets_cloudflare_handler(self):
         _result, dispatched = _solve([(URL, 429, dict(CHALLENGE_HEADERS))])
         assert dispatched == ["cloudflare"]

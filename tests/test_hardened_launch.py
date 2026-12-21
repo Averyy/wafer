@@ -449,6 +449,50 @@ class TestSolverUsesTheSharedConfig:
         finally:
             solver.close()
 
+    @pytest.mark.parametrize("headless", [False, True])
+    def test_chromeos_is_claimed_from_launch(self, headless):
+        with (
+            patch("wafer.browser._solver.sys.platform", "linux"),
+            patch("wafer.browser._solver._linux_gpu_available", return_value=False),
+            patch(
+                "wafer.browser._solver._browser_executable_version",
+                return_value="158.0.8127.138",
+            ),
+        ):
+            solver = BrowserSolver(headless=headless, platform="chromeos")
+            claimed = (
+                "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+            )
+            playwright = MagicMock()
+            playwright.chromium.launch.return_value = _browser_reporting(claimed)
+            try:
+                with (
+                    patch("patchright.sync_api.sync_playwright") as sync_playwright,
+                    patch.object(solver, "_ensure_browser_installed"),
+                    patch.object(
+                        solver, "_browser_executable", return_value="/bin/chrome"
+                    ),
+                ):
+                    sync_playwright.return_value.start.return_value = playwright
+                    solver._ensure_browser()
+                (launch,) = playwright.chromium.launch.call_args_list
+                assert f"--user-agent={claimed}" in launch.kwargs["args"]
+                assert solver.browser_identity[0] == claimed
+                assert solver._overrides_user_agent()
+            finally:
+                solver.close()
+
+    @pytest.mark.parametrize(
+        ("host", "platform"), [("darwin", "chromeos"), ("linux", "windows")]
+    )
+    def test_a_platform_the_host_cannot_present_is_refused(self, host, platform):
+        with (
+            patch("wafer.browser._solver.sys.platform", host),
+            pytest.raises(ValueError, match="platform"),
+        ):
+            BrowserSolver(platform=platform)
+
     def test_timezone_reaches_the_browser_process(self):
         # Set the browser process's native clock, rather than a page-only
         # override that can disagree with frames or workers.

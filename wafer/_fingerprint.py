@@ -96,11 +96,18 @@ _UA_PLATFORM_TOKENS = {
     "Darwin": "Macintosh; Intel Mac OS X 10_15_7",
     "Windows": "Windows NT 10.0; Win64; x64",
     "Linux": "X11; Linux x86_64",
+    "ChromeOS": "X11; CrOS x86_64 14541.0.0",
 }
 
 
-def host_user_agent(major_version: int) -> str:
-    """Build a UA-reduced Chrome User-Agent string for the host platform.
+def is_chromeos_user_agent(user_agent: str | None) -> bool:
+    """Whether *user_agent* is Chrome's on Chrome OS."""
+    return "(X11; CrOS " in (user_agent or "")
+
+
+def host_user_agent(major_version: int, system: str | None = None) -> str:
+    """Build a UA-reduced Chrome User-Agent string for the host platform, or
+    for *system*, a key of ``_UA_PLATFORM_TOKENS``.
 
     Chrome's UA Reduction freezes the platform token and collapses the
     version to ``MAJOR.0.0.0``, so this reproduces what wreq's Chrome
@@ -108,7 +115,7 @@ def host_user_agent(major_version: int) -> str:
     to supply its own UA (urllib doesn't go through wreq's Emulation).
     """
     token = _UA_PLATFORM_TOKENS.get(
-        platform.system(), _UA_PLATFORM_TOKENS["Windows"]
+        system or platform.system(), _UA_PLATFORM_TOKENS["Windows"]
     )
     return (
         f"Mozilla/5.0 ({token}) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -449,6 +456,26 @@ _HOST_ARCH = _detect_arch()
 _HOST_BITNESS = _detect_bitness()
 _HOST_PLATFORM_VERSION = _detect_platform_version()
 
+_CHROMEOS_BUILDS = {
+    150: "16700.74.0",
+    152: "16765.51.0",
+    154: "16805.36.0",
+    156: "16836.33.0",
+    158: "16868.42.0",
+}
+
+
+def _hint_platform(user_agent: str | None, major: int) -> tuple[str, str]:
+    """``sec-ch-ua-platform`` and its version, quoted, for a browser that sends
+    *user_agent*: Chrome OS's when that says so, else the host's. A Chrome
+    with no Chrome OS build of its own gets the newest one before it."""
+    if not is_chromeos_user_agent(user_agent):
+        return _HOST_PLATFORM, _HOST_PLATFORM_VERSION
+    known = [version for version in _CHROMEOS_BUILDS if version <= major]
+    build = _CHROMEOS_BUILDS[max(known) if known else min(_CHROMEOS_BUILDS)]
+    return '"Chrome OS"', f'"{build}"'
+
+
 # navigator.platform values per OS (for CDP Emulation.setUserAgentOverride).
 _NAVIGATOR_PLATFORM: dict[str, str] = {
     "Darwin": "MacIntel",
@@ -500,8 +527,9 @@ def cdp_ua_metadata(
         major, full_version_override=real_full,
     )
 
-    system = platform.system()
+    system = "Linux" if is_chromeos_user_agent(ua) else platform.system()
     nav_platform = _NAVIGATOR_PLATFORM.get(system, "Linux x86_64")
+    hint_platform, hint_platform_version = _hint_platform(ua, major)
 
     return {
         "userAgent": ua,
@@ -510,13 +538,14 @@ def cdp_ua_metadata(
             "brands": _parse_header_brands(generate_sec_ch_ua(major)),
             "fullVersionList": _parse_header_brands(full_version_list),
             "fullVersion": real_full,
-            "platform": _HOST_PLATFORM.strip('"'),
-            "platformVersion": _HOST_PLATFORM_VERSION.strip('"'),
+            "platform": hint_platform.strip('"'),
+            "platformVersion": hint_platform_version.strip('"'),
             "architecture": _HOST_ARCH.strip('"'),
             "bitness": _HOST_BITNESS.strip('"'),
             "model": "",
             "mobile": False,
             "wow64": False,
+            "formFactors": ["Desktop"],
         },
     }
 
@@ -1690,11 +1719,16 @@ def chrome_full_version_from_ua(user_agent: str) -> str | None:
 
 
 class FingerprintManager:
-    """Manages Emulation profile selection, rotation on 403, and pinning."""
+    """Manages Emulation profile selection, rotation on 403, and pinning.
 
-    def __init__(self, initial: Emulation | None = None):
+    With *chromeos* every Chrome identity says Chrome OS instead of the host,
+    before a solve, after a reset and on every rotated Chrome profile alike.
+    """
+
+    def __init__(self, initial: Emulation | None = None, *, chromeos: bool = False):
         if initial is None:
             initial = CHROME_PROFILES[0][1]
+        self._chromeos = chromeos
         self._current = initial
         self._pinned = False
         # True while the only pin is a BrowserSolver preflight's alignment:
@@ -1732,7 +1766,16 @@ class FingerprintManager:
 
         Set by :meth:`pin_to_browser` so a browser-solved session replays
         the solving browser's exact UA (WAF clearance cookies are UA-bound).
+        Without one, a manager for Chrome OS names it for a Chrome profile.
         """
+        version = self.presented_version
+        if (
+            self._ua_override is None
+            and self._chromeos
+            and version is not None
+            and emulation_family(self._current) == "chrome"
+        ):
+            return host_user_agent(version, "ChromeOS")
         return self._ua_override
 
     @property
@@ -1912,11 +1955,14 @@ class FingerprintManager:
         # (pin_to_browser always pins a Chrome emulation); Edge keeps its
         # distinct-build behaviour.
         chromium_full = self._ch_full_version_override
+        hint_platform, hint_platform_version = _hint_platform(
+            self.ua_override, ver
+        )
         hints = {
             # Low-entropy (always sent by Chromium browsers)
             "sec-ch-ua": generate_sec_ch_ua(ver, brand=brand),
             "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": _HOST_PLATFORM,
+            "sec-ch-ua-platform": hint_platform,
             # High-entropy (sent after Accept-CH / Critical-CH)
             "sec-ch-ua-arch": _HOST_ARCH,
             "sec-ch-ua-bitness": _HOST_BITNESS,
@@ -1930,7 +1976,7 @@ class FingerprintManager:
                 )
             ),
             "sec-ch-ua-model": '""',
-            "sec-ch-ua-platform-version": _HOST_PLATFORM_VERSION,
+            "sec-ch-ua-platform-version": hint_platform_version,
         }
         if not high_entropy:
             return {k: v for k, v in hints.items() if k not in HIGH_ENTROPY_HINTS}
@@ -1948,6 +1994,7 @@ def build_fingerprint_envelope(
     *,
     ch_major_version: int | None = None,
     ch_full_version: str | None = None,
+    ch_user_agent: str | None = None,
 ) -> dict:
     """Build the coherent client-identity envelope for an Emulation profile.
 
@@ -1960,6 +2007,8 @@ def build_fingerprint_envelope(
     version (and full build) independently of ``emulation``. wafer sets them
     after a browser solve so the envelope reflects the solving browser's real
     version even when it is newer than any wreq Emulation (Chrome family only).
+    ``ch_user_agent`` is that browser's own user agent, which names the
+    client hints' platform (``BrowserSolver(platform="chromeos")``).
 
     Keys (always present):
 
@@ -2036,6 +2085,7 @@ def build_fingerprint_envelope(
     # Chrome browser-solve override: "Chromium" carries the same real build as
     # "Google Chrome" (see sec_ch_ua_headers). None keeps the static table.
     chromium_full = ch_full_version
+    hint_platform, hint_platform_version = _hint_platform(ch_user_agent, ver)
     full_version_list = generate_sec_ch_ua_full_version_list(
         ver,
         brand=brand,
@@ -2046,17 +2096,17 @@ def build_fingerprint_envelope(
         {
             "sec_ch_ua": generate_sec_ch_ua(ver, brand=brand),
             "sec_ch_ua_mobile": "?0",
-            "sec_ch_ua_platform": _HOST_PLATFORM,
+            "sec_ch_ua_platform": hint_platform,
             "full_version_list": full_version_list,
-            "platform_version": _HOST_PLATFORM_VERSION,
+            "platform_version": hint_platform_version,
             "user_agent_data": {
                 "brands": _parse_header_brands(
                     generate_sec_ch_ua(ver, brand=brand)
                 ),
                 "fullVersionList": _parse_header_brands(full_version_list),
                 "mobile": False,
-                "platform": _HOST_PLATFORM.strip('"'),
-                "platformVersion": _HOST_PLATFORM_VERSION.strip('"'),
+                "platform": hint_platform.strip('"'),
+                "platformVersion": hint_platform_version.strip('"'),
                 "architecture": _HOST_ARCH.strip('"'),
                 "bitness": _HOST_BITNESS.strip('"'),
                 "model": "",

@@ -1890,6 +1890,9 @@ class AsyncSession(BaseSession):
             except Exception as exc:
                 logger.debug("Failed to seed native-TLS jar (%s)", type(exc).__name__)
 
+        if use_solve_origin and not render and (self._solve_origin or state_only):
+            self._record_url(getattr(result, "page_url", None) or embedder or url)
+
         # Passthrough: browser got validated real content.
         if passthrough:
             # Whether another request can use what this left in the jar. A

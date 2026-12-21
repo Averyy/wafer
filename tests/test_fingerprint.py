@@ -258,6 +258,81 @@ class TestPlatformVersion:
         assert envelope["user_agent_data"]["platformVersion"] == ""
 
 
+class TestChromeOSIdentity:
+    UA = (
+        "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+    )
+
+    def test_page_requests_and_envelope_agree(self):
+        from wafer import _fingerprint
+
+        params = _fingerprint.cdp_ua_metadata(self.UA, "158.0.8127.138")
+        page = params["userAgentMetadata"]
+        manager = FingerprintManager(initial=Emulation.Chrome154)
+        manager.pin_to_browser(self.UA, 158, "158.0.8127.138")
+        headers = manager.sec_ch_ua_headers()
+        envelope = _fingerprint.build_fingerprint_envelope(
+            Emulation.Chrome154,
+            self.UA,
+            ch_major_version=158,
+            ch_full_version="158.0.8127.138",
+            ch_user_agent=self.UA,
+        )
+
+        assert params["platform"] == "Linux x86_64"
+        assert page["platform"] == "Chrome OS"
+        assert page["platformVersion"] == "16868.42.0"
+        assert headers["sec-ch-ua-platform"] == '"Chrome OS"'
+        assert headers["sec-ch-ua-platform-version"] == '"16868.42.0"'
+        assert envelope["sec_ch_ua_platform"] == '"Chrome OS"'
+        assert envelope["user_agent_data"]["platform"] == "Chrome OS"
+        assert envelope["user_agent_data"]["platformVersion"] == "16868.42.0"
+
+    def test_a_session_claims_it_whether_or_not_a_solve_pinned_it(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from unittest.mock import patch
+
+        from wafer import SyncSession
+        from wafer.browser import BrowserSolver
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(
+                    (self.headers["User-Agent"], self.headers["sec-ch-ua-platform"])
+                )
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        with patch("wafer.browser._solver.sys.platform", "linux"):
+            solver = BrowserSolver(platform="chromeos")
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/"
+            with SyncSession(browser_solver=solver, max_retries=0) as session:
+                session.get(url)
+                session._retire_session("127.0.0.1")
+                session.get(url)
+                session._switch_to_chrome()
+                session._rebuild_client()
+                session.get(url)
+        finally:
+            solver.close()
+            server.shutdown()
+            server.server_close()
+
+        assert len(seen) == 3
+        assert all("(X11; CrOS x86_64 14541.0.0)" in agent for agent, _ in seen)
+        assert {platform for _, platform in seen} == {'"Chrome OS"'}
+
+
 class TestChromeVersion:
     def test_known_profile(self):
         assert chrome_version(Emulation.Chrome145) == 145

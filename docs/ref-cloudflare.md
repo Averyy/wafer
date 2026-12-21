@@ -178,6 +178,46 @@ earlier draft's run, on a quieter machine).
 - The page-Turnstile recovery of a block does not take a turn.
 - `SyncSession` is not thread-safe, so it has no concurrent requests to coordinate.
 
+## Linux browsers on server addresses (2026-12-21)
+
+From about 13:50 UTC on 2026-12-21 www.digikey.com's challenge stopped letting Linux browsers
+through from server addresses. The challenge's own POST answers 200 and sets `cf_clearance`,
+the page reloads, and that GET gets `403` + `cf-mitigated: challenge` again: 5 to 7 rounds, the
+waits doubling, until the page says "Stuck looping?". A solve that works ends in a main-document
+POST answered 200 instead.
+
+One visit per machine, on GitHub's hosted runners unless noted:
+
+| Browser | Address | Passed |
+|---|---|---|
+| Google Chrome 158, no automation, real X11 click | server, Linux | 0 of 3 |
+| Firefox 161, no automation, real X11 click | server, Linux | 0 of 2 |
+| Chrome for Testing 159, no automation (cleared with no click) | server, Linux | 0 of 2 |
+| wafer 0.7.21 and 0.8.2, Chrome 158 and 159, Patchright 1.59.1 and 1.64.4 | server, Linux | 0 of 10 |
+| wafer 0.8.2 | server, macOS and Windows | 2 of 2 |
+| wafer 0.8.2 | home, macOS and a Linux container | all |
+| wafer 0.8.2 saying Chrome OS | server, Linux | 5 of 5 |
+| the same through `platform="chromeos"`, Chrome 158 and 159 | server, Linux | 5 of 5 |
+| wafer 0.8.2 saying Chrome OS, in the service's own image | commercial VPS, Linux | 1 of 1, 10.2 s |
+| wafer 0.8.2 saying Windows | server, Linux | 1 of 1 |
+| wafer 0.8.2 saying macOS | server, Linux | 0 of 1 |
+| wafer 0.8.2 saying Linux, beside the claims | server, Linux | 0 of 3 |
+
+So what the browser says it runs on is weighed together with the address. Neither the versions
+nor the automation decide it, and no solver change clears it while the browser says Linux.
+Why macOS fails is not known: that claim contradicts `navigator.platform`, and so does Windows,
+which passed.
+
+`BrowserSolver(platform="chromeos")` is the way through. It stays opt-in: other sites were not
+measured with it. Chrome OS ships only even Chrome versions (158 was its stable that day, with
+no 159), so an even one is the pairing that exists; 159 passed too.
+
+After the clearance, F5 on the same site answers an API call that has no `Referer` with
+`"Invalid Request."` (400, 18 bytes) every time, and the same call with `Referer:
+https://www.digikey.com/` with 200 (alternating, 5 of 5). The earlier note that the first call
+fails and the second passes was that rule: wafer before 0.8.0 sent the first call's URL as the
+second's Referer.
+
 ## A block the site's own page clears
 
 A block is usually final, and wafer spends no retry or rotation on it. But the rule behind

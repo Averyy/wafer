@@ -4,6 +4,28 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.3 - 2026-12-21
+
+### Added
+
+- `BrowserSolver(platform="chromeos")` presents a Linux host's Chrome as Chrome on
+  Chrome OS, and so do the sessions that use it, from their first request. For a
+  site that refuses Linux browsers on server addresses: since 2026-12-21 one
+  site's Cloudflare challenge loops for them, plain Google Chrome and Firefox
+  included.
+- `SolveResult.page_url`: the address the browser's page ended on.
+
+### Fixed
+
+- The page `browser_prime()` opens is the Referer of the session's next request
+  to its host, at the address it ended on, and so is `solve_origin` after a solve
+  there. The next API call went out with none, and since 0.8.0 stopped using the
+  previous API call's URL, so did every one after it: a site whose API wants one
+  refused them all.
+- A browser wafer gives an identity to reports the `Desktop` form factor in
+  `navigator.userAgentData`, as Chrome does. Headless reported none anywhere,
+  and headed Chrome for Testing and Chromium none in workers.
+
 ## 0.8.2 - 2026-12-12
 
 ### Added

@@ -67,7 +67,11 @@ from wafer._challenge import (
 )
 from wafer._cookies import browser_cookie_matches_host, registrable_domain
 from wafer._errors import ResponseTooLarge, TooManyRedirects
-from wafer._fingerprint import chrome_full_version
+from wafer._fingerprint import (
+    chrome_full_version,
+    host_user_agent,
+    is_chromeos_user_agent,
+)
 from wafer._markup import (
     executable_scripts,
     loaded_resources,
@@ -2480,8 +2484,12 @@ def hardened_launch_config(
     (Chrome 159, loopback, 2026-12-10). With ``proxied`` it raises
     ``ValueError``.
 
-    ``user_agent`` matters only when ``headless``. Chrome puts ``HeadlessChrome``
-    in its own user agent whenever the ``--headless`` switch is present, and
+    ``user_agent`` matters only when ``headless``, or on Linux to present Chrome
+    as Chrome OS's: headed, only a Chrome OS one is passed on
+    (:class:`BrowserSolver`'s ``platform="chromeos"``), and
+    :func:`harden_page` gives pages and workers the client hints to match.
+    Headless, Chrome puts ``HeadlessChrome`` in its own user agent whenever the
+    ``--headless`` switch is present, and
     that default reaches every target nothing overrides before it runs: a
     service worker's script fetch and ``navigator.userAgent``, and everything
     a shared worker does. Passing the browser's own user agent, scrubbed with
@@ -2489,7 +2497,7 @@ def hardened_launch_config(
     it. Read it from a first launch rather than composing one, so the version
     stays truthful. Chrome then sends only low-entropy client hints by
     default; :func:`harden_page` restores the full set on every page, iframe
-    and worker it can reach. Headed Chrome needs neither.
+    and worker it can reach. Headed Chrome otherwise needs neither.
 
     This requires a full Chrome (``channel="chrome"`` or ``executable_path``).
     Playwright's default ``headless=True`` binary is chrome-headless-shell,
@@ -2637,6 +2645,8 @@ def hardened_launch_config(
         # conventional maximized desktop state so screen, outer-window, and
         # viewport geometry form one coherent envelope.
         args.append("--start-maximized")
+        if is_chromeos_user_agent(user_agent):
+            args.append(f"--user-agent={user_agent}")
 
     return HardenedLaunch(
         args=tuple(args),
@@ -4135,6 +4145,7 @@ class SolveResult:
     # real browser content without minting x5sec). The session must merge
     # cookies without pinning or rebuilding.
     challenge_absent: bool = False
+    page_url: str | None = None
 
 
 @dataclass
@@ -4148,6 +4159,16 @@ class InterceptResult:
     cookies: list[dict]
     responses: list[CapturedResponse]
     user_agent: str
+
+
+def _page_address(page) -> str | None:
+    """The address *page* shows, or None when it is not a site's page."""
+    try:
+        address = str(page.url)
+        scheme = urlsplit(address).scheme
+    except Exception:
+        return None
+    return address if scheme in ("http", "https") else None
 
 
 def _current_document(document_responses: list, navigation_response):
@@ -4249,6 +4270,7 @@ class BrowserSolver:
         egress_guard_proxy: str | None = None,
         executable_path: str | os.PathLike[str] | None = None,
         timezone: str | None = None,
+        platform: str | None = None,
     ):
         try:
             import patchright  # noqa: F401
@@ -4323,6 +4345,14 @@ class BrowserSolver:
         # The browser process's TZ: Chrome reads it natively, so every frame
         # and worker agrees, and the caller's own clock is left alone.
         self._timezone = timezone
+        if platform not in (None, "chromeos"):
+            raise ValueError('platform must be None or "chromeos"')
+        if platform is not None and not sys.platform.startswith("linux"):
+            raise ValueError(
+                'platform="chromeos" needs a Linux host: Chrome elsewhere '
+                "reports its own navigator.platform in workers"
+            )
+        self._platform = platform
         self._utc_clock_warned = False
         # Set when the driver process died under a busy worker, which can
         # never return (see _recover_timed_out_worker).
@@ -4366,6 +4396,12 @@ class BrowserSolver:
         """Browser-only local egress guard, not an upstream identity proxy."""
 
         return self._egress_guard_proxy
+
+    @property
+    def platform(self) -> str | None:
+        """``"chromeos"`` when Chrome is presented as Chrome OS's, else None."""
+
+        return self._platform
 
     @property
     def browser_identity(self) -> tuple[str, str] | None:
@@ -4498,9 +4534,10 @@ class BrowserSolver:
         Chrome for Testing and Chromium report brands of their own. One that
         updated under a running solver does too: a relaunch keeps the identity
         sessions are pinned to (see ``_ensure_browser``), not the new Chrome's.
+        So does one presented as Chrome OS.
         """
 
-        if self._headless:
+        if self._headless or self._platform:
             return True
         if self._browser is not None and (
             self._browser.version != self._browser_version
@@ -4660,6 +4697,14 @@ class BrowserSolver:
         )
         if linux and self._linux_gpu is None:
             self._linux_gpu = _linux_gpu_available()
+        if self._platform and self._browser_ua is None:
+            version = _browser_executable_version(
+                self._browser_executable(),
+                None if deadline is None else max(0.1, deadline - time.monotonic()),
+            )
+            self._browser_ua = host_user_agent(
+                int(version.split(".")[0]), "ChromeOS"
+            )
 
         try:
             logger.debug("Starting playwright driver...")
@@ -4703,7 +4748,11 @@ class BrowserSolver:
                         # session it serves goes direct (configure_direct):
                         # a resolve= session's wreq takes no proxy.
                         direct=not proxied and not on_environment,
-                        user_agent=self._browser_ua if self._headless else None,
+                        user_agent=(
+                            self._browser_ua
+                            if self._headless or self._platform
+                            else None
+                        ),
                         viewport=self._solver_viewport(),
                         gpu=self._linux_gpu,
                         webgl=webgl is not False,
@@ -6451,6 +6500,7 @@ class BrowserSolver:
                         extras=None,
                         response=captured,
                         browser_version=self._browser_version,
+                        page_url=_page_address(page),
                     )
 
                 # Kasada on a signed API: the server wants the SDK's
@@ -7158,6 +7208,7 @@ class BrowserSolver:
                         passthrough_without_clearance
                         or (challenge_absent and captured is not None)
                     ),
+                    page_url=_page_address(page),
                 )
 
             except (ResponseTooLarge, TooManyRedirects):
@@ -8139,6 +8190,7 @@ class BrowserSolver:
             ),
             browser_version=self._browser_version,
             challenge_absent=True,
+            page_url=_page_address(page),
         )
 
     def _dispatch_challenge(

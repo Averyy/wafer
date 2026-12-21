@@ -602,7 +602,8 @@ Header rules: Chrome, Edge, Firefox, `Profile.SAFARI`, `Profile.IOS_SAFARI`.
   `cookies=`, `query=`) are dropped to another host or port or from https to
   http (an http to https upgrade on default ports keeps them), on every
   transport. Hops keep the first request's Referer, trimmed
-- **Referer** - the last HTML page fetched or rendered on that host (never an
+- **Referer** - the last HTML page fetched, rendered, primed
+  (`browser_prime()`) or solved on (`solve_origin`) on that host (never an
   API or other non-HTML response, an empty-body 4xx/5xx, or a challenge page
   returned unsolved; a browser page counts at the address its script left),
   trimmed as browsers do (origin only to another port or scheme, none from
@@ -794,6 +795,12 @@ solver = BrowserSolver(
                           # region. None inherits the process TZ, but UTC by
                           # default (no TZ set) becomes Europe/London (some
                           # WAFs refuse UTC); an explicit TZ=UTC is kept
+    platform=None,        # "chromeos" (Linux hosts only, else ValueError):
+                          # the browser and every Chrome identity of the
+                          # sessions using it say Chrome OS. For a site that
+                          # refuses Linux browsers, e.g. a Cloudflare
+                          # challenge that comes back after every clearance
+                          # on a server
 )
 session = SyncSession(browser_solver=solver)
 resp = session.get("https://protected-site.com")  # solves automatically
@@ -802,7 +809,7 @@ solver.preflight() -> None         # launch and validate without navigating
 solver.browser_identity -> tuple[str, str] | None  # (user_agent, full_version)
 solver.runtime_ready -> bool       # Chrome connected; non-blocking
 solver.close(timeout: float | None = None) -> bool
-solver.proxy_server, solver.egress_guard_proxy -> str | None
+solver.proxy_server, solver.egress_guard_proxy, solver.platform -> str | None
 solver.configure_proxy(proxy), solver.configure_egress_guard(proxy)  # pre-launch
 solver.configure_direct()          # pre-launch: serves a session that goes direct
 solver.proxy_matches(proxy: str | None) -> bool
@@ -866,6 +873,7 @@ result.response         # CapturedResponse | None: .url (the URL the body
                         # .set_cookie (list[str]) .history ([(status, url)]
                         # for the browser's redirect hops)
 result.challenge_absent # bool: no clearance was earned (nothing to pin)
+result.page_url         # str | None: the address the page ended on (solve())
 
 solver.render(url, timeout=None, max_size=None, challenge_budget=None)
 # same SolveResult, or None with no document (an unreachable URL included);
@@ -918,7 +926,8 @@ hardened_launch_config(*, headless,       # required
                       # it overrides a launch proxy=, so only without one;
                       # with proxied=True it raises ValueError
     platform=None,    # sys.platform
-    user_agent=None,  # headless only; without it workers say HeadlessChrome
+    user_agent=None,  # headless, where workers else say HeadlessChrome; or a
+                      # Chrome OS one on Linux, to present that
     viewport=None,    # headless macOS: page (width, height)
     gpu=None,         # Linux: auto-detects a /dev/dri render node
     webgl=True,       # Linux without a GPU: False for DataDome sites

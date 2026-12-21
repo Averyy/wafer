@@ -194,7 +194,7 @@ The request around that handshake is the browser's too:
 - **Client hints.** `sec-ch-ua` is generated for the emulated Chrome version with Chromium's GREASE algorithm. Low-entropy hints go on every request to a secure context; high-entropy ones only to an origin that asked with `Accept-CH` (a `Critical-CH` response is resent once).
 - **Secure contexts.** Client hints and `Sec-Fetch-*` go only to https and loopback URLs. Any other `http://` URL gets neither, with `Accept-Encoding: gzip, deflate`, decided again on every redirect hop, and every `http://` URL (and an https server that answers only HTTP/1.1) gets the browser's HTTP/1.1 request shape.
 - **Path and query** go as the browser writes them: dot segments resolved, non-ASCII percent-encoded as UTF-8 (`/crème?q=é` as `/cr%C3%A8me?q=%C3%A9`). `resp.url` keeps your spelling.
-- **Referer** is set from the last HTML page fetched or rendered on the same host, with the `Sec-Fetch-Site` it implies, trimmed as browsers trim it (only the origin to another port or scheme, nothing from https to http). API responses, empty-body error pages and challenge pages never become one; a redirect hop keeps the first request's Referer.
+- **Referer** is set from the last HTML page on the same host that was fetched, rendered, or opened by `browser_prime()` or a `solve_origin` solve, with the `Sec-Fetch-Site` it implies, trimmed as browsers trim it (only the origin to another port or scheme, nothing from https to http). API responses, empty-body error pages and challenge pages never become one; a redirect hop keeps the first request's Referer.
 - **Origin.** Any method but GET and HEAD, outside embed mode, is a form submission from that page and carries its `Origin` (or `null` where browsers send it), on every redirect hop that keeps the method. A POST a 301 or 302 moved, and any method but GET and HEAD a 303 moved, goes on as a GET with no body, as Fetch has it. A POST with no page before it sends no `Origin`; pass `headers={"Referer": form_page}` or fetch the page first.
 
 Your own header values are sent as given, and a header of your own goes after the browser's, in the order you gave. This covers Chrome, Edge and Firefox emulations and the Safari profiles, embed mode included. Exact header sets and orders, with the captures behind them, are in [docs/ref-sec-fetch.md](docs/ref-sec-fetch.md).
@@ -531,6 +531,8 @@ solver = BrowserSolver(
     timezone=None,        # IANA zone for the browser, e.g. "America/Toronto";
                           # None inherits the process clock; no guarantee of
                           # avoiding challenges
+    platform=None,        # "chromeos" presents a Linux host's Chrome as Chrome
+                          # OS's, for sites that refuse Linux browsers
 )
 # Non-blocking readiness signal for health checks: true after Chrome launches,
 # cleared on disconnect or close().

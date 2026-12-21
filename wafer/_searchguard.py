@@ -359,7 +359,7 @@ def solve_searchguard(
     is_chromium = "chrome/" in ua_lower and "firefox/" not in ua_lower
     platform = (
         "Win32" if "windows" in ua_lower
-        else "Linux x86_64" if "linux" in ua_lower
+        else "Linux x86_64" if "linux" in ua_lower or "; cros " in ua_lower
         else "MacIntel"
     )
     try:

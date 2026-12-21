@@ -152,7 +152,8 @@ https").
 - The first request to a host is an address-bar navigation (`none`, `?1`, no
   Referer).
 - Later requests carry the automatic Referer (the last HTML page fetched or
-  rendered on that host) with `Sec-Fetch-Site: same-origin` (a link click). It
+  rendered on that host, or opened there by `browser_prime()` or a
+  `solve_origin` solve, at the address it ended on) with `Sec-Fetch-Site: same-origin` (a link click). It
   is keyed by the canonical host (lowercase, no trailing dot, an IDN in
   punycode), so a page `render()` reports in punycode is found by a `get()` of
   the Unicode form, and `Example.com.` by `example.com`; it is stored as a
