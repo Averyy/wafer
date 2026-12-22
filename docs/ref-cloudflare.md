@@ -218,6 +218,96 @@ https://www.digikey.com/` with 200 (alternating, 5 of 5). The earlier note that 
 fails and the second passes was that rule: wafer before 0.8.0 sent the first call's URL as the
 second's Referer.
 
+### A day later (2026-12-22)
+
+The service on the VPS began to fail again while presenting Chrome OS, but only for part of the
+day. From its hourly counts, at about one solve per 30 minutes of steady use:
+
+| When (UTC) | Refused |
+|---|---|
+| 12-21 19:08 to 23:00 and 12-22 06:18 to 13:00 | 0 of about 21 |
+| 12-22 13:17 to 18:17 | 7 of about 16 |
+| 12-22 18:23 to 19:34, 8 test solves in the service's own image included | 0 of about 10 |
+
+The same image, address and Chrome passed 8 of 8 an hour after the last refusal, 4 with Chrome 159
+and 4 with 158, so none of those is refused outright. Not known: whether it follows the time of
+day, and whether other server addresses were refused in those hours too (GitHub's had passed 10 of
+10 on 12-21 between 17:08 and 17:46). Not the cause: load (the host was 85 to 88% idle), the number
+of requests (728 in an hour with no refusal, 101 in one with 8 challenges), or clicks that land
+before the checkbox is up (passed solves have them too).
+
+GitHub's Linux runners on 12-22, 18:56 to 19:30 UTC, wafer 0.8.3 (one Linux visit with a build of
+0.8.4):
+
+| Browser says | Passed |
+|---|---|
+| Chrome OS (`platform="chromeos"`), Chrome 159 and 158 | 13 of 13, 7 to 22 s each |
+| Linux | 0 of 5 |
+| Windows | 0 of 1 (it had passed the day before) |
+
+One machine ran five of those in about 80 seconds: Linux refused twice, each in a fresh context,
+then Chrome OS passed twice, then Windows refused. A refusal does not mark the address, and a
+fresh context does not help a browser whose identity is refused.
+
+What the page does, step by step:
+
+- **While it says "Verifying..."** (4 to 14 s) the widget takes no click: Playwright's click times
+  out, or lands and does nothing. The checkbox comes after that, and one click on it is enough. A
+  missed click is no sign of trouble.
+- **A pass** ends in a main-document POST answered 200, 1 to 2 s after the click. No click is
+  needed when Cloudflare serves the `non-interactive` type.
+- **A refusal** also sets `cf_clearance`, plus a `cf_chl_rc_ni` cookie, then reloads with GET and
+  gets `403` + `cf-mitigated: challenge` again, 12 to 18 s after the first document on the
+  runners and sooner from home (5 s in one run). Every later round is `non-interactive` with a
+  1x1 widget nobody can click, and the waits grow. No later round has been seen to pass.
+- A `401` from `/pat/` and a failed lookup of a `*.challenges.cloudflare.com` name happen in every
+  solve, passed ones included. Cloudflare documents both as expected.
+
+### A refused solve starts again in a fresh context
+
+`_refused_after_clearance` (`wafer/browser/_cloudflare.py`) reads a refusal off two challenge
+documents in a row: the second was fetched with GET, and that request carried both `cf_clearance`
+and a `cf_chl_rc_*` cookie. It holds for 6 of 6 refused solves recorded on 12-22 and for none of 19
+that passed. Two things that look close are not refusals:
+
+- **A next stage.** stackoverflow.com answers the challenge's form POST with a 429 and then a 403
+  (3 of 7 runs that day), all POSTs with no such cookie, and passes.
+- **A round that earned nothing.** The page may count a retry and reload without a clearance, and
+  the next round can pass. Not seen on a real site; the cookies are read off the request, not the
+  jar, so that a clearance arriving in the second round is not taken for a refused one.
+
+When at least 25 s are left (`_FRESH_CONTEXT_SECONDS`; passes take up to 22 s), the solve closes
+that context and tries once more in a new one, under the same deadline
+(`BrowserSolver._solve_on_worker`). The second try runs to the end of the time.
+
+Live on www.digikey.com from a home address (macOS), with only the first context made to say
+`HeadlessChrome`, 2 of 2: refused after 13.4 and 12.5 s, passed in the second context, 200 after
+20.2 and 22.4 s in one `get()`. With both made to say it, the call ended at 53.0 s of its 60 s. Not
+measured: the second try on Linux, and how often it passes where the identity itself is only
+sometimes refused. In the bad hours above, the service's next try, 5 to 22 minutes later, passed 4
+times of 7.
+
+The warning a stuck solve logs says which it was:
+
+```
+Browser solve gave up after 12.5s (challenge_type=cloudflare): last document HTTP 403, now at
+www.digikey.com/, title 'Just a moment...'; challenge documents 2, widget seen, clicks landed 2,
+missed 0, cf_clearance first set after 10.3s, refused: trying a fresh context
+```
+
+## Renewing a clearance before it expires
+
+Measured on www.digikey.com, one session on one server address (2026-12-22):
+
+- `browser_prime()` that fails leaves the old `cf_clearance` in place: the next request got 200
+  with no new solve.
+- Requests sent while a prime ran got 200 on the old clearance (3 of 3).
+- A prime that succeeds swaps in a new one. The old one was still accepted afterwards.
+
+So a session can renew in the background well before its clearance runs out, and retry a refused
+attempt while requests keep flowing. A request challenged while a prime runs waits for the shared
+browser and then solves again, since a prime is not counted as that request's solve.
+
 ## A block the site's own page clears
 
 A block is usually final, and wafer spends no retry or rotation on it. But the rule behind

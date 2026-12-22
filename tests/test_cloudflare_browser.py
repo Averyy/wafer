@@ -5,12 +5,17 @@ then Cloudflare can answer the form POST carrying it with a second challenge
 (429 with Turnstile, sometimes a 403 after that) before the real page.
 """
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from tests import test_browser
 from wafer._challenge import ChallengeType, detect_challenge
 from wafer.browser import _cloudflare
 from wafer.browser._cloudflare import cleared_in_passing, wait_for_cloudflare
+from wafer.browser._solver import _log_unsolved
 
 _URL = "https://stackoverflow.com/questions/1"
 _CHALLENGE_HTML = (
@@ -144,6 +149,165 @@ class TestPassThroughGrace:
         page = _page(lambda: [])
         with patch.object(_cloudflare, "_STALLED_CHALLENGE_SECONDS", 5.0):
             assert _run(page, [_doc(403, True)]) is False
+
+
+class TestStuckOnTheChallenge:
+    """www.digikey.com from a server address (2026-12-22): cf_clearance is set,
+    the page reloads, and Cloudflare serves the challenge again until the time
+    is up. A handler that overran it had the browser closed under it by the
+    caller's watchdog, and the next solve had to launch another."""
+
+    def _stuck(self, timeout_ms, click_lands):
+        page = _page(lambda: [{"name": "cf_clearance", "value": "x"}])
+        widget = MagicMock()
+        widget.url = "https://challenges.cloudflare.com/turnstile/f/x"
+        page.frames = [widget]
+        documents = [_doc(307, False), _doc(403, True), _doc(403, True)]
+        solver = MagicMock()
+        clock = _Clock(step=0.01)
+
+        def click(timeout):
+            if not click_lands:
+                clock.now += timeout / 1000
+                raise TimeoutError("another element takes the click")
+
+        def browse(_page, _state, seconds):
+            clock.now += seconds
+
+        widget.locator.return_value.click.side_effect = click
+        solver._replay_browse_chunk.side_effect = browse
+        with patch.object(
+            _cloudflare, "time", SimpleNamespace(monotonic=clock.monotonic)
+        ):
+            result = wait_for_cloudflare(
+                solver, page, timeout_ms, documents=documents
+            )
+        return result, page, clock.now
+
+    @pytest.mark.parametrize("seconds", [5, 6, 7, 8])
+    def test_it_ends_inside_its_budget(self, seconds):
+        result, _, elapsed = self._stuck(seconds * 1000, click_lands=False)
+        assert result is False
+        assert elapsed < seconds + 0.2
+
+    @pytest.mark.parametrize(
+        ("click_lands", "clicks"),
+        [(True, "clicks landed 2, missed 0"), (False, "clicks landed 0, missed 2")],
+    )
+    def test_the_warning_tells_a_refusal_from_a_missed_widget(
+        self, click_lands, clicks, caplog
+    ):
+        _, page, _ = self._stuck(7_000, click_lands=click_lands)
+        with caplog.at_level(logging.WARNING, logger="wafer"):
+            _log_unsolved(page, "cloudflare", [_doc(403, True)], 0.0, 7_000)
+        assert "challenge documents 2, widget seen" in caplog.text
+        assert clicks in caplog.text
+        assert "cf_clearance first set" in caplog.text
+
+
+class TestRefusedAfterClearance:
+    """The same site on a browser it lets through part of the time: the round
+    after a refusal never passes, a fresh context can."""
+
+    REFUSED = "__cf_bm=a; cf_clearance=x; cf_chl_rc_ni=1"
+
+    @staticmethod
+    def _challenge(method, status=403, sent=""):
+        return (_URL, status, SimpleNamespace(
+            headers={"cf-mitigated": "challenge"},
+            request=SimpleNamespace(
+                method=method, all_headers=lambda: {"cookie": sent}
+            ),
+        ))
+
+    def _wait(self, second, timeout_ms=60_000, may_restart=True):
+        page = _page(lambda: [
+            {"name": "cf_clearance", "value": "x"},
+            {"name": "cf_chl_rc_ni", "value": "1"},
+        ])
+        page._wafer_may_restart = may_restart
+        page._wafer_restart = False
+        documents = [self._challenge("GET"), second]
+        result = _run(page, documents, timeout_ms=timeout_ms, on_tick=lambda now: (
+            documents.append(_doc(200, False))
+            if now > 10 and len(documents) == 2 else None
+        ))
+        return result, page._wafer_restart
+
+    def test_a_reload_into_the_challenge_ends_the_context_early(self):
+        second = self._challenge("GET", sent=self.REFUSED)
+        assert self._wait(second) == (False, True)
+
+    @pytest.mark.parametrize(
+        ("second", "options"),
+        [
+            pytest.param(("POST", 429, REFUSED), {}, id="next stage"),
+            pytest.param(
+                ("GET", 403, "cf_chl_rc_ni=1"), {}, id="first round earned nothing"
+            ),
+            pytest.param(
+                ("GET", 403, REFUSED), {"timeout_ms": 24_000}, id="short of time"
+            ),
+            pytest.param(
+                ("GET", 403, REFUSED), {"may_restart": False}, id="last attempt"
+            ),
+        ],
+    )
+    def test_otherwise_it_waits_for_the_page(self, second, options):
+        assert self._wait(self._challenge(*second), **options) == (True, False)
+
+    def _solve(self, passes_on=None, cancelled=False):
+        navigation = test_browser.TestBrowserSolverFailClosed._cloudflare_navigation
+        solver, _, _, _ = navigation()
+        contexts = []
+
+        def context(**_kwargs):
+            _, opened, page, response = navigation(
+                response_url=_URL,
+                page_url=_URL,
+                cookies=[{"name": "cf_clearance", "value": f"try-{len(contexts) + 1}"}],
+            )
+            page.content.return_value = (
+                "<html><body>" + "the page " * 200 + "</body></html>"
+            )
+            response.headers = {"content-type": "text/html"}
+            contexts.append(opened)
+            return opened
+
+        def dispatch(page, *_args, **_kwargs):
+            page._wafer_restart = page._wafer_may_restart
+            solver._browser_interrupted = cancelled
+            return len(contexts) == passes_on
+
+        report = {}
+        try:
+            with (
+                patch.object(solver, "_create_context", side_effect=context),
+                patch.object(solver, "_setup_headless_patches"),
+                patch.object(solver, "_dispatch_challenge", side_effect=dispatch),
+            ):
+                result = solver._solve_on_worker(
+                    _URL, "cloudflare", timeout=30, report=report
+                )
+        finally:
+            solver.close()
+        return result, report, contexts
+
+    def test_a_refused_solve_passes_in_a_fresh_context(self):
+        result, report, contexts = self._solve(passes_on=2)
+        assert result.cookies[0]["value"] == "try-2"
+        assert "outcome" not in report
+        assert len(contexts) == 2
+        contexts[0].close.assert_called_once()
+
+    def test_a_second_refusal_is_the_answer(self):
+        result, report, contexts = self._solve()
+        assert result is None
+        assert report["outcome"] == "refused"
+        assert len(contexts) == 2
+
+    def test_a_caller_that_left_gets_no_second_context(self):
+        assert len(self._solve(cancelled=True)[2]) == 1
 
 
 class TestClearedInPassing:

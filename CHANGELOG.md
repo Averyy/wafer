@@ -4,6 +4,28 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.4 - 2026-12-22
+
+### Changed
+
+- When Cloudflare refuses a browser right after its challenge was solved (it
+  sets `cf_clearance`, then challenges the page's own reload), the solve stops
+  there and tries once more in a fresh context, inside the same `timeout=`, if
+  25 seconds or more are left. It used to wait out the time on rounds that never
+  passed. Challenges that come in stages are solved through as before.
+- The warning for an unsolved Cloudflare challenge also says how many challenge
+  documents came, whether the widget was seen, how many clicks landed and missed,
+  and when `cf_clearance` was first set.
+
+### Fixed
+
+- A Cloudflare solve that ran out of time could overrun its own limit by a few
+  seconds. The browser was then closed under it, and the next solve had to
+  launch another.
+- `render()` gave a challenge's solver all the time it had left. On a challenge
+  that never cleared, the browser was closed under it and the call raised
+  `ConnectionFailed`. It now raises `ChallengeDetected`, as documented.
+
 ## 0.8.3 - 2026-12-21
 
 ### Added

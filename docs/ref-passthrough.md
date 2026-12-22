@@ -6,7 +6,7 @@ the post-solve passthrough's, for a GET whose browser navigated to the URL itsel
 fallback's. They do not cover TMD (`_capture_tmd_browser_passthrough`) or Brave (`finish_brave`),
 which have their own, nor the passthrough of a page with no Cloudflare challenge at all
 (`_capture_navigation_passthrough`), which refuses any redirect behind the document. The code: the
-post-solve passthrough in `BrowserSolver._solve_on_worker`
+post-solve passthrough in `BrowserSolver._solve_once`
 with `_redirect_arrival`, `_redirect_hops`, `_follows_browser_redirects` and `_at_requested_page`
 (`wafer/browser/_solver.py`); `render()`'s `_render_redirects`, which applies the same helpers and
 reports its verdict as `CapturedResponse._another_page` (same file); and the get() fallback's

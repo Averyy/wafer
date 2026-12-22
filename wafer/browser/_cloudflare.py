@@ -29,6 +29,7 @@ _CHALLENGE_STATUSES = (403, 429, 503)
 # stage alone outlasted it, and the solve was reported as a pass-through in
 # the middle of the challenge (stackoverflow.com, 2026-11-03).
 _STALLED_CHALLENGE_SECONDS = 20.0
+_FRESH_CONTEXT_SECONDS = 25.0
 
 
 def _document_is_challenge(entry) -> bool:
@@ -78,6 +79,32 @@ def _next_stage_on_origin(documents, origin) -> bool:
     return origin is None or _origin(entries[-1][0]) == origin
 
 
+def _refused_after_clearance(documents) -> bool:
+    """Cloudflare set ``cf_clearance``, then challenged the reload that sent it.
+
+    A next stage answers the challenge's form POST instead, and does pass
+    (stackoverflow.com), as can a round after one that earned nothing. No round
+    after a refusal has been seen to pass (www.digikey.com, 2026-12-22). See
+    docs/ref-cloudflare.md.
+
+    Call it once per document. Patchright never answers a second read of a
+    request's raw headers after a failed one.
+    """
+    entries = list(documents or ())
+    if len(entries) < 2 or not all(
+        _document_is_challenge(entry) for entry in entries[-2:]
+    ):
+        return False
+    try:
+        request = entries[-1][2].request
+        if str(request.method).upper() != "GET":
+            return False
+        sent = str(request.all_headers().get("cookie", ""))
+    except Exception:
+        return False
+    return "cf_clearance=" in sent and "cf_chl_rc_" in sent
+
+
 def _marked_challenge(entry) -> bool:
     """A document Cloudflare marked ``cf-mitigated: challenge`` (no fallback)."""
     response = entry[2] if len(entry) > 2 else None
@@ -124,6 +151,36 @@ def _page_is_challenge(page) -> bool:
     )
 
 
+def _note_unsolved(
+    page,
+    documents,
+    iframe_seen: bool,
+    clicks: int,
+    missed: int,
+    cleared_after,
+    restarting: bool = False,
+) -> None:
+    """Leave the solver's unsolved warning what this handler saw.
+
+    Several challenge documents with ``cf_clearance`` set is Cloudflare
+    refusing the browser after each pass; one document and no landed click is
+    a widget that never asked for one. Missed clicks alone mean little: the
+    widget takes none while it says "Verifying...".
+    """
+    challenges = sum(_document_is_challenge(entry) for entry in list(documents or ()))
+    clearance = (
+        "cf_clearance never set"
+        if cleared_after is None
+        else f"cf_clearance first set after {cleared_after:.1f}s"
+    )
+    page._wafer_solve_note = (
+        f"challenge documents {challenges}, "
+        f"widget {'seen' if iframe_seen else 'never seen'}, "
+        f"clicks landed {clicks}, missed {missed}, {clearance}"
+        f"{', refused: trying a fresh context' if restarting else ''}"
+    )
+
+
 def wait_for_cloudflare(
     solver, page, timeout_ms: int, documents=None
 ) -> bool | None:
@@ -151,6 +208,10 @@ def wait_for_cloudflare(
     next stage; one after a redirect to another origin is left to the
     session's replay, as before.
 
+    A caller that can solve again sets ``page._wafer_may_restart``. A refusal
+    (see _refused_after_clearance) that leaves time for a fresh context then
+    ends this one early, with ``page._wafer_restart`` set.
+
     Returns ``True`` after authoritative solve evidence, ``False`` after an
     observed challenge fails to resolve, and ``None`` when no challenge iframe
     appears and (given *documents*) no challenge document is in the main
@@ -166,6 +227,10 @@ def wait_for_cloudflare(
     grace_deadline = time.monotonic() + 3.0
     iframe_seen = False
     last_click = -10.0
+    clicks = missed = 0
+    cleared_after = None
+    may_restart = getattr(page, "_wafer_may_restart", False) is True
+    refused = restarting = False
 
     rechallenge_logged = 0
     # When the newest document arrived, for the stall limit (the handler's
@@ -189,6 +254,8 @@ def wait_for_cloudflare(
         if clearance and not on_challenge:
             return True
         if clearance:
+            if cleared_after is None:
+                cleared_after = time.monotonic() - (grace_deadline - 3.0)
             entries = list(documents)
             if len(entries) > 1 and len(entries) != rechallenge_logged:
                 # The first document is the challenge the solve was sent
@@ -199,6 +266,10 @@ def wait_for_cloudflare(
                     "(HTTP %s); solving the next stage",
                     entries[-1][1],
                 )
+                refused = may_restart and _refused_after_clearance(entries)
+            if refused and deadline - time.monotonic() >= _FRESH_CONTEXT_SECONDS:
+                page._wafer_restart = restarting = True
+                break
 
         # Check if the challenge page has been replaced with real content
         # (title change or structural markers gone). A challenge document
@@ -226,13 +297,15 @@ def wait_for_cloudflare(
         if cf_frame is not None:
             iframe_seen = True
             now = time.monotonic()
-            if now - last_click >= 5.0:
+            click_ms = min(2000, int((deadline - now) * 1000))
+            if now - last_click >= 5.0 and click_ms >= 100:
                 try:
-                    cf_frame.locator("body").click(timeout=2000)
+                    cf_frame.locator("body").click(timeout=click_ms)
                     last_click = time.monotonic()
+                    clicks += 1
                     logger.debug("Clicked Cloudflare Turnstile")
                 except Exception:
-                    pass
+                    missed += 1
 
         # Early bail-out: no challenge iframe after grace period, and no
         # challenge document in the main frame either.
@@ -256,10 +329,15 @@ def wait_for_cloudflare(
                     "Cloudflare challenge did not move in %.0fs; giving up",
                     _STALLED_CHALLENGE_SECONDS,
                 )
-                return False
+                break
 
-        solver._replay_browse_chunk(page, state, 2)
+        solver._replay_browse_chunk(
+            page, state, min(2.0, max(0.0, deadline - time.monotonic()))
+        )
 
+    _note_unsolved(
+        page, documents, iframe_seen, clicks, missed, cleared_after, restarting
+    )
     return False
 
 

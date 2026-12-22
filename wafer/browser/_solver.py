@@ -590,15 +590,17 @@ def _log_unsolved(page, challenge_type, documents, started, budget_ms) -> bool:
         title = str(_quiet_read(page, "document.title"))[:80]
     except Exception:
         title = "?"
+    note = getattr(page, "_wafer_solve_note", None)
     logger.warning(
         "Browser solve %s after %.1fs (challenge_type=%s): last document "
-        "HTTP %s, now at %s, title %r",
+        "HTTP %s, now at %s, title %r%s",
         "ran out of time" if ran_out else "gave up",
         elapsed,
         challenge_type or "unknown",
         status,
         where,
         title,
+        f"; {note}" if isinstance(note, str) else "",
     )
     return ran_out
 
@@ -1082,8 +1084,7 @@ _RENDER_POST_SOLVE_SECONDS = 30.0
 
 # A gate page's challenged request (see _clear_challenged_fetch): the least
 # budget worth starting on, what is left unspent so a render() can still hand
-# the gate back (the Cloudflare wait runs in 2s steps), and how long the
-# reloaded gate has to be passed.
+# the gate back, and how long the reloaded gate has to be passed.
 _GATE_CLEARANCE_MIN_SECONDS = 6.0
 _GATE_RESERVE_SECONDS = 3.0
 _GATE_PASS_SECONDS = 15.0
@@ -6306,6 +6307,40 @@ class BrowserSolver:
         cookies: list[dict] | None = None,
         report: dict | None = None,
     ) -> SolveResult | None:
+        """Solve, and once more in a fresh context after a Cloudflare refusal.
+
+        Both share one deadline. See _solve_once for the arguments.
+        """
+        if timeout is None:
+            timeout = self._solve_timeout
+        deadline = _deadline if _deadline is not None else time.monotonic() + timeout
+        args = (url, challenge_type, timeout, embedder, replay, max_size)
+        restart = {"wanted": False}
+        result = self._solve_once(
+            *args, _deadline=deadline, cookies=cookies, report=report, restart=restart
+        )
+        if result is not None or not restart["wanted"] or self._browser_interrupted:
+            return result
+        if report is not None:
+            report.pop("outcome", None)
+        return self._solve_once(
+            *args, _deadline=deadline, cookies=cookies, report=report
+        )
+
+    def _solve_once(
+        self,
+        url: str,
+        challenge_type: str | None = None,
+        timeout: float | None = None,
+        embedder: str | None = None,
+        replay: dict | None = None,
+        max_size: int | None = None,
+        *,
+        _deadline: float | None = None,
+        cookies: list[dict] | None = None,
+        report: dict | None = None,
+        restart: dict | None = None,
+    ) -> SolveResult | None:
         """Solve a WAF challenge by navigating in a real browser.
 
         Returns SolveResult with cookies and user_agent, or None on
@@ -6329,6 +6364,10 @@ class BrowserSolver:
         of the original request. After earning cookies on the embedder, the
         solve replays it as a same-site XHR from that page and returns the
         response as a passthrough using the body bytes returned by the browser.
+
+        ``restart``: ``{"wanted": False}`` from a caller that can solve again.
+        ``"wanted"`` turns True when Cloudflare refused this context early
+        enough for another.
         """
         if not _valid_browser_url(url) or (
             embedder is not None and not _valid_browser_url(embedder)
@@ -6667,6 +6706,7 @@ class BrowserSolver:
                     )
                     dispatch_type = "cloudflare"
                 handler_started = time.monotonic()
+                page._wafer_may_restart = restart is not None
                 dispatch_result = self._dispatch_challenge(
                     page,
                     dispatch_type,
@@ -6674,6 +6714,8 @@ class BrowserSolver:
                     challenge_url=url,
                     documents=main_documents,
                 )
+                if restart is not None:
+                    restart["wanted"] = getattr(page, "_wafer_restart", False) is True
                 if dispatch_result is False and (
                     _log_unsolved(
                         page,
@@ -7553,9 +7595,9 @@ class BrowserSolver:
                         solved_challenge = True
                         from wafer._challenge import detect_challenge
 
-                        settle_deadline = min(
-                            overall_deadline,
-                            time.monotonic() + _RENDER_POST_SOLVE_SECONDS,
+                        settle_deadline = time.monotonic() + min(
+                            _handler_budget_ms(overall_deadline) / 1000,
+                            _RENDER_POST_SOLVE_SECONDS,
                         )
                         # The handler may have left the requested page itself
                         # in place: Akamai's refusal, retried, went on through
@@ -7904,8 +7946,7 @@ class BrowserSolver:
 
         from wafer._challenge import detect_challenge
 
-        remaining_ms = int((deadline - time.monotonic()) * 1000)
-        if remaining_ms <= 0:
+        if time.monotonic() >= deadline:
             return False
         # The real status first: TMD's punish page is only recognized at 200,
         # so classifying everything as 403 turned every Alibaba slider into a
@@ -7946,14 +7987,13 @@ class BrowserSolver:
         )
         if extend is not None:
             deadline = extend(challenge.value)
-            remaining_ms = int((deadline - time.monotonic()) * 1000)
         generic = challenge.value == "generic_js"
         before = _page_snapshot(page) if generic else None
         try:
             solved = self._dispatch_challenge(
                 page,
                 challenge.value,
-                remaining_ms,
+                _handler_budget_ms(deadline),
                 challenge_url=url,
                 documents=documents,
             )

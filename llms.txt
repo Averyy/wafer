@@ -276,7 +276,9 @@ Both are coroutines on AsyncSession and return False without
 the browser's cookies to the jar, keeping existing ones unless the browser
 sends the same name. True means state was imported (an add_cookie() cookie
 handed back unchanged does not count), NOT that your request will succeed:
-reissue it and validate.
+reissue it and validate. A `browser_prime()` that returns False leaves the jar
+as it was, and requests keep using it while the prime runs, so an AsyncSession
+can renew a clearance in the background before the old one expires.
 
 **Challenges inside API responses.** Responses typed as JSON, XML (not
 XHTML), plain text, markdown, JavaScript, CSS or CSV are never checked for a
@@ -817,14 +819,16 @@ solver.proxy_matches(proxy: str | None) -> bool
 
 Solves are serialized on one browser; a caller waiting past its budget gives
 up. Automatic solves keep up to 10% (max 5s) of the remaining timeout for the
-replay. A newer installed Chrome than the emulation is accepted; solves that
-earn clearance align the session's UA and hints to the browser. A
-`User-Agent` in session or per-request `headers=` raises `ValueError` unless
-the solver was preflighted and it equals `solver.browser_identity[0]`. On
-Linux without a GPU WebGL runs on SwiftShader, except for DataDome, met
-without WebGL (switching relaunches the browser). If Playwright's driver
-dies, wafer logs one ERROR, calls return None and `preflight()` raises:
-create a new solver.
+replay. A browser Cloudflare refuses (challenged again right after clearing)
+gets one more try in a fresh context when 25s or more are left (not in
+`render()`), so allow `timeout=60`. A newer installed Chrome than the emulation
+is accepted; solves that earn clearance align the session's UA and hints to the
+browser. A `User-Agent` in session or per-request `headers=` raises
+`ValueError` unless the solver was preflighted and it equals
+`solver.browser_identity[0]`. On Linux without a GPU WebGL runs on SwiftShader,
+except for DataDome, met without WebGL (switching relaunches the browser). If
+Playwright's driver dies, wafer logs one ERROR, calls return None and
+`preflight()` raises: create a new solver.
 
 **Proxies.** A solver on a proxy uses it for every host, NO_PROXY ones too;
 SOCKS4 and SOCKS5 with credentials raise `ValueError`. A session sets an

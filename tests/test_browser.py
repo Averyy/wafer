@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -12027,10 +12028,7 @@ class TestCloudflareEarlyBailout:
         cf_frame = MagicMock()
         cf_frame.url = "https://challenges.cloudflare.com/turnstile/v0/..."
         page.frames = [cf_frame]
-        # monotonic calls: deadline, grace_deadline,
-        # loop check, click throttle check, click timestamp,
-        # loop check (2nd iteration)
-        mock_mono.side_effect = [0.0, 0.0, 1.0, 1.0, 1.0, 2.0]
+        mock_mono.side_effect = itertools.count(0.0, 0.5)
 
         result = wait_for_cloudflare(solver, page, 30000)
         assert result is True
@@ -14337,6 +14335,30 @@ class TestRenderOnWorker:
         assert page.goto.call_count == 2
         assert b"replayed page" in result.response.body
 
+    def test_a_challenge_a_solve_left_up_is_answered_in_time(self):
+        """The wait after the solve ran to the watchdog's own deadline, so the
+        caller got ConnectionFailed instead of the challenge."""
+        interstitial = (
+            "<html><body><script>window._cf_chl_opt={};</script></body></html>"
+        )
+        solver, context, _ = self._setup(dom=interstitial, nav_status=403)
+        clock = [1000.0]
+
+        def tick(seconds=0):
+            clock[0] += seconds
+
+        with (
+            patch.object(solver, "_dispatch_challenge", return_value=True),
+            patch("wafer.browser._solver.idle", side_effect=tick),
+            patch(
+                "wafer.browser._solver.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+        ):
+            result = self._run(solver, context, timeout=20)
+        assert result.response.body == interstitial.encode()
+        assert clock[0] - 1000.0 <= 18
+
     def test_a_challenge_left_in_place_is_replayed(self):
         still = (
             "<html><body><script>window._cf_chl_opt={};</script>"
@@ -15150,6 +15172,21 @@ class TestInPlaceChallengeClassification:
             solver.close()
         assert d.call_args[0][1] == "cloudflare"
         assert d.call_args.kwargs["documents"] is documents
+
+    def test_the_handler_leaves_a_render_time_to_answer(self):
+        """It had all of it, so on a challenge that never cleared the watchdog
+        closed Chrome and the caller got ConnectionFailed."""
+        solver = self._solver()
+        html = "<html><body><script>window._cf_chl_opt={};</script></body></html>"
+        try:
+            with patch.object(solver, "_dispatch_challenge", return_value=False) as d:
+                solver._solve_challenge_in_place(
+                    MagicMock(), "https://example.com/", html,
+                    time.monotonic() + 30, 403,
+                )
+        finally:
+            solver.close()
+        assert d.call_args[0][2] <= 28_000
 
     def test_unclassifiable_body_dispatches_nothing(self):
         solver = self._solver()
