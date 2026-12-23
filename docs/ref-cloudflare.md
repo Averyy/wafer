@@ -228,13 +228,18 @@ day. From its hourly counts, at about one solve per 30 minutes of steady use:
 | 12-21 19:08 to 23:00 and 12-22 06:18 to 13:00 | 0 of about 21 |
 | 12-22 13:17 to 18:17 | 7 of about 16 |
 | 12-22 18:23 to 19:34, 8 test solves in the service's own image included | 0 of about 10 |
+| 12-22 19:54 to 23:28 | 0 of about 8 |
+| 12-22 23:50 to 12-23 19:13, wafer 0.8.4 | 0 of 58, 20 of them between 13:17 and 18:17 |
 
 The same image, address and Chrome passed 8 of 8 an hour after the last refusal, 4 with Chrome 159
-and 4 with 158, so none of those is refused outright. Not known: whether it follows the time of
-day, and whether other server addresses were refused in those hours too (GitHub's had passed 10 of
-10 on 12-21 between 17:08 and 17:46). Not the cause: load (the host was 85 to 88% idle), the number
-of requests (728 in an hour with no refusal, 101 in one with 8 challenges), or clicks that land
-before the checkbox is up (passed solves have them too).
+and 4 with 158, so none of those is refused outright. The same hours a day later refused none, so
+it does not follow the time of day alone. 0.8.4 gets no credit for that: it changes what happens
+after a refusal, not whether the first try passes. The service had also begun to renew its clearance
+in the background (below), and whether that helped is not known. Nor is whether other server
+addresses were refused in the bad hours (GitHub's had passed 10 of 10 on 12-21 between 17:08 and
+17:46). Not the cause: load (the host was 85 to 88% idle), the number of requests (728 in an hour
+with no refusal, 101 in one with 8 challenges), or clicks that land before the checkbox is up
+(passed solves have them too).
 
 GitHub's Linux runners on 12-22, 18:56 to 19:30 UTC, wafer 0.8.3 (one Linux visit with a build of
 0.8.4):
@@ -276,7 +281,7 @@ that passed. Two things that look close are not refusals:
   the next round can pass. Not seen on a real site; the cookies are read off the request, not the
   jar, so that a clearance arriving in the second round is not taken for a refused one.
 
-When at least 25 s are left (`_FRESH_CONTEXT_SECONDS`; passes take up to 22 s), the solve closes
+When at least 25 s are left (`_FRESH_CONTEXT_SECONDS`; passes took up to 23.1 s), the solve closes
 that context and tries once more in a new one, under the same deadline
 (`BrowserSolver._solve_on_worker`). The second try runs to the end of the time.
 
@@ -284,7 +289,8 @@ Live on www.digikey.com from a home address (macOS), with only the first context
 `HeadlessChrome`, 2 of 2: refused after 13.4 and 12.5 s, passed in the second context, 200 after
 20.2 and 22.4 s in one `get()`. With both made to say it, the call ended at 53.0 s of its 60 s. Not
 measured: the second try on Linux, and how often it passes where the identity itself is only
-sometimes refused. In the bad hours above, the service's next try, 5 to 22 minutes later, passed 4
+sometimes refused. Its first 19 hours in production (12-22 23:50 to 12-23 19:13) had no refusal,
+so it never ran. In the bad hours above, the service's next try, 5 to 22 minutes later, passed 4
 times of 7.
 
 The warning a stuck solve logs says which it was:
@@ -295,6 +301,11 @@ www.digikey.com/, title 'Just a moment...'; challenge documents 2, widget seen, 
 missed 0, cf_clearance first set after 10.3s, refused: trying a fresh context
 ```
 
+To count refusals in a log, count the lines with that ending. Each is followed by `Browser solve did
+not reach authoritative success`, whatever the second try does, so ignore those. The second try
+failed if any other `Browser solve` warning follows within the call's `timeout=`; otherwise it
+passed, which logs no warning.
+
 ## Renewing a clearance before it expires
 
 Measured on www.digikey.com, one session on one server address (2026-12-22):
@@ -303,10 +314,23 @@ Measured on www.digikey.com, one session on one server address (2026-12-22):
   with no new solve.
 - Requests sent while a prime ran got 200 on the old clearance (3 of 3).
 - A prime that succeeds swaps in a new one. The old one was still accepted afterwards.
+- In production, renewing once the clearance was 15 minutes old: 53 of 53 passed, 11.8 to 23.1 s
+  each (12-23, 04:52 to 19:13 UTC), with every lookup's request answered 2xx meanwhile.
 
 So a session can renew in the background well before its clearance runs out, and retry a refused
 attempt while requests keep flowing. A request challenged while a prime runs waits for the shared
 browser and then solves again, since a prime is not counted as that request's solve.
+
+Without renewal a clearance lasted 30 minutes: 28 of the 28 that the service's 12-22 log lets one
+time. With it, 2 of about 56 were challenged again after about 11 minutes (12-23, 14:46 and about
+05:49; the second is inferred from a renewal that came 11 minutes late). A new solve replaced both,
+passing on the first try. The cause is not known. wafer has no timer of that length. Both fell in
+hours with many requests queued, but two other such hours had none. So renewing early makes a
+challenge during a request rare, not impossible: keep a solver on the session.
+
+`Session health: N consecutive failures` counts challenged and refused answers in a row from one
+host, and timeouts while rotations are left. Several concurrent requests that meet one dead
+clearance log it too, so by itself it is no sign that a solve failed.
 
 ## A block the site's own page clears
 
