@@ -4,6 +4,50 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.5 - 2026-12-24
+
+### Added
+
+- LinkedIn's guest 429 (`/jobs-guest/...`) is answered inline, without a browser.
+  One answer usually covers the reads after it too.
+
+### Changed
+
+- A Reddit JSON read that the app API's rate limit cannot serve within its
+  `timeout=` raises `RateLimited`, with `retry_after` set to the seconds until
+  the reset. It used to go to the web route, which refuses logged-out JSON, and
+  end as `RequestBlocked`. With `max_rotations=0` a 429 is returned, but a
+  budget that is already spent raises there too, since nothing is sent.
+- A Reddit JSON read that cannot get the app's token for now raises by the
+  cause, as a GraphQL request does: `RateLimited` for a 429, `TokenMintFailed`
+  for a 5xx that `max_retries` did not clear. It used to go to the web route for a
+  minute. wafer asks for a token again after the answer's `Retry-After` (a minute
+  without one), and requests until then raise the same at once.
+- **Callers that catch only `RequestBlocked` or `ChallengeDetected` around Reddit
+  JSON reads** must now catch `RateLimited`, `TokenMintFailed` and
+  `ConnectionFailed` too. All three can be raised with `max_rotations=0` and
+  `.bulk()`, where these reads used to return the web route's 403.
+  `reddit_bootstrap_state()["app_fallbacks"]` no longer counts them.
+
+### Fixed
+
+- On macOS, Chrome no longer leaves a 1.5 GB copy of itself in the temporary
+  folder when it is killed or force-quit: it is started without making one.
+- A Reddit JSON read, or a token request, whose connection drops is sent again
+  on the app route, then raises `ConnectionFailed`. It used to send that read and
+  every other one for the next minute to the web route, which refuses them all.
+- A Reddit JSON read on the web route no longer starts the browser when the
+  session already holds Reddit's anonymous cookies. The home page Reddit then
+  serves was taken for an oversized verification page
+  (`verification_too_large`).
+- The `RateLimited` a Reddit GraphQL request raises carries the 429 and its
+  `Retry-After`.
+- On `AsyncSession`, a failed connection no longer stops the event loop while the
+  resolver is asked why, and the question ends after 3 s or the request's
+  `timeout=`, whichever comes first.
+- An `AsyncSession` request dropped with its event loop can no longer end the turn
+  of a request waiting on another loop.
+
 ## 0.8.4 - 2026-12-22
 
 ### Changed

@@ -17,6 +17,20 @@
 'use strict';
 
 const Module = require('module');
+const childProcess = require('child_process');
+
+const MAC_DISABLED_FEATURE = 'MacAppCodeSignClone';
+const spawn = childProcess.spawn;
+childProcess.spawn = function (command, args, ...rest) {
+  if (process.platform === 'darwin' && Array.isArray(args)) {
+    args = args.map((arg) =>
+      typeof arg === 'string' && arg.startsWith('--disable-features=')
+        ? `${arg},${MAC_DISABLED_FEATURE}`
+        : arg,
+    );
+  }
+  return spawn.call(this, command, args, ...rest);
+};
 
 const SHARED_WORKER_FILTER = [
   { type: 'shared_worker', exclude: true },

@@ -14,6 +14,7 @@ import pytest
 
 from tests.conftest import MockResponse, make_async_session
 from wafer import ChallengeDetected
+from wafer._async import _LoopLock
 from wafer.browser import CapturedResponse, SolveResult
 
 URL = "https://www.example.com/item"
@@ -335,7 +336,7 @@ def test_a_reddit_lock_contended_on_one_event_loop_works_on_another(waiter):
 
     async def slow(*args, **kwargs):
         await asyncio.sleep(0.01)
-        return True if waiter == "bootstrap" else ("token", 200)
+        return True if waiter == "bootstrap" else ("token", 200, None)
 
     async def bootstrap():
         return await session._try_reddit_bootstrap(
@@ -348,7 +349,7 @@ def test_a_reddit_lock_contended_on_one_event_loop_works_on_another(waiter):
         )
 
     session._reddit_bootstrap_on_client = slow
-    session._reddit_app_mint_locked = slow
+    session._reddit_app_mint_once = slow
     call = bootstrap if waiter == "bootstrap" else mint
 
     async def two():
@@ -357,3 +358,19 @@ def test_a_reddit_lock_contended_on_one_event_loop_works_on_another(waiter):
     for _ in range(2):
         session._reddit_bootstrap_generation = 0
         asyncio.run(two())
+
+
+def test_a_request_dropped_with_its_loop_does_not_release_anothers_turn():
+    turn = _LoopLock()
+    dropped = asyncio.new_event_loop()
+    its_turn = dropped.run_until_complete(turn.acquire())
+
+    async def another():
+        mine = await turn.acquire()
+        turn.release(its_turn)
+        assert turn.locked()
+        turn.release(mine)
+        assert not turn.locked()
+
+    asyncio.run(another())
+    dropped.close()

@@ -320,7 +320,7 @@ Wafer identifies 28 WAF challenge/block types from status, headers, and body, an
 | Cloudflare WAF block | Error 1020 / IP-ban page: `cf.errors.css` loaded, `challenge-platform` absent | **terminal** -raises `RequestBlocked` at once, no retry or rotation |
 
 When a challenge is detected, wafer escalates automatically:
-1. Inline solving/warm-up (ACW, PoW, cookie gate, Amazon, Reddit, Radware, eBay's splash, and the first TMD warm-up)
+1. Inline solving/warm-up (ACW, PoW, cookie gate, Amazon, Reddit, Radware, eBay's splash, LinkedIn's guest 429, and the first TMD warm-up)
 2. For Imperva, a native OpenSSL transport that TLS-fingerprinting sites free-pass (no browser - see [Imperva bypass](#imperva--incapsula-no-browser-bypass))
 3. For a JS-only challenge (Cloudflare, DataDome, Kasada, AWS WAF, Fastly, Discourse, TMD, Vercel, generic JS, hCaptcha, reCAPTCHA, eBay's captcha, SearchGuard, `akamai_denied`, Brave), the browser solver at once if configured, then rotation if it did not clear the request (some types raise instead; see `llms.txt`). Without a browser solver it raises at once. Imperva (`reese84` under heavy load included) goes to the browser here too, once its native transport has failed
 4. Other challenges: cross-family fingerprint rotation (fresh current family -> Firefox -> Safari -> Edge), then the browser solver once rotations run out (except Reddit, which has its own browser cookie recovery)
@@ -341,6 +341,7 @@ These challenge types have an inline path that needs no browser; Reddit can fall
 - **ACW (Alibaba Cloud WAF)** -Extracts the obfuscated cookie value from the challenge page JavaScript, computes the XOR-shuffle, and sets the `acw_sc__v2` cookie.
 - **Proof-of-work gate** -A home-grown SHA-256 puzzle (redflagdeals.com) served as a clean HTTP 202 whose body is one script. wafer runs the same hash loop the script would, sets the `pow_bypass` cookie for the page's `cookie_duration` on its `cookie_domain`, and replays. One solve covers every host of the site for an hour and is persisted to the cookie cache with that expiry.
 - **Cookie gate** -A site's own "Continue" page (fccid.io, fcc.report) whose script writes a fixed cookie and reloads. wafer writes the same cookie and replays, and persists it for the page's `Max-Age` (capped at a day).
+- **LinkedIn guest 429** -The page LinkedIn puts in front of its guest job pages extends a cookie it was served with. wafer writes the same cookie and replays; the browser is asked only if that fails. See [docs/ref-linkedin.md](docs/ref-linkedin.md).
 - **Radware Bot Manager** -The redirect that fronts the captcha page already sets the `__uzm*` clearance on the origin, so wafer replays the original URL on the same jar.
 - **Amazon CAPTCHA** -Parses the captcha form and submits it programmatically.
 - **Amazon cold-visitor error page** -Amazon answers a deep link from a visitor with no session with its 503 "Something went wrong" page. On a GET, wafer visits that marketplace's homepage once (solving its AWS WAF challenge with the browser solver) and sends your request again. Without a solver, or if Amazon is really down, you get the 503.
@@ -435,7 +436,7 @@ When all rotations are exhausted, wafer either raises or returns the response de
 |---------|-------------------------------|---------------------------|
 | Challenge detected (several are served as 200; one served at 5xx is not retried as a server error) | Raises `ChallengeDetected`; at once, without rotating, for a JS-only type when there is no browser solver | Returns response |
 | 403 + no challenge | Returns response | Returns response |
-| 429 without a challenge | Raises `RateLimited` | Returns response |
+| 429 without a challenge | Raises `RateLimited` | Returns response; a Reddit JSON read that could not be sent (its budget spent, or a 429 on the app's token) raises |
 | 429 + Cloudflare challenge | Raises `ChallengeDetected`, without rotating | Returns response |
 | 5xx without a challenge | Returns response | Returns response |
 | Empty 200 | Raises `EmptyResponse` | Returns response |

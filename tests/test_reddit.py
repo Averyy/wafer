@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tests.conftest import (
+    AsyncMockClient,
     AsyncMockResponse,
     MockJar,
     MockResponse,
@@ -129,6 +130,15 @@ def _async_gate_response():
 
 def _async_solved_response():
     return _AsyncUnreadableResponse(200, _SOLVED_HEADERS)
+
+
+def _oversize_home_page():
+    return "<html><title>Reddit</title>" + "x" * REDDIT_VERIFICATION_MAX_BYTES
+
+
+def _add_anonymous_cookies(jar):
+    for name in ("loid", "token_v2"):
+        jar.add(f"{name}=v; Domain=reddit.com; Path=/", REDDIT_SOLVE_ORIGIN)
 
 
 class _RecordingBrowserSolver:
@@ -1084,6 +1094,112 @@ class TestRedditRefusedJson:
         assert session.reddit_bootstrap_state()["attempts"] == 1
 
     @patch("wafer._sync.time.sleep")
+    def test_home_page_for_a_set_up_session_ends_the_read(self, mock_sleep):
+        """With the anonymous cookies in place Reddit serves its whole home
+        page (646 KB, 2026-12-24) where a cold session gets the verification."""
+        solver = _RecordingBrowserSolver()
+        session, mock = make_sync_session(
+            [
+                _gate_response(),
+                MockResponse(200, {}, _oversize_home_page()),
+                _gate_response(),
+            ],
+            max_rotations=2,
+            browser_solver=solver,
+            use_cookie_jar=True,
+        )
+        _add_anonymous_cookies(mock.cookie_jar)
+
+        with pytest.raises(RequestBlocked):
+            session.get(_OLD_JSON_URL)
+
+        assert mock.request_count == 3
+        assert solver.calls == []
+        state = session.reddit_bootstrap_state()
+        assert state["last_outcome"] == "established"
+
+    @patch("wafer._async.asyncio.sleep")
+    async def test_async_home_page_for_a_set_up_session_ends_the_read(
+        self, mock_sleep
+    ):
+        solver = _RecordingBrowserSolver()
+        session, mock = make_async_session(
+            [
+                _async_gate_response(),
+                AsyncMockResponse(200, {}, _oversize_home_page()),
+                _async_gate_response(),
+            ],
+            max_rotations=2,
+            browser_solver=solver,
+            use_cookie_jar=True,
+        )
+        _add_anonymous_cookies(mock.cookie_jar)
+
+        with pytest.raises(RequestBlocked):
+            await session.get(_OLD_JSON_URL)
+
+        assert mock.request_count == 3
+        assert solver.calls == []
+
+    @patch("wafer._async.asyncio.sleep")
+    async def test_home_page_read_across_a_rotation_starts_no_browser(
+        self, mock_sleep
+    ):
+        solver = _RecordingBrowserSolver()
+        replacement = AsyncMockClient(
+            [_async_solved_response(), _async_gate_response()]
+        )
+
+        class _RotatedMidBody(AsyncMockResponse):
+            def stream(self):
+                session._client = replacement
+                session._client_generation += 1
+                return super().stream()
+
+        session, mock = make_async_session(
+            [
+                _async_gate_response(),
+                _RotatedMidBody(200, {}, _oversize_home_page()),
+            ],
+            max_rotations=0,
+            browser_solver=solver,
+            use_cookie_jar=True,
+        )
+        _add_anonymous_cookies(mock.cookie_jar)
+
+        await session.get(_OLD_JSON_URL)
+
+        assert solver.calls == []
+        assert replacement.request_count == 2
+
+    @pytest.mark.parametrize("signed_in", ["header", "cookie"])
+    @patch("wafer._sync.time.sleep")
+    def test_a_signed_in_json_read_keeps_the_browser(self, mock_sleep, signed_in):
+        solver = _RecordingBrowserSolver()
+        session, mock = make_sync_session(
+            [
+                _gate_response(),
+                MockResponse(200, {}, _oversize_home_page()),
+                _gate_response(),
+            ],
+            max_rotations=0,
+            browser_solver=solver,
+            use_cookie_jar=True,
+        )
+        _add_anonymous_cookies(mock.cookie_jar)
+        headers = {}
+        if signed_in == "header":
+            headers["Authorization"] = "Bearer t"
+        else:
+            mock.cookie_jar.add(
+                "reddit_session=v; Domain=reddit.com; Path=/", REDDIT_SOLVE_ORIGIN
+            )
+
+        session.get(_OLD_JSON_URL, headers=headers)
+
+        assert len(solver.calls) == 1
+
+    @patch("wafer._sync.time.sleep")
     def test_html_still_bootstraps_after_a_refused_json_read(self, mock_sleep):
         responses = [
             _gate_response(),
@@ -1627,12 +1743,12 @@ class TestRedditBootstrapAsync:
     @pytest.mark.asyncio
     async def test_lock_wait_uses_request_deadline(self):
         session, _ = make_async_session([_gate_response()])
-        await session._reddit_bootstrap_lock.acquire()
+        held = await session._reddit_bootstrap_lock.acquire()
         try:
             with pytest.raises(WaferTimeout):
                 await session.get(_JSON_URL, timeout=0.01)
         finally:
-            session._reddit_bootstrap_lock.release()
+            session._reddit_bootstrap_lock.release(held)
 
     @pytest.mark.asyncio
     async def test_deadline_is_recomputed_before_async_submission(self):

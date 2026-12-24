@@ -322,8 +322,11 @@ Mac, same network):
 | api.shoppersdrugmart.ca product API, no cookies | 200 JSON (3 of 3) | 200 JSON | 403 "Access Denied" (5 of 5) | 403 "Access Denied" (5 of 5) |
 
 The verdict follows the claim, not the host. (Docker Desktop re-opens a container's
-connections from macOS, so the SYN is macOS's in every column; a real Linux host was not
-measured.) wafer claims the host's platform and has no option to claim another.
+connections from macOS, so the SYN is macOS's in every column. From a real Linux network stack,
+a VM with its own SYN (`M1460,S,T,N,W9`, 2026-12-24), it was the same: the product API answered
+the Linux claim 403 and, 15 s later, the macOS claim 200, one request each.) wafer claims the host's platform. On a Linux host
+`BrowserSolver(platform="chromeos")` claims Chrome OS instead, and rotation goes to Safari,
+which says macOS, after a refusal of this kind.
 
 **A Linux refusal can be a first answer, not the last.**
 - **homedepot.com recovers.** In the native container, fetchaller's product read got the
@@ -366,7 +369,7 @@ with `sec-if-cpt`, and 1.4-1.7 s later, its sensor having run, the main document
 "Access Denied". The handler decided what it was facing once, at the start, so it polled the
 denial for the rest of the budget (81 s). It now treats the new document as a refusal: one
 retried navigation, then an end after `_DENY_RETRY_GRACE` (24.7 s live). That one live retry
-was refused again, so a retry clearing this page has not been seen. A denial with no script in
+was refused again; retries on 2026-12-24 cleared 2 of 8 refusals on this site (below). A denial with no script in
 it can neither post nor move, so it gets the retry after `_DENY_STATIC_WAIT` and no grace. A
 behavioral page drawn by the retry runs for at most twice `_BEHAVIORAL_GRACE` after it.
 
@@ -376,6 +379,28 @@ sessions that called within 27 s of it, three of them after wafer's browser had 
 the page. 84 s after one it was refused (1 of 1), as it was after a page request that was itself
 refused (403). Whether the site's home page, which a caller's `Referer` may name, is enough was
 not measured.
+
+**The same API with rotation on, and Chrome OS in the browser (2026-12-24).** One cold
+`variantProduct` call per claimed platform, from the Mac, 15 s apart: Linux 403, Chrome OS 200,
+Safari 200, macOS Chrome 200. On wafer's default settings a session claiming Linux is refused
+once, goes to Safari and gets the record in about 1.5 s with no browser: 6 of 6 (1 from the Mac,
+5 from a native linux/arm64 container, over an hour; one of the 5 had a browser attached, which
+was not asked). With `max_rotations=0` nothing rotates, so the browser is asked instead.
+
+The product page in that container, stock Chrome 159 headed on Xvfb, `max_rotations=0`, then the
+API in the same session:
+
+| Time (UTC) | Claims | Page | API after it |
+|---|---|---|---|
+| 18:20 | Chrome OS | sensor page, solved | 200 |
+| 18:20 | Linux | refused, retry refused | 403, its solve refused too |
+| 18:23 | Linux | refused, retry refused | 403, then its solve cleared on the retry: 200 |
+| 18:23 | Chrome OS | refused, retry refused | 403, its solve refused too |
+| 19:10 | Chrome OS | sensor page, then refused twice | 200 at once |
+| 19:15 | Linux | refused, retry cleared it | 200 |
+
+So Chrome OS, which the API serves, does not settle the page: 1 of 3, as Linux. The 18:23 row is
+the first time the browser recovery of an "Access Denied" API call was seen to work on a real site.
 
 ## A passthrough that answered another URL (www.bjs.com, 2026-12-10)
 

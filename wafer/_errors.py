@@ -246,8 +246,8 @@ class TokenMintFailed(WaferError):
 
     ``stage`` is a short label for where it failed (``"anchor"``,
     ``"reload"``, or ``"apijs"``; ``"reddit_app"`` when Reddit did not grant
-    the app token a GraphQL request needs). ``status_code`` is the HTTP status of
-    the failing response when one was in hand, else None.
+    the app token a GraphQL request or a JSON read needs). ``status_code`` is
+    the HTTP status of the failing response when one was in hand, else None.
     """
 
     def __init__(

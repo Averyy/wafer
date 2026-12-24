@@ -620,6 +620,46 @@ def solve_cookie_gate(body: str, url: str) -> list[GateCookie] | None:
     return cookies
 
 
+# ── LinkedIn guest 429 ───────────────────────────────────────────────────────
+
+LINKEDIN_GATE_MAX_PAGE_BYTES = 50_000
+_LINKEDIN_GATE_SECONDS = 1200
+
+
+def is_linkedin_gate(body: str, url: str) -> bool:
+    """LinkedIn's guest 429 page, whose script extends the ``ccookie`` it was
+    served with (docs/ref-linkedin.md)."""
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return (
+        (host == "linkedin.com" or host.endswith(".linkedin.com"))
+        and len(body) <= LINKEDIN_GATE_MAX_PAGE_BYTES
+        and "'ccookie='" in body
+        and "'original_referer'" in body
+    )
+
+
+def solve_linkedin_gate(document_cookie: str) -> str:
+    """The cookie the gate's script writes, given ``document.cookie``.
+
+    ``""`` when there is none to write and a replay is all that is left: no
+    ``ccookie``, or one that is an answer already (an overlapping read's, or
+    one from before this page).
+    """
+    value = next(
+        (
+            part[len("ccookie=") :]
+            for part in document_cookie.split("; ")
+            if part.startswith("ccookie=")
+        ),
+        "",
+    )
+    if not value or "|" in value:
+        return ""
+    digest = hashlib.sha256(f"{value[4:128]}LinkedIn".encode()).digest()
+    answer = base64.b64encode(digest).decode()
+    return f"ccookie={value}|{answer}; Max-Age={_LINKEDIN_GATE_SECONDS}; Path=/"
+
+
 # ── Akamai Bot Manager interstitial ──────────────────────────────────────────
 # A 200 page (2.2 KB on www.amazon.co.uk, 2026-11-03, server AkamaiGHost,
 # setting ak_bmsc) with a meta refresh and a script that computes

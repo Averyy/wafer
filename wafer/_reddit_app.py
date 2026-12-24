@@ -132,7 +132,6 @@ _SESSION_ID_CHARS = string.ascii_lowercase + string.ascii_uppercase + string.dig
 # How the last app-route read ended (reddit_bootstrap_state()["app_last_outcome"]).
 REDDIT_APP_OUTCOME_SERVED = "served"
 REDDIT_APP_OUTCOME_TOKEN = "token"
-REDDIT_APP_OUTCOME_GATE = "gate"
 REDDIT_APP_OUTCOME_UNAUTHORIZED = "unauthorized"
 REDDIT_APP_OUTCOME_TRANSPORT = "transport"
 REDDIT_APP_OUTCOME_REDIRECT = "redirect"
@@ -140,13 +139,15 @@ REDDIT_APP_OUTCOME_RATELIMIT = "ratelimit"
 # The edge refused a read no logged-out client is served (see
 # reddit_app_only): returned or raised as a block, the route stays on.
 REDDIT_APP_OUTCOME_REFUSED = "refused"
-# After Reddit refuses the route (a token it will not grant, the edge turning
-# the client away), reads use the web path for this long; after a transport
-# error, for the shorter time.
+# After Reddit refuses a token, none is asked for (and reads use the web path)
+# for this long; after a 429 or 5xx mint, for the shorter time; after a mint
+# that got no answer, only long enough that the requests queued behind it do
+# not each wait for their own.
 REDDIT_APP_BACKOFF_SECONDS = 900.0
 REDDIT_APP_TRANSPORT_BACKOFF_SECONDS = 60.0
+REDDIT_APP_UNREACHABLE_BACKOFF_SECONDS = 5.0
 # Time a read keeps for itself after a rate-limit wait: a wait that would
-# leave less goes to the web path instead of timing out.
+# leave less ends as RateLimited instead of timing out.
 REDDIT_APP_READ_MARGIN = 2.0
 # An analytics session idle this long is replaced, as the app starts a new
 # one when it returns from the background.
@@ -696,12 +697,24 @@ def is_gate_response(status: int, headers: dict[str, str], body: bytes) -> bool:
     return bool(content_type) or stripped[:1] not in (b"{", b"[")
 
 
-def mint_backoff(status: int | None) -> float:
-    """How long the route stays off after a failed mint: briefly when nothing
-    or a transient error answered, long when Reddit refused the grant."""
-    if status is None or status == 429 or status >= 500:
-        return REDDIT_APP_TRANSPORT_BACKOFF_SECONDS
+def mint_backoff(status: int | None, stated: float = 0.0) -> float:
+    """How long no token is asked for after a failed mint: briefly when nothing
+    answered, *stated* seconds (0: a minute) after a 429 or 5xx that asked for
+    that wait, long when Reddit refused the grant."""
+    if status is None:
+        return REDDIT_APP_UNREACHABLE_BACKOFF_SECONDS
+    if mint_failed_for_now(status):
+        return (
+            min(stated, REDDIT_APP_BACKOFF_SECONDS)
+            or REDDIT_APP_TRANSPORT_BACKOFF_SECONDS
+        )
     return REDDIT_APP_BACKOFF_SECONDS
+
+
+def mint_failed_for_now(status: int | None) -> bool:
+    """Whether a mint that ended with *status* (None: no answer) says nothing
+    about whether Reddit grants this install a token."""
+    return status is None or status == 429 or status >= 500
 
 
 def ratelimit_reset(headers: dict[str, str]) -> float | None:

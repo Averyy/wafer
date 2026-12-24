@@ -97,15 +97,12 @@ from wafer._native_tls import NATIVE_MAX_RETRIES
 from wafer._profiles import Profile
 from wafer._ratelimit import HopPacer
 from wafer._reddit_app import (
-    REDDIT_APP_OUTCOME_RATELIMIT,
     REDDIT_APP_OUTCOME_REDIRECT,
     REDDIT_APP_OUTCOME_TOKEN,
-    REDDIT_APP_OUTCOME_TRANSPORT,
     REDDIT_APP_OUTCOME_UNAUTHORIZED,
     REDDIT_APP_READ_MARGIN,
     REDDIT_APP_TOKEN_MAX_BYTES,
     REDDIT_APP_TOKEN_URL,
-    REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
     caller_location,
     is_gate_response,
     mint_backoff,
@@ -136,6 +133,7 @@ from wafer._solvers import (
     ebay_splash_answer,
     ebay_splash_wait,
     format_reddit_cookie_names,
+    is_linkedin_gate,
     is_reddit_captcha_gate,
     parse_akamai_interstitial,
     parse_amazon_captcha,
@@ -148,6 +146,7 @@ from wafer._solvers import (
     solve_acw,
     solve_cookie_gate,
     solve_ebay_splash,
+    solve_linkedin_gate,
     solve_pow,
     tmd_homepage_url,
 )
@@ -313,6 +312,8 @@ class SyncSession(BaseSession):
         deadline: float | None,
         total_timeout: float,
         request_proxy=None,
+        *,
+        signed_in: bool = False,
     ) -> bool:
         """Establish New Reddit's anonymous cookie jar on this client."""
         origin = reddit_solve_origin(url)
@@ -376,6 +377,14 @@ class SyncSession(BaseSession):
                     REDDIT_VERIFICATION_MAX_BYTES,
                 )
             except _CapExceeded as exc:
+                if not signed_in and self._reddit_web_session_stands(url):
+                    self._record_reddit_bootstrap_outcome(
+                        REDDIT_OUTCOME_ESTABLISHED,
+                        status=verification_status,
+                        cookie_names=verification_names,
+                    )
+                    logger.info("Reddit anonymous cookies are already in place")
+                    return True
                 self._record_reddit_bootstrap_outcome(
                     REDDIT_OUTCOME_VERIFICATION_TOO_LARGE,
                     status=verification_status,
@@ -789,6 +798,17 @@ class SyncSession(BaseSession):
                 visitor,
                 referer,
             )
+
+        elif challenge == ChallengeType.GENERIC_JS and is_linkedin_gate(body, url):
+            cookie = solve_linkedin_gate(self._document_cookie(url))
+            if cookie:
+                self._record_cookie_scope(cookie, url)
+                self._client.cookie_jar.add(cookie, url)
+            logger.info(
+                "LinkedIn guest challenge %s",
+                "answered inline" if cookie else "left no cookie to answer; replaying",
+            )
+            return True
 
         elif challenge == ChallengeType.AKAMAI:
             # Akamai's bm-verify interstitial: make the page's own POST over
@@ -2036,6 +2056,12 @@ class SyncSession(BaseSession):
                 domain, max_wait=deadline - time.monotonic()
             )
 
+    def _reddit_app_no_answer(self, sent_to: str, error: Exception) -> str:
+        reason = _connection_failure_reason(
+            sent_to, error, lookup=self._resolves_locally(sent_to)
+        )
+        return f"no answer from {urlsplit(sent_to).hostname}: {reason}"
+
     def _reddit_app_mint(
         self,
         domain: str,
@@ -2047,8 +2073,38 @@ class SyncSession(BaseSession):
         """Mint an anonymous token, as the app does on first launch.
 
         Returns ``(token, status)``: the token or None, and the HTTP status of
-        the answer, None when none arrived (a transport error).
+        the answer, None when none arrived (a transport error). A 5xx and no
+        answer are asked again within the retries.
         """
+        retries = 0
+        while True:
+            token, status, error = self._reddit_app_mint_once(
+                domain, deadline, attempt_secs, timeout_secs, url
+            )
+            if error is None and (token is not None or status < 500):
+                return token, status
+            if time.monotonic() >= deadline:
+                raise WaferTimeout(url, timeout_secs) from error
+            delay = self._reddit_app_transport_delay(retries, deadline, None)
+            if delay is None:
+                reason = "" if error is None else self._reddit_app_no_answer(
+                    REDDIT_APP_TOKEN_URL, error
+                )
+                return self._reddit_app_mint_given_up(
+                    url, status, error, reason, retries
+                )
+            retries += 1
+            time.sleep(delay)
+
+    def _reddit_app_mint_once(
+        self,
+        domain: str,
+        deadline: float,
+        attempt_secs: float | None,
+        timeout_secs: float,
+        url: str,
+    ):
+        self._reddit_app_mint_stated_wait = 0.0
         headers, body = self._reddit_app_token_request()
         self._reddit_app_pace(domain, deadline)
         limit = self._reddit_app_attempt_limit(
@@ -2065,14 +2121,15 @@ class SyncSession(BaseSession):
             resp_headers = _decode_headers(resp.headers)
             raw = _read_body_capped(resp, REDDIT_APP_TOKEN_MAX_BYTES)
         except _CapExceeded:
-            return None, status
+            return None, status, None
         except Exception as e:
             logger.debug("Reddit app token request failed: %s", type(e).__name__)
-            return None, None
+            return None, None, e
         finally:
             if self._rate_limiter:
                 self._rate_limiter.record(domain)
-        return self._reddit_app_accept_token(status, resp_headers, raw), status
+        token = self._reddit_app_accept_token(status, resp_headers, raw)
+        return token, status, None
 
     def _try_reddit_app(
         self,
@@ -2090,12 +2147,14 @@ class SyncSession(BaseSession):
         is its body), through the Android app API.
 
         Returns None to hand the request to the web path (docs/ref-reddit.md
-        has the table): no token, Reddit's edge turning the client away, a
-        transport error, a refused fresh token, a rate-limit window that will
-        not reset within the deadline, or a redirect somewhere the app route
-        does not read. A gate on a request whose gate is final (a read refused
-        to every logged-out client, a GraphQL request) is returned or raised
-        as a block instead (``_reddit_app_refused``).
+        has the table): a token Reddit will not grant, a refused fresh token, or
+        a redirect somewhere the app route does not read. So is a mint that
+        failed for now, which the caller raises (``_reddit_app_unserved``).
+        Everything else ends here, since the web path refuses anonymous JSON:
+        a gate as a block (``_reddit_app_refused``), a rate-limit window that
+        will not reset within the deadline as ``RateLimited``
+        (``_reddit_app_rate_limited``), and no answer after the retries as
+        ``ConnectionFailed`` (``_reddit_app_unreachable``).
         """
         domain = extract_domain(url) or url
         current = api_url
@@ -2110,18 +2169,14 @@ class SyncSession(BaseSession):
             )
         except Exception as e:
             logger.debug("Reddit app client unavailable: %s", type(e).__name__)
-            self._reddit_app_fall_back(
-                REDDIT_APP_OUTCOME_TRANSPORT,
-                backoff=REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
-            )
-            return None
+            raise ConnectionFailed(
+                url, f"the Reddit app client could not be built: {e}"
+            ) from e
         while True:
             token = self._reddit_app_fresh_token()
-            if token is None and gql_payload is not None and (
-                time.monotonic() < self._reddit_app_backoff_until
-            ):
+            if token is None and time.monotonic() < self._reddit_app_backoff_until:
                 # The route is held after a failed mint: asking again for
-                # every GraphQL request would hammer the token endpoint.
+                # every request would hammer the token endpoint.
                 self._reddit_app_fall_back(
                     REDDIT_APP_OUTCOME_TOKEN,
                     status=self._reddit_app_last_mint_status,
@@ -2136,15 +2191,15 @@ class SyncSession(BaseSession):
                     self._reddit_app_fall_back(
                         REDDIT_APP_OUTCOME_TOKEN,
                         status=mint_status,
-                        backoff=mint_backoff(mint_status),
+                        backoff=mint_backoff(
+                            mint_status, self._reddit_app_mint_stated_wait
+                        ),
                     )
                     return None
             wait = self._reddit_app_ratelimit_wait()
             if wait > 0:
                 if wait >= deadline - time.monotonic() - REDDIT_APP_READ_MARGIN:
-                    # The window will not reset in time: the web path reads.
-                    self._reddit_app_fall_back(REDDIT_APP_OUTCOME_RATELIMIT, backoff=0)
-                    return None
+                    raise self._reddit_app_rate_limited(url)
                 time.sleep(wait)
             self._reddit_app_pace(domain, deadline)
             limit = self._reddit_app_attempt_limit(
@@ -2172,11 +2227,16 @@ class SyncSession(BaseSession):
                 if time.monotonic() >= deadline:
                     raise WaferTimeout(url, timeout_secs) from e
                 logger.debug("Reddit app read failed: %s", type(e).__name__)
-                self._reddit_app_fall_back(
-                    REDDIT_APP_OUTCOME_TRANSPORT,
-                    backoff=REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
+                delay = self._reddit_app_transport_delay(
+                    retries, deadline, gql_payload
                 )
-                return None
+                if delay is None:
+                    raise self._reddit_app_unreachable(
+                        url, self._reddit_app_no_answer(current, e)
+                    ) from e
+                retries += 1
+                time.sleep(delay)
+                continue
             if self._rate_limiter:
                 self._rate_limiter.record(domain)
             status = resp.status.as_int()
@@ -2216,13 +2276,19 @@ class SyncSession(BaseSession):
                     final_url, ce.size, max_response_size
                 ) from None
             except Exception as e:
+                if time.monotonic() >= deadline:
+                    raise WaferTimeout(url, timeout_secs) from e
                 logger.debug("Reddit app body read failed: %s", type(e).__name__)
-                self._reddit_app_fall_back(
-                    REDDIT_APP_OUTCOME_TRANSPORT,
-                    status=status,
-                    backoff=REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
+                delay = self._reddit_app_transport_delay(
+                    retries, deadline, gql_payload
                 )
-                return None
+                if delay is None:
+                    raise self._reddit_app_unreachable(
+                        url, self._reddit_app_no_answer(current, e), status
+                    ) from e
+                retries += 1
+                time.sleep(delay)
+                continue
 
             if status == 401:
                 if not reminted and not token.recent():
@@ -2267,11 +2333,19 @@ class SyncSession(BaseSession):
                     time.sleep(delay)
                     continue
             if status == 429:
-                # The window will not reset in time: the web path reads.
-                self._reddit_app_fall_back(
-                    REDDIT_APP_OUTCOME_RATELIMIT, status=429, backoff=0
+                limited = self._reddit_app_answer(
+                    status=status,
+                    content=content,
+                    headers=headers,
+                    url=final_url,
+                    history=history,
+                    start_time=start_time,
+                    retries=retries,
                 )
-                return None
+                error = self._reddit_app_rate_limited(url, limited)
+                if gql_payload is None and self.max_rotations == 0:
+                    return limited
+                raise error
             return self._reddit_app_response(
                 status=status,
                 content=content,
@@ -2447,11 +2521,12 @@ class SyncSession(BaseSession):
             )
             if app_resp is not None:
                 return app_resp
-            if gql_payload is not None:
-                # Only the app's token can make it: never the web identity.
+            if gql_payload is not None or self._reddit_app_mint_failed_for_now():
+                # The web identity cannot make a GraphQL request, and is
+                # refused anonymous JSON.
                 if time.monotonic() >= deadline:
                     raise WaferTimeout(url, timeout_secs)
-                raise self._reddit_app_gql_unserved(url)
+                raise self._reddit_app_unserved(url)
 
         # A stream body= can be sent once: sent again after a transport read
         # it, it is what is left of it (nothing), and the server answers as
@@ -3669,6 +3744,9 @@ class SyncSession(BaseSession):
                         deadline,
                         timeout_secs,
                         request_proxy,
+                        signed_in=self._reddit_speaks_for_account(
+                            extra_headers, kwargs
+                        ),
                     )
                     if not inline_solved:
                         inline_solved = self._try_reddit_browser_bootstrap(

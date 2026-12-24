@@ -924,6 +924,31 @@ class TestHardenedDriverEnv:
         # Page sessions keep Playwright's own auto-attach untouched.
         assert "filter" not in page["params"]
 
+    @pytest.mark.parametrize(
+        ("platform", "expected"),
+        [("darwin", "A,B,MacAppCodeSignClone"), ("linux", "A,B")],
+    )
+    def test_chrome_makes_no_code_sign_clone_on_macos(self, platform, expected):
+        node, _ = self._driver()
+        script = (
+            f"Object.defineProperty(process, 'platform', {{value: '{platform}'}});"
+            "require('child_process').spawn(process.execPath,"
+            " ['-e', 'console.log(process.argv.slice(1).join(\" \"))', '--',"
+            " '--first', '--disable-features=A,B', '--last'], {stdio: 'inherit'});"
+        )
+        result = subprocess.run(
+            [node, "--require", _DRIVER_PRELOAD, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == [
+            "--first",
+            f"--disable-features={expected}",
+            "--last",
+        ]
+
     def test_an_orphaned_protocol_error_does_not_end_the_driver(self):
         # Patchright never awaits an element adoption it starts; when the page
         # navigated, its DOM.describeNode rejection killed the driver and every

@@ -26,7 +26,15 @@ from tests.conftest import (
 )
 from tests.test_native_tls import wreq_only_options
 from wafer._cookies import CookieCache
-from wafer._errors import RequestBlocked, ResponseTooLarge, TooManyRedirects
+from wafer._errors import (
+    ConnectionFailed,
+    RateLimited,
+    RequestBlocked,
+    ResponseTooLarge,
+    TokenMintFailed,
+    TooManyRedirects,
+    WaferTimeout,
+)
 from wafer._reddit_app import (
     _APP_RELEASES,
     _PHONES,
@@ -36,6 +44,7 @@ from wafer._reddit_app import (
     REDDIT_APP_BACKOFF_SECONDS,
     REDDIT_APP_CLIENT_ID,
     REDDIT_APP_IDENTITY,
+    REDDIT_APP_TOKEN_MAX_BYTES,
     REDDIT_APP_TOKEN_URL,
     REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
     RedditAppAnalyticsSession,
@@ -111,6 +120,25 @@ def _store_old_token(cache_dir):
         RedditAppDevice.new(),
         RedditAppToken(_ACCESS, now + 20_000, _LOID, minted_at=now - 3600),
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_dns():
+    with patch("wafer._base.socket.getaddrinfo", side_effect=OSError) as lookup:
+        yield lookup
+
+
+class _CutBody(MockResponse):
+    def __init__(self, takes=0.0):
+        super().__init__(200, _JSON, "")
+        self._takes = takes
+
+    def bytes(self):
+        time.sleep(self._takes)
+        raise ConnectionError("body cut")
+
+    def stream(self):
+        self.bytes()
 
 
 def _session(app_responses, web_responses=(), **kwargs):
@@ -809,40 +837,135 @@ class TestSyncRoute:
         remaining = session._reddit_app_backoff_until - time.monotonic()
         assert remaining > REDDIT_APP_BACKOFF_SECONDS - 60
 
-    @pytest.mark.parametrize("status", [429, 500, 503])
-    def test_transient_mint_answer_backs_off_briefly(self, status):
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [(429, RateLimited), (500, TokenMintFailed), (503, TokenMintFailed)],
+    )
+    def test_a_mint_that_fails_for_now_ends_the_read_by_its_cause(
+        self, status, expected
+    ):
+        """The web path refuses anonymous JSON, so it is no fallback."""
         session, app, web = _session(
-            [MockResponse(status, _JSON, '{"error": %d}' % status)]
+            [MockResponse(status, _JSON, '{"error": %d}' % status)], max_retries=0
         )
-        session.get(_JSON_URL)
-        assert web.request_count == 1
+        for _ in range(2):
+            with pytest.raises(expected):
+                session.get(_JSON_URL)
+        assert app.request_count == 1  # the second read does not ask again
+        assert web.request_count == 0
         state = session.reddit_bootstrap_state()
         assert state["app_last_outcome"] == "token"
         assert state["app_last_status"] == status
         remaining = session._reddit_app_backoff_until - time.monotonic()
         assert 0 < remaining <= REDDIT_APP_TRANSPORT_BACKOFF_SECONDS
 
-    def test_mint_transport_error_backs_off_briefly(self):
-        session, app, web = _session(
-            [_token_response(), _listing(), ConnectionError("reset")]
-        )
-        session.get(_JSON_URL)
-        session._reddit_app_token = None  # force a second mint
-        session.get(_JSON_URL)
-        assert web.request_count == 1
-        state = session.reddit_bootstrap_state()
-        assert state["app_last_outcome"] == "token"
-        assert state["app_last_status"] is None  # not the earlier read's 200
-        remaining = session._reddit_app_backoff_until - time.monotonic()
-        assert 0 < remaining <= REDDIT_APP_TRANSPORT_BACKOFF_SECONDS
+    @pytest.mark.parametrize(
+        "failure", [ConnectionError("reset"), MockResponse(503, {}, "down")]
+    )
+    @patch("wafer._sync.time.sleep")
+    def test_a_failed_mint_is_sent_again(self, mock_sleep, failure):
+        session, app, web = _session([failure, _token_response(), _listing()])
+        assert session.get(_JSON_URL).emulation == REDDIT_APP_IDENTITY
+        assert web.request_count == 0
 
-    def test_read_transport_error_backs_off_briefly(self):
-        session, app, web = _session([_token_response(), ConnectionError("reset")])
-        session.get(_JSON_URL)
-        assert web.request_count == 1
+    @pytest.mark.parametrize("granted", [True, False])
+    def test_a_sinkholed_host_is_named(self, _no_dns, granted):
+        _no_dns.side_effect = None
+        _no_dns.return_value = [(2, 1, 6, "", ("0.0.0.0", 0))]
+        answers = [_token_response()] if granted else []
+        session, app, web = _session(
+            [*answers, ConnectionError("refused")], max_retries=0
+        )
+        with pytest.raises(ConnectionFailed) as exc:
+            session.get(_JSON_URL)
+        assert "0.0.0.0" in exc.value.reason
+        assert web.request_count == 0
+
+    def test_a_client_that_cannot_be_built_says_so(self, _no_dns):
+        session, app, web = _session([])
+        with patch.object(
+            session, "_reddit_app_http", side_effect=ValueError("bad proxy scheme")
+        ):
+            with pytest.raises(ConnectionFailed) as exc:
+                session.get(_JSON_URL)
+        assert "bad proxy scheme" in exc.value.reason
+        assert "no answer" not in exc.value.reason
+        assert not _no_dns.called
+        assert web.request_count == 0
+
+    @pytest.mark.parametrize(
+        ("asked", "wait"),
+        [
+            ({}, REDDIT_APP_TRANSPORT_BACKOFF_SECONDS),
+            ({"retry-after": "7"}, 7),
+            ({"retry-after": "99999"}, REDDIT_APP_BACKOFF_SECONDS),
+        ],
+    )
+    def test_a_429_on_the_token_waits_as_long_as_it_asks(self, asked, wait):
+        session, app, web = _session([MockResponse(429, asked, "slow")])
+        with pytest.raises(RateLimited) as exc:
+            session.get(_JSON_URL)
+        assert exc.value.retry_after == pytest.approx(wait, abs=2)
+
+    def test_a_5xx_on_the_token_holds_when_the_retries_do_not_fit(self):
+        session, app, web = _session([MockResponse(503, {}, "down")])
+        for _ in range(2):
+            with pytest.raises(TokenMintFailed):
+                session.get(_JSON_URL, timeout=2)
+        assert app.request_count == 1
+
+    @patch("wafer._sync.time.monotonic")
+    def test_an_oversized_token_answer_does_not_reuse_an_older_wait(self, clock):
+        clock.return_value = 1000.0
+        session, app, web = _session(
+            [
+                MockResponse(429, {"retry-after": "600"}, "slow"),
+                MockResponse(503, {}, "x" * (REDDIT_APP_TOKEN_MAX_BYTES + 1)),
+                _token_response(),
+                _listing(),
+            ],
+            max_retries=0,
+        )
+        with pytest.raises(RateLimited):
+            session.get(_JSON_URL)
+        clock.return_value += 601
+        with pytest.raises(TokenMintFailed):
+            session.get(_JSON_URL)
+        clock.return_value += REDDIT_APP_TRANSPORT_BACKOFF_SECONDS + 1
+        assert session.get(_JSON_URL).emulation == REDDIT_APP_IDENTITY
+
+    @patch("wafer._sync.time.sleep")
+    def test_a_dropped_read_is_retried_on_the_app_route(self, mock_sleep):
+        session, app, web = _session(
+            [_token_response(), ConnectionError("reset"), _listing()]
+        )
+        resp = session.get(_JSON_URL)
+        assert resp.emulation == REDDIT_APP_IDENTITY
+        assert resp.retries == 1
+        assert web.request_count == 0
+
+    @patch("wafer._sync.time.sleep")
+    def test_a_cut_body_is_retried_on_the_app_route(self, mock_sleep):
+        session, app, web = _session([_token_response(), _CutBody(), _listing()])
+        assert session.get(_JSON_URL).emulation == REDDIT_APP_IDENTITY
+        assert web.request_count == 0
+
+    def test_a_body_cut_by_the_deadline_is_a_timeout(self):
+        session, app, web = _session([_token_response(), _CutBody(takes=0.3)])
+        with pytest.raises(WaferTimeout):
+            session.get(_JSON_URL, timeout=0.2)
+        assert web.request_count == 0
+
+    @patch("wafer._sync.time.sleep")
+    def test_an_unreachable_app_host_fails_that_read_only(self, mock_sleep):
+        session, app, web = _session(
+            [_token_response(), ConnectionError("reset"), _listing()], max_retries=0
+        )
+        with pytest.raises(ConnectionFailed):
+            session.get(_JSON_URL)
         assert session.reddit_bootstrap_state()["app_last_outcome"] == "transport"
-        remaining = session._reddit_app_backoff_until - time.monotonic()
-        assert 0 < remaining <= REDDIT_APP_TRANSPORT_BACKOFF_SECONDS
+        assert session.get(_JSON_URL).emulation == REDDIT_APP_IDENTITY
+        assert web.request_count == 0
 
     @pytest.mark.parametrize(
         "answer",
@@ -919,21 +1042,37 @@ class TestSyncRoute:
         assert resp.retries == 1
         assert any(call.args[0] >= 3 for call in mock_sleep.call_args_list)
 
-    @patch("wafer._sync.time.sleep")
-    def test_rate_limit_past_the_deadline_goes_to_the_web(self, mock_sleep):
-        limited = _listing(
-            status=429,
-            headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "600"},
-            body='{"error": 429}',
-        )
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "600"},
+            {"retry-after": "600"},
+        ],
+    )
+    def test_a_429_past_the_deadline_raises_rate_limited(self, headers):
+        limited = _listing(status=429, headers=headers, body='{"error": 429}')
         session, app, web = _session([_token_response(), limited])
-        resp = session.get(_JSON_URL, timeout=5)
-        assert resp.status_code == 200
-        assert resp.emulation != REDDIT_APP_IDENTITY
-        assert web.request_count == 1
+        with pytest.raises(RateLimited) as exc:
+            session.get(_JSON_URL, timeout=5)
+        assert 595 < exc.value.retry_after <= 600
+        assert exc.value.url == _JSON_URL
+        assert exc.value.response.status_code == 429
+        assert exc.value.response.json() == {"error": 429}
+        assert web.request_count == 0
         state = session.reddit_bootstrap_state()
         assert state["app_last_outcome"] == "ratelimit"
+        assert state["app_fallbacks"] == 0
         assert session._reddit_app_backoff_until == 0.0
+
+    def test_a_429_is_returned_when_the_session_does_not_rotate(self):
+        limited = _listing(
+            status=429, headers={"retry-after": "600"}, body='{"error": 429}'
+        )
+        session, app, web = _session([_token_response(), limited], max_rotations=0)
+        resp = session.get(_JSON_URL, timeout=5)
+        assert resp.status_code == 429
+        assert resp.emulation == REDDIT_APP_IDENTITY
+        assert web.request_count == 0
 
     @patch("wafer._sync.time.sleep")
     def test_spent_window_delays_the_next_read(self, mock_sleep):
@@ -949,19 +1088,18 @@ class TestSyncRoute:
         assert app.request_count == 3
         assert web.request_count == 0
 
-    def test_spent_window_past_the_deadline_goes_to_the_web(self):
-        """Real clock: a window that will not reset in time must not burn the
-        whole timeout and raise; the web path reads meanwhile."""
+    def test_spent_window_past_the_deadline_raises_rate_limited(self):
+        """The web path refuses anonymous JSON, so it is no fallback."""
         last = _listing(
             headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "300"}
         )
         session, app, web = _session([_token_response(), last])
         session.get(_JSON_URL)
-        start = time.monotonic()
-        resp = session.get(_JSON_URL, timeout=3)
-        assert time.monotonic() - start < 1.0
-        assert resp.status_code == 200
-        assert web.request_count == 1
+        with pytest.raises(RateLimited) as exc:
+            session.get(_JSON_URL, timeout=3)
+        assert 290 < exc.value.retry_after <= 300
+        assert exc.value.response is None
+        assert web.request_count == 0
         assert app.request_count == 2
         assert session.reddit_bootstrap_state()["app_last_outcome"] == "ratelimit"
 
@@ -1039,8 +1177,6 @@ class TestSyncRoute:
         # timeout and query= asked for were dropped, a multipart= upload sent
         # as an empty GraphQL POST. A read goes out on the web path; an
         # anonymous GraphQL POST, which only the app route can make, raises.
-        from wafer._errors import ConnectionFailed
-
         value = {"a": "1"} if name == "query" else wreq_only_options()[name]
         session, app, web = _session([_token_response(), _listing()])
         session.get(_JSON_URL, **{name: value})
@@ -1072,8 +1208,6 @@ class TestSyncRoute:
     ):
         # Only the app route can send it; with a per-request proxy= the
         # error blamed resolve=, which the session did not have.
-        from wafer._errors import ConnectionFailed
-
         value = "http://127.0.0.1:9" if option == "proxy" else "lo0"
         session, app, web = _session([_token_response()])
         with pytest.raises(ConnectionFailed, match=f"{option}="):
@@ -1245,8 +1379,6 @@ class TestSyncRoute:
         assert web.request_count == 0
 
     def test_graphql_while_the_route_is_held_does_not_go_out_as_the_web(self):
-        from wafer._errors import TokenMintFailed
-
         session, app, web = _session([MockResponse(403, {}, "denied")])
         session.get(_JSON_URL)  # a refused mint holds the route
         assert session._reddit_app_backoff_until > time.monotonic()
@@ -1278,6 +1410,7 @@ class TestSyncRoute:
             (MockResponse(403, {}, "denied"), "TokenMintFailed"),
         ],
     )
+    @patch("wafer._sync.time.sleep", new=lambda _: None)
     def test_graphql_mint_failure_raises_by_its_cause(self, mint, expected):
         from wafer import _errors
 
@@ -1286,9 +1419,15 @@ class TestSyncRoute:
             session.post(_GQL_URL, json=_GQL_QUERY)
         assert web.request_count == 0
 
-    def test_graphql_with_unpinned_www_raises_instead_of_the_web(self):
-        from wafer._errors import ConnectionFailed
+    def test_graphql_429_past_the_deadline_raises_even_without_rotations(self):
+        limited = MockResponse(429, dict(_JSON, **{"retry-after": "600"}), "{}")
+        session, app, web = _session([_token_response(), limited], max_rotations=0)
+        with pytest.raises(RateLimited) as exc:
+            session.post(_GQL_URL, json=_GQL_QUERY, timeout=5)
+        assert exc.value.retry_after == 600
+        assert web.request_count == 0
 
+    def test_graphql_with_unpinned_www_raises_instead_of_the_web(self):
         session, app, web = _session(
             [_token_response()],
             resolve={"gql-fed.reddit.com": ["151.101.1.140"]},
@@ -1310,8 +1449,6 @@ class TestSyncRoute:
         assert web.request_count == 1
 
     def test_graphql_transport_error_raises_instead_of_the_web(self):
-        from wafer._errors import ConnectionFailed
-
         session, app, web = _session([_token_response(), ConnectionError("reset")])
         with pytest.raises(ConnectionFailed):
             session.post(_GQL_URL, json=_GQL_QUERY)
@@ -1337,8 +1474,6 @@ class TestSyncRoute:
             "www.reddit.com": ["151.101.1.140"],
             "oauth.reddit.com": ["151.101.1.140"],
         }
-        from wafer._errors import ConnectionFailed
-
         session, app, web = _session([_token_response()], resolve=pins)
         with pytest.raises(ConnectionFailed):
             session.post(_GQL_URL, json=_GQL_QUERY)
@@ -1432,9 +1567,47 @@ class TestAsyncRoute:
         resp = await session.get(_JSON_URL)
         assert resp.emulation == REDDIT_APP_IDENTITY
 
-    async def test_requests_queued_behind_a_refused_mint_do_not_mint(self):
-        from wafer._errors import TokenMintFailed
+    async def test_a_read_waiting_for_anothers_mint_keeps_its_own_timeout(self):
+        session, app, web = _async_session([])
+        minting = asyncio.Event()
 
+        async def never(*args, **kwargs):
+            minting.set()
+            await asyncio.Event().wait()
+
+        app.post = never
+        first = asyncio.create_task(session.get(_JSON_URL, timeout=60))
+        await minting.wait()
+        with pytest.raises(WaferTimeout):
+            await asyncio.wait_for(session.get(_JSON_URL, timeout=0.05), 5)
+        first.cancel()
+
+    @patch("wafer._async.asyncio.sleep")
+    async def test_a_read_short_of_time_does_not_fail_the_next_one(self, mock_sleep):
+        session, app, web = _async_session(
+            [
+                ConnectionError("reset"),
+                _token_response(AsyncMockResponse),
+                _listing(AsyncMockResponse),
+            ]
+        )
+        with pytest.raises(ConnectionFailed):
+            await session.get(_JSON_URL, timeout=1)
+        resp = await session.get(_JSON_URL)
+        assert resp.emulation == REDDIT_APP_IDENTITY
+
+    async def test_reads_queued_behind_a_failed_mint_do_not_mint(self):
+        session, app, web = _async_session(
+            [AsyncMockResponse(503, {}, "down")], max_retries=0
+        )
+        results = await asyncio.gather(
+            *(session.get(_JSON_URL) for _ in range(4)), return_exceptions=True
+        )
+        assert all(isinstance(r, TokenMintFailed) for r in results)
+        assert app.request_count == 1
+        assert web.request_count == 0
+
+    async def test_requests_queued_behind_a_refused_mint_do_not_mint(self):
         session, app, web = _async_session([AsyncMockResponse(403, {}, "denied")])
         results = await asyncio.gather(
             *(session.post(_GQL_URL, json=_GQL_QUERY) for _ in range(4)),
@@ -1445,8 +1618,6 @@ class TestAsyncRoute:
         assert web.request_count == 0
 
     async def test_graphql_while_the_route_is_held_raises(self):
-        from wafer._errors import TokenMintFailed
-
         session, app, web = _async_session([AsyncMockResponse(403, {}, "denied")])
         await session.get(_JSON_URL)
         with pytest.raises(TokenMintFailed):
@@ -1491,18 +1662,46 @@ class TestAsyncRoute:
         assert resp.url == "https://www.reddit.com/r/Python/.json"
         assert [h.status_code for h in resp.history] == [301]
 
-    async def test_spent_window_past_the_deadline_goes_to_the_web(self):
+    @patch("wafer._async.asyncio.sleep")
+    async def test_a_dropped_read_is_retried_on_the_app_route(self, mock_sleep):
+        session, app, web = _async_session(
+            [
+                _token_response(AsyncMockResponse),
+                ConnectionError("reset"),
+                _listing(AsyncMockResponse),
+            ]
+        )
+        resp = await session.get(_JSON_URL)
+        assert resp.emulation == REDDIT_APP_IDENTITY
+        assert web.request_count == 0
+
+    async def test_a_429_past_the_deadline_raises_rate_limited(self):
+        limited = _listing(
+            AsyncMockResponse,
+            status=429,
+            headers={"retry-after": "600"},
+            body='{"error": 429}',
+        )
+        session, app, web = _async_session(
+            [_token_response(AsyncMockResponse), limited]
+        )
+        with pytest.raises(RateLimited) as exc:
+            await session.get(_JSON_URL, timeout=5)
+        assert exc.value.retry_after == 600
+        assert exc.value.response.status_code == 429
+        assert web.request_count == 0
+
+    async def test_spent_window_past_the_deadline_raises_rate_limited(self):
         last = _listing(
             AsyncMockResponse,
             headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "300"},
         )
         session, app, web = _async_session([_token_response(AsyncMockResponse), last])
         await session.get(_JSON_URL)
-        start = time.monotonic()
-        resp = await session.get(_JSON_URL, timeout=3)
-        assert time.monotonic() - start < 1.0
-        assert resp.status_code == 200
-        assert web.request_count == 1
+        with pytest.raises(RateLimited) as exc:
+            await session.get(_JSON_URL, timeout=3)
+        assert 290 < exc.value.retry_after <= 300
+        assert web.request_count == 0
         assert session.reddit_bootstrap_state()["app_last_outcome"] == "ratelimit"
 
     async def test_html_from_the_api_is_the_edge(self):

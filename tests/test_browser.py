@@ -5641,7 +5641,7 @@ class TestBrowserSolverThreadOwnership:
             # A real executor-shutdown regression blocks for the callback's
             # full 30 seconds. Allow ordinary process-start scheduling under
             # a loaded full-suite runner without weakening that distinction.
-            timeout=2.0,
+            timeout=15.0,
             check=False,
         )
 

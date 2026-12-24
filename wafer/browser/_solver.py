@@ -2131,11 +2131,15 @@ def hardened_driver_env():
     harden_page publishes it in a private per-process file named by
     ``WAFER_UA_PARAMS``.
 
+    On macOS it also starts Chrome without the copy of the app it otherwise
+    leaves behind when killed (``docs/ref-headless.md``).
+
     It appends to ``NODE_OPTIONS`` and sets ``WAFER_UA_PARAMS`` for the
     duration and restores both after; they are process-wide, so node
     processes other threads start in that window get them too (the preload
-    changes nothing but a Playwright driver's shared-worker auto-attach and
-    its empty per-page user-agent override).
+    changes nothing but a Playwright driver's shared-worker auto-attach, its
+    empty per-page user-agent override, and a ``--disable-features`` list it
+    passes to a program on macOS).
     """
     with _driver_env(_ua_params_file()):
         yield

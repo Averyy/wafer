@@ -99,15 +99,12 @@ from wafer._native_tls import NATIVE_MAX_RETRIES
 from wafer._profiles import Profile
 from wafer._ratelimit import HopPacer
 from wafer._reddit_app import (
-    REDDIT_APP_OUTCOME_RATELIMIT,
     REDDIT_APP_OUTCOME_REDIRECT,
     REDDIT_APP_OUTCOME_TOKEN,
-    REDDIT_APP_OUTCOME_TRANSPORT,
     REDDIT_APP_OUTCOME_UNAUTHORIZED,
     REDDIT_APP_READ_MARGIN,
     REDDIT_APP_TOKEN_MAX_BYTES,
     REDDIT_APP_TOKEN_URL,
-    REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
     caller_location,
     is_gate_response,
     mint_backoff,
@@ -140,6 +137,7 @@ from wafer._solvers import (
     ebay_splash_deadline,
     ebay_splash_wait,
     format_reddit_cookie_names,
+    is_linkedin_gate,
     is_reddit_captcha_gate,
     parse_akamai_interstitial,
     parse_amazon_captcha,
@@ -152,6 +150,7 @@ from wafer._solvers import (
     solve_acw,
     solve_cookie_gate,
     solve_ebay_splash,
+    solve_linkedin_gate,
     solve_pow,
     tmd_homepage_url,
 )
@@ -167,6 +166,9 @@ _OWNED_SOLVER_CLOSE_SECONDS = 10.0
 # with less than this left: it would only be cut off mid-solve. Not Kasada,
 # whose solves and signed calls take 4-6s and are worth that try.
 _MIN_QUEUED_SOLVE_SECONDS = 8.0
+
+
+_LOOKUP_WAIT_SECONDS = 3.0
 
 
 class _LoopLock:
@@ -188,7 +190,8 @@ class _LoopLock:
     def locked(self) -> bool:
         return self.users > 0 and self._lock.locked()
 
-    async def acquire(self) -> None:
+    async def acquire(self) -> asyncio.Lock:
+        """Wait for the turn. Pass what this returns to ``release``."""
         if not self.in_use():
             self._loop = asyncio.get_running_loop()
             self._lock = asyncio.Lock()
@@ -198,23 +201,23 @@ class _LoopLock:
         try:
             await lock.acquire()
         except BaseException:
-            self._leave()
+            self._leave(lock)
             raise
+        return lock
 
-    def release(self) -> None:
-        self._lock.release()
-        self._leave()
+    def release(self, held: asyncio.Lock) -> None:
+        """End the turn *held* stands for. One whose loop was dropped, and
+        replaced since, ends no other request's."""
+        if held is self._lock:
+            held.release()
+            self._leave(held)
 
-    def _leave(self) -> None:
+    def _leave(self, lock: asyncio.Lock) -> None:
+        if lock is not self._lock:
+            return
         self.users -= 1
         if not self.users:
             self._loop = None
-
-    async def __aenter__(self):
-        await self.acquire()
-
-    async def __aexit__(self, *exc):
-        self.release()
 
 
 class AsyncSession(BaseSession):
@@ -389,6 +392,8 @@ class AsyncSession(BaseSession):
         deadline: float | None,
         total_timeout: float,
         request_proxy=None,
+        *,
+        signed_in: bool = False,
     ) -> bool | None:
         """Solve on one captured client; None means the client changed."""
         origin = reddit_solve_origin(url)
@@ -460,6 +465,16 @@ class AsyncSession(BaseSession):
                     REDDIT_VERIFICATION_MAX_BYTES,
                 )
             except _CapExceeded as exc:
+                if self._reddit_client_changed(client, client_generation):
+                    return None
+                if not signed_in and self._reddit_web_session_stands(url):
+                    self._record_reddit_bootstrap_outcome(
+                        REDDIT_OUTCOME_ESTABLISHED,
+                        status=verification_status,
+                        cookie_names=verification_names,
+                    )
+                    logger.info("Reddit anonymous cookies are already in place")
+                    return True
                 self._record_reddit_bootstrap_outcome(
                     REDDIT_OUTCOME_VERIFICATION_TOO_LARGE,
                     status=verification_status,
@@ -604,18 +619,20 @@ class AsyncSession(BaseSession):
         total_timeout: float,
         observed_bootstrap_generation: int,
         request_proxy=None,
+        *,
+        signed_in: bool = False,
     ) -> int | None:
         """Deduplicate a bootstrap and return its client generation."""
         if reddit_solve_origin(url) is None:
             return None
         if deadline is None:
-            await self._reddit_bootstrap_lock.acquire()
+            turn = await self._reddit_bootstrap_lock.acquire()
         else:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise WaferTimeout(url, total_timeout)
             try:
-                await asyncio.wait_for(
+                turn = await asyncio.wait_for(
                     self._reddit_bootstrap_lock.acquire(),
                     timeout=remaining,
                 )
@@ -642,6 +659,7 @@ class AsyncSession(BaseSession):
                     deadline,
                     total_timeout,
                     request_proxy,
+                    signed_in=signed_in,
                 )
                 if solved is None:
                     # Abandoned, not failed: another coroutine swapped the
@@ -671,7 +689,7 @@ class AsyncSession(BaseSession):
                 self._reddit_bootstrap_client_generation = client_generation
                 return client_generation
         finally:
-            self._reddit_bootstrap_lock.release()
+            self._reddit_bootstrap_lock.release(turn)
 
     async def _try_reddit_browser_bootstrap(
         self,
@@ -982,6 +1000,17 @@ class AsyncSession(BaseSession):
                 visitor,
                 referer,
             )
+
+        elif challenge == ChallengeType.GENERIC_JS and is_linkedin_gate(body, url):
+            cookie = solve_linkedin_gate(self._document_cookie(url))
+            if cookie:
+                self._record_cookie_scope(cookie, url)
+                self._client.cookie_jar.add(cookie, url)
+            logger.info(
+                "LinkedIn guest challenge %s",
+                "answered inline" if cookie else "left no cookie to answer; replaying",
+            )
+            return True
 
         elif challenge == ChallengeType.AKAMAI:
             # Akamai's bm-verify interstitial: make the page's own POST over
@@ -1392,19 +1421,17 @@ class AsyncSession(BaseSession):
         key = _browser_attempt_key(challenge, url)
         turn = self._solve_turns.setdefault(key, _LoopLock())
         queued = turn.in_use()
-        held = False
+        held = None
         try:
             if not queued:
                 # Free: taken at once, however little time is left.
-                await turn.acquire()
-                held = True
+                held = await turn.acquire()
             else:
                 try:
-                    await asyncio.wait_for(
+                    held = await asyncio.wait_for(
                         turn.acquire(),
                         _browser_solve_timeout(deadline - time.monotonic()),
                     )
-                    held = True
                 except TimeoutError:
                     pass
             if held and sent_at is not None:
@@ -1436,7 +1463,7 @@ class AsyncSession(BaseSession):
             return result
         finally:
             if held:
-                turn.release()
+                turn.release(held)
             if not turn.users and self._solve_turns.get(key) is turn:
                 del self._solve_turns[key]
 
@@ -2376,6 +2403,37 @@ class AsyncSession(BaseSession):
                 domain, max_wait=deadline - time.monotonic()
             )
 
+    async def _connection_failure_reason(
+        self,
+        url: str,
+        error: Exception,
+        deadline: float | None,
+        *,
+        note: str | None = None,
+        request_proxy=None,
+    ) -> str:
+        """``_connection_failure_reason`` with its lookup off the event loop,
+        which a resolver that does not answer would stop. Given up after
+        ``_LOOKUP_WAIT_SECONDS``, or the request's own time if that is less."""
+        if self._resolves_locally(url, request_proxy):
+            wait = _LOOKUP_WAIT_SECONDS
+            if deadline is not None:
+                wait = min(wait, deadline - time.monotonic())
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(_connection_failure_reason, url, error, note),
+                    wait,
+                )
+            except TimeoutError:
+                pass
+        return _connection_failure_reason(url, error, note, lookup=False)
+
+    async def _reddit_app_no_answer(
+        self, sent_to: str, error: Exception, deadline: float
+    ) -> str:
+        reason = await self._connection_failure_reason(sent_to, error, deadline)
+        return f"no answer from {urlsplit(sent_to).hostname}: {reason}"
+
     async def _reddit_app_mint(
         self,
         domain: str,
@@ -2387,12 +2445,22 @@ class AsyncSession(BaseSession):
         """Mint an anonymous token, as the app does on first launch.
 
         Returns ``(token, status)``: the token or None, and the HTTP status of
-        the answer, None when none arrived (a transport error). Concurrent
-        reads on a cold session share one mint.
+        the answer, None when none arrived (a transport error). A 5xx and no
+        answer are asked again within the retries. Concurrent reads on a cold
+        session share one mint.
         """
         if self._reddit_app_mint_lock is None:
             self._reddit_app_mint_lock = _LoopLock()
-        async with self._reddit_app_mint_lock:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WaferTimeout(url, timeout_secs)
+        try:
+            turn = await asyncio.wait_for(
+                self._reddit_app_mint_lock.acquire(), remaining
+            )
+        except TimeoutError:
+            raise WaferTimeout(url, timeout_secs) from None
+        try:
             token = self._reddit_app_fresh_token()
             if token is not None:
                 return token, None
@@ -2400,11 +2468,29 @@ class AsyncSession(BaseSession):
                 # A request queued behind a mint that just failed: the route
                 # is held now, so this one does not ask again.
                 return None, self._reddit_app_last_mint_status
-            return await self._reddit_app_mint_locked(
-                domain, deadline, attempt_secs, timeout_secs, url
-            )
+            retries = 0
+            while True:
+                token, status, error = await self._reddit_app_mint_once(
+                    domain, deadline, attempt_secs, timeout_secs, url
+                )
+                if error is None and (token is not None or status < 500):
+                    return token, status
+                if time.monotonic() >= deadline:
+                    raise WaferTimeout(url, timeout_secs) from error
+                delay = self._reddit_app_transport_delay(retries, deadline, None)
+                if delay is None:
+                    reason = "" if error is None else await self._reddit_app_no_answer(
+                        REDDIT_APP_TOKEN_URL, error, deadline
+                    )
+                    return self._reddit_app_mint_given_up(
+                        url, status, error, reason, retries
+                    )
+                retries += 1
+                await asyncio.sleep(delay)
+        finally:
+            self._reddit_app_mint_lock.release(turn)
 
-    async def _reddit_app_mint_locked(
+    async def _reddit_app_mint_once(
         self,
         domain: str,
         deadline: float,
@@ -2412,6 +2498,7 @@ class AsyncSession(BaseSession):
         timeout_secs: float,
         url: str,
     ):
+        self._reddit_app_mint_stated_wait = 0.0
         headers, body = self._reddit_app_token_request()
         await self._reddit_app_pace(domain, deadline)
         limit = self._reddit_app_attempt_limit(
@@ -2428,14 +2515,15 @@ class AsyncSession(BaseSession):
             resp_headers = _decode_headers(resp.headers)
             raw = await _aread_body_capped(resp, REDDIT_APP_TOKEN_MAX_BYTES)
         except _CapExceeded:
-            return None, status
+            return None, status, None
         except Exception as e:
             logger.debug("Reddit app token request failed: %s", type(e).__name__)
-            return None, None
+            return None, None, e
         finally:
             if self._rate_limiter:
                 self._rate_limiter.record(domain)
-        return self._reddit_app_accept_token(status, resp_headers, raw), status
+        token = self._reddit_app_accept_token(status, resp_headers, raw)
+        return token, status, None
 
     async def _try_reddit_app(
         self,
@@ -2453,12 +2541,14 @@ class AsyncSession(BaseSession):
         is its body), through the Android app API.
 
         Returns None to hand the request to the web path (docs/ref-reddit.md
-        has the table): no token, Reddit's edge turning the client away, a
-        transport error, a refused fresh token, a rate-limit window that will
-        not reset within the deadline, or a redirect somewhere the app route
-        does not read. A gate on a request whose gate is final (a read refused
-        to every logged-out client, a GraphQL request) is returned or raised
-        as a block instead (``_reddit_app_refused``).
+        has the table): a token Reddit will not grant, a refused fresh token, or
+        a redirect somewhere the app route does not read. So is a mint that
+        failed for now, which the caller raises (``_reddit_app_unserved``).
+        Everything else ends here, since the web path refuses anonymous JSON:
+        a gate as a block (``_reddit_app_refused``), a rate-limit window that
+        will not reset within the deadline as ``RateLimited``
+        (``_reddit_app_rate_limited``), and no answer after the retries as
+        ``ConnectionFailed`` (``_reddit_app_unreachable``).
         """
         domain = extract_domain(url) or url
         current = api_url
@@ -2473,18 +2563,14 @@ class AsyncSession(BaseSession):
             )
         except Exception as e:
             logger.debug("Reddit app client unavailable: %s", type(e).__name__)
-            self._reddit_app_fall_back(
-                REDDIT_APP_OUTCOME_TRANSPORT,
-                backoff=REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
-            )
-            return None
+            raise ConnectionFailed(
+                url, f"the Reddit app client could not be built: {e}"
+            ) from e
         while True:
             token = self._reddit_app_fresh_token()
-            if token is None and gql_payload is not None and (
-                time.monotonic() < self._reddit_app_backoff_until
-            ):
+            if token is None and time.monotonic() < self._reddit_app_backoff_until:
                 # The route is held after a failed mint: asking again for
-                # every GraphQL request would hammer the token endpoint.
+                # every request would hammer the token endpoint.
                 self._reddit_app_fall_back(
                     REDDIT_APP_OUTCOME_TOKEN,
                     status=self._reddit_app_last_mint_status,
@@ -2499,15 +2585,15 @@ class AsyncSession(BaseSession):
                     self._reddit_app_fall_back(
                         REDDIT_APP_OUTCOME_TOKEN,
                         status=mint_status,
-                        backoff=mint_backoff(mint_status),
+                        backoff=mint_backoff(
+                            mint_status, self._reddit_app_mint_stated_wait
+                        ),
                     )
                     return None
             wait = self._reddit_app_ratelimit_wait()
             if wait > 0:
                 if wait >= deadline - time.monotonic() - REDDIT_APP_READ_MARGIN:
-                    # The window will not reset in time: the web path reads.
-                    self._reddit_app_fall_back(REDDIT_APP_OUTCOME_RATELIMIT, backoff=0)
-                    return None
+                    raise self._reddit_app_rate_limited(url)
                 await asyncio.sleep(wait)
             await self._reddit_app_pace(domain, deadline)
             limit = self._reddit_app_attempt_limit(
@@ -2535,11 +2621,16 @@ class AsyncSession(BaseSession):
                 if time.monotonic() >= deadline:
                     raise WaferTimeout(url, timeout_secs) from e
                 logger.debug("Reddit app read failed: %s", type(e).__name__)
-                self._reddit_app_fall_back(
-                    REDDIT_APP_OUTCOME_TRANSPORT,
-                    backoff=REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
+                delay = self._reddit_app_transport_delay(
+                    retries, deadline, gql_payload
                 )
-                return None
+                if delay is None:
+                    raise self._reddit_app_unreachable(
+                        url, await self._reddit_app_no_answer(current, e, deadline)
+                    ) from e
+                retries += 1
+                await asyncio.sleep(delay)
+                continue
             if self._rate_limiter:
                 self._rate_limiter.record(domain)
             status = resp.status.as_int()
@@ -2579,13 +2670,21 @@ class AsyncSession(BaseSession):
                     final_url, ce.size, max_response_size
                 ) from None
             except Exception as e:
+                if time.monotonic() >= deadline:
+                    raise WaferTimeout(url, timeout_secs) from e
                 logger.debug("Reddit app body read failed: %s", type(e).__name__)
-                self._reddit_app_fall_back(
-                    REDDIT_APP_OUTCOME_TRANSPORT,
-                    status=status,
-                    backoff=REDDIT_APP_TRANSPORT_BACKOFF_SECONDS,
+                delay = self._reddit_app_transport_delay(
+                    retries, deadline, gql_payload
                 )
-                return None
+                if delay is None:
+                    raise self._reddit_app_unreachable(
+                        url,
+                        await self._reddit_app_no_answer(current, e, deadline),
+                        status,
+                    ) from e
+                retries += 1
+                await asyncio.sleep(delay)
+                continue
 
             if status == 401:
                 if not reminted and not token.recent():
@@ -2630,11 +2729,19 @@ class AsyncSession(BaseSession):
                     await asyncio.sleep(delay)
                     continue
             if status == 429:
-                # The window will not reset in time: the web path reads.
-                self._reddit_app_fall_back(
-                    REDDIT_APP_OUTCOME_RATELIMIT, status=429, backoff=0
+                limited = self._reddit_app_answer(
+                    status=status,
+                    content=content,
+                    headers=headers,
+                    url=final_url,
+                    history=history,
+                    start_time=start_time,
+                    retries=retries,
                 )
-                return None
+                error = self._reddit_app_rate_limited(url, limited)
+                if gql_payload is None and self.max_rotations == 0:
+                    return limited
+                raise error
             return self._reddit_app_response(
                 status=status,
                 content=content,
@@ -2827,11 +2934,12 @@ class AsyncSession(BaseSession):
             )
             if app_resp is not None:
                 return app_resp
-            if gql_payload is not None:
-                # Only the app's token can make it: never the web identity.
+            if gql_payload is not None or self._reddit_app_mint_failed_for_now():
+                # The web identity cannot make a GraphQL request, and is
+                # refused anonymous JSON.
                 if time.monotonic() >= deadline:
                     raise WaferTimeout(url, timeout_secs)
-                raise self._reddit_app_gql_unserved(url)
+                raise self._reddit_app_unserved(url)
 
         # A stream body= can be sent once: sent again after a transport read
         # it, it is what is left of it (nothing), and the server answers as
@@ -3290,13 +3398,14 @@ class AsyncSession(BaseSession):
                         ) from e
                     raise ConnectionFailed(
                         current_url,
-                        _connection_failure_reason(
+                        await self._connection_failure_reason(
                             current_url,
                             e,
-                            self._cert_failure_note(current_url)
+                            deadline,
+                            note=self._cert_failure_note(current_url)
                             if is_certificate_verify_failure(e)
                             else None,
-                            lookup=self._resolves_locally(current_url, request_proxy),
+                            request_proxy=request_proxy,
                         ),
                     ) from e
                 state.use_retry()
@@ -4078,6 +4187,9 @@ class AsyncSession(BaseSession):
                         timeout_secs,
                         observed_reddit_bootstrap_generation,
                         request_proxy,
+                        signed_in=self._reddit_speaks_for_account(
+                            extra_headers, kwargs
+                        ),
                     )
                     inline_solved = solved_client_generation is not None
                 elif (

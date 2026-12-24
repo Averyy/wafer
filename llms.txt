@@ -111,7 +111,8 @@ SyncSession(
   `solve_origin` not http(s) with a host, or with userinfo, port 0 or
   whitespace (`""` is unset). `SyncSession.bulk(**kw)` =
   `SyncSession(max_retries=1, max_rotations=0, max_failures=None, **kw)`:
-  returns 429/challenge/empty instead of raising.
+  returns 429/challenge/empty instead of raising (Reddit's budget excepted,
+  "Reddit").
 
 ### Headers
 
@@ -490,7 +491,9 @@ Default (`max_rotations > 0`):
 No rotation (`max_rotations=0`, including `.bulk()`): 403, 429, challenges,
 blocks and empty 200 are returned, not raised, with `resp.challenge_type` and
 `resp.browser_outcome` set as the error would have them. `ConnectionFailed`
-and `WaferTimeout` still raise.
+and `WaferTimeout` still raise, and so does a Reddit JSON read that could not
+be sent: `RateLimited` for a spent budget or a 429 on the app token,
+`TokenMintFailed` for a 5xx on it.
 
 ### browser_outcome
 
@@ -681,7 +684,8 @@ browser; **browser** = needs a `BrowserSolver`.
                             Google may answer with its /sorry reCAPTCHA
 "brave"            browser  Brave Search proof of work
 "vercel"           browser  generic JS wait
-"generic_js"       browser  generic JS wait (eBay's splash is inline first)
+"generic_js"       browser  generic JS wait (eBay's splash and LinkedIn's guest
+                            429 are inline first)
 "geetest"          browser  GeeTest v4 slide
 "hcaptcha"         browser  checkbox only; image rounds not solved
 "recaptcha"        browser  v2 checkbox and image grid (v3: mint a token)
@@ -731,19 +735,29 @@ shows your host, `resp.emulation == "reddit_app"`, Reddit's own errors (a
 private subreddit's 403, a 404) returned as is. `cache_dir` shares the
 install and token between sessions. Per-request `headers=` are not sent.
 
-- Budget: 100 reads per 10 minutes, shared by `www.`, `api.` and `oauth.`
-  while `rate_limit` spaces each separately (`rate_limit>=6` on one host never
-  reaches it). When spent, wafer waits if `timeout` allows, else uses the web
-  path
+- Budget: 100 units per 10 minutes, 3 per listing, shared by `www.`, `api.`
+  and `oauth.` while `rate_limit` spaces each separately (`rate_limit>=19` on
+  one host never reaches it). When spent, wafer waits if `timeout` allows,
+  else raises `RateLimited` (`retry_after` = seconds to the reset; `response`
+  is None when nothing was sent). With `max_rotations=0` a read's 429 is
+  returned, but an already spent budget still raises
 - Web path: HTML, `old.reddit.com`, other methods and bodies, account
   requests (`Authorization`/`Cookie` header or a `reddit_session` cookie), and
-  temporarily after a refused token or transport error
+  for 15 minutes after Reddit refuses the app a token. It refuses logged-out
+  JSON (`RequestBlocked`)
+- A read, or its token, that gets no answer is asked for again within
+  `max_retries`, then raises `ConnectionFailed`; when it was the token, requests
+  in the next 5 s raise it at once, nothing sent. For reads and GraphQL alike a
+  429 on the token raises `RateLimited` (`response` None, `retry_after` = seconds
+  until wafer asks again) and a 5xx, after `max_retries`, `TokenMintFailed`. wafer
+  asks again after the answer's `Retry-After` (at most 15 minutes), else a minute
 - **Refused to logged-out clients** (`RequestBlocked`,
   `challenge_type="reddit"`, quickly, no rotation): threads and comments
   (`/comments/<id>...`, `/r/<sub>/comments`), `/api/info`,
-  `/api/morechildren`, `/user/<name>/about`, r/all, `/by_id` with more than
-  one id. Listings, search, `/duplicates`, r/popular and single-id `/by_id`
-  work. Use GraphQL for the rest (`PostsByIds` for batches of posts)
+  `/api/morechildren`, `/user/<name>/about`, r/all, `/r/<sub>/new` and
+  `/rising`, `/by_id` with more than one id. Other listings, search,
+  `/duplicates`, r/popular and single-id `/by_id` work. Use GraphQL for the
+  rest (`PostsByIds` for batches of posts)
 
 **GraphQL.** `POST https://gql-fed.reddit.com/` with `json=` (or a JSON
 `body=`) goes out as the app. Send the app's persisted operations (it never

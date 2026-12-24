@@ -1,5 +1,7 @@
 """Tests for retry logic, backoff, and separate counters."""
 
+import asyncio
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -8,6 +10,7 @@ from wreq import Emulation
 
 from tests.conftest import (
     FETCH_REDIRECT_METHODS,
+    AsyncMockClient,
     MockResponse,
     make_async_session,
     make_sync_session,
@@ -1670,6 +1673,60 @@ class TestConnectionFailureReason:
             with pytest.raises(ConnectionFailed) as excinfo:
                 session.get("https://example.com/")
         assert "resolver refused the name" in str(excinfo.value)
+
+    @pytest.mark.parametrize("reddit_app", [False, True])
+    async def test_a_slow_resolver_does_not_stop_the_other_requests(
+        self, reddit_app
+    ):
+        app = AsyncMockClient([wreq.exceptions.ConnectionError("refused")])
+        session, _ = make_async_session(
+            [], max_retries=0, reddit_app=reddit_app, reddit_app_client=app
+        )
+        session._client = app
+        others_ran = threading.Event()
+        in_time = []
+
+        def slow_lookup(*args, **kwargs):
+            in_time.append(others_ran.wait(2))
+            return self._addrinfo("0.0.0.0")
+
+        async def another():
+            while not app.request_count:
+                await asyncio.sleep(0)
+            others_ran.set()
+
+        with patch("wafer._base.socket.getaddrinfo", slow_lookup):
+            failed, _ = await asyncio.gather(
+                session.get("https://www.reddit.com/r/python/.json"),
+                another(),
+                return_exceptions=True,
+            )
+        assert "resolver refused the name" in failed.reason
+        assert in_time == [True]
+
+    @pytest.mark.parametrize(("timeout", "most"), [(0.2, 3.0), (30, 0.2)])
+    async def test_a_lookup_that_gets_no_answer_is_given_up(
+        self, monkeypatch, timeout, most
+    ):
+        monkeypatch.setattr("wafer._async._LOOKUP_WAIT_SECONDS", most)
+        session, mock = make_async_session(
+            [wreq.exceptions.ConnectionError("refused")], max_retries=0
+        )
+        done = threading.Event()
+
+        def stuck_lookup(*args, **kwargs):
+            done.wait(5)
+            return self._addrinfo("0.0.0.0")
+
+        with patch("wafer._base.socket.getaddrinfo", stuck_lookup):
+            try:
+                with pytest.raises(ConnectionFailed) as excinfo:
+                    await asyncio.wait_for(
+                        session.get("https://example.com/", timeout=timeout), 3
+                    )
+            finally:
+                done.set()
+        assert excinfo.value.reason == "refused"
 
     @pytest.mark.parametrize("kind", ["sync", "async"])
     @pytest.mark.parametrize("route", ["socks5h", "pinned"])

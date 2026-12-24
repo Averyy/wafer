@@ -503,6 +503,8 @@ def make_sync_session(responses, **session_kwargs):
     session._reddit_app_analytics_used = 0.0
     session._reddit_app_backoff_until = 0.0
     session._reddit_app_last_mint_status = None
+    session._reddit_app_last_mint_reason = ""
+    session._reddit_app_mint_stated_wait = 0.0
     session._reddit_web_json_refused_until = 0.0
     session._reddit_app_ratelimit_until = 0.0
     session._reddit_app_mint_lock = None
@@ -632,6 +634,8 @@ def make_async_session(responses, **session_kwargs):
     session._reddit_app_analytics_used = 0.0
     session._reddit_app_backoff_until = 0.0
     session._reddit_app_last_mint_status = None
+    session._reddit_app_last_mint_reason = ""
+    session._reddit_app_mint_stated_wait = 0.0
     session._reddit_web_json_refused_until = 0.0
     session._reddit_app_ratelimit_until = 0.0
     session._reddit_app_mint_lock = None

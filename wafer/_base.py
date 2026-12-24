@@ -83,6 +83,8 @@ from wafer._reddit_app import (
     REDDIT_APP_OUTCOME_REFUSED,
     REDDIT_APP_OUTCOME_SERVED,
     REDDIT_APP_OUTCOME_TOKEN,
+    REDDIT_APP_OUTCOME_TRANSPORT,
+    REDDIT_APP_READ_MARGIN,
     REDDIT_APP_SESSION_IDLE_SECONDS,
     REDDIT_APP_TOKEN_URL,
     RedditAppAnalyticsSession,
@@ -91,6 +93,7 @@ from wafer._reddit_app import (
     gql_headers,
     gql_payload,
     load_state,
+    mint_failed_for_now,
     parse_token_response,
     ratelimit_reset,
     read_headers,
@@ -2316,8 +2319,12 @@ class BaseSession:
         # before which the API's rate-limit window is spent.
         self._reddit_app_backoff_until = 0.0
         self._reddit_app_ratelimit_until = 0.0
-        # HTTP status of the last failed token mint (None: no answer).
+        # HTTP status of the last failed token mint (None: no answer, and
+        # why there was none).
         self._reddit_app_last_mint_status: int | None = None
+        self._reddit_app_last_mint_reason = ""
+        # Seconds that mint's answer asked to wait, 0 when it did not say.
+        self._reddit_app_mint_stated_wait = 0.0
         # monotonic() before which a Reddit gate on an anonymous JSON read on
         # the web path is final: set when a solved bootstrap's replay was
         # refused, so later reads do not bootstrap (or open a browser) again.
@@ -8089,11 +8096,13 @@ class BaseSession:
             return None
         if api_url is None:
             return None
-        # The hold sends reads to the web path; GraphQL has none, so it still
-        # goes to the app route, which does not re-mint while held.
+        # A hold after a refused token sends reads to the web path. GraphQL has
+        # none, and it refuses anonymous JSON, so any other request still goes
+        # to the app route, which does not re-mint while held.
         if (
             api_host != REDDIT_APP_GQL_HOST
             and time.monotonic() < self._reddit_app_backoff_until
+            and not mint_failed_for_now(self._reddit_app_last_mint_status)
         ):
             return None
         if self._resolve and not all(
@@ -8135,6 +8144,15 @@ class BaseSession:
             time.monotonic() < self._reddit_web_json_refused_until
             and reddit_json_read(url)
             and not self._reddit_speaks_for_account(extra_headers, kwargs)
+        )
+
+    def _reddit_web_session_stands(self, url: str) -> bool:
+        """Whether a full page at Reddit's root, where a cold session gets the
+        verification, means the bootstrap for ``url`` has nothing left to do:
+        an anonymous JSON read on a session that holds the anonymous cookies
+        (docs/ref-reddit.md, "A session that is already set up")."""
+        return reddit_json_read(url) and reddit_has_cookie_evidence(
+            self._reddit_jar_cookie_names()
         )
 
     def _reddit_note_web_json_refused(
@@ -8193,6 +8211,7 @@ class BaseSession:
         token = parse_token_response(status, headers, body)
         stats = self._reddit_stats()
         stats["app_last_status"] = status
+        self._reddit_app_mint_stated_wait = self._reddit_app_stated_wait(headers)
         if token is None:
             return None
         stats["app_token_mints"] = stats["app_token_mints"] + 1
@@ -8264,21 +8283,20 @@ class BaseSession:
         status: int | None = None,
         backoff: float = REDDIT_APP_BACKOFF_SECONDS,
     ) -> None:
-        """Hand this read to the web path, and for ``backoff`` seconds later
-        ones too (0 for this read only)."""
+        """Leave the app route for this request, and for ``backoff`` seconds
+        for later ones (0 for this one only). A read goes on to the web path
+        unless the mint failed for now (``_reddit_app_mint_failed_for_now``)."""
         stats = self._reddit_stats()
-        stats["app_fallbacks"] = stats["app_fallbacks"] + 1
         stats["app_last_outcome"] = outcome
         stats["app_last_status"] = status
         if outcome == REDDIT_APP_OUTCOME_TOKEN:
             self._reddit_app_last_mint_status = status
+        if not self._reddit_app_mint_failed_for_now():
+            stats["app_fallbacks"] = stats["app_fallbacks"] + 1
         if backoff > 0:
             self._reddit_app_backoff_until = time.monotonic() + backoff
             logger.info(
-                "Reddit app route unavailable (%s); reading through the web"
-                " path for %.0fs",
-                outcome,
-                backoff,
+                "Reddit app route unavailable (%s) for %.0fs", outcome, backoff
             )
         else:
             logger.debug("Reddit app route declined this read (%s)", outcome)
@@ -8325,17 +8343,24 @@ class BaseSession:
         status: int, headers: dict[str, str], retries: int
     ) -> float:
         """Wait before retrying a 429 (the API's own reset) or a 5xx."""
-        from wafer._retry import calculate_backoff, parse_retry_after
+        from wafer._retry import calculate_backoff
 
         if status != 429:
             return calculate_backoff(retries)
+        return max(1.0, BaseSession._reddit_app_stated_wait(headers))
+
+    @staticmethod
+    def _reddit_app_stated_wait(headers: dict[str, str]) -> float:
+        """Seconds a 429 asks to wait, 0 when it does not say."""
+        from wafer._retry import parse_retry_after
+
         lower = {k.lower(): v for k, v in headers.items()}
         waits = [parse_retry_after(lower.get("retry-after", "")) or 0.0]
         try:
             waits.append(float(lower.get("x-ratelimit-reset", "")))
         except ValueError:
             pass
-        return max(1.0, *waits)
+        return max(waits)
 
     @staticmethod
     def _reddit_app_attempt_limit(
@@ -8348,8 +8373,12 @@ class BaseSession:
             raise WaferTimeout(url, timeout_secs)
         return remaining if attempt_secs is None else min(attempt_secs, remaining)
 
-    def _reddit_app_response(
-        self,
+    def _reddit_app_response(self, *, status: int, **answer):
+        self._reddit_app_served(status)
+        return self._reddit_app_answer(status=status, **answer)
+
+    @staticmethod
+    def _reddit_app_answer(
         *,
         status: int,
         content: bytes,
@@ -8358,10 +8387,10 @@ class BaseSession:
         history: list,
         start_time: float,
         retries: int,
+        challenge_type: str | None = None,
     ):
         from wafer._response import WaferResponse
 
-        self._reddit_app_served(status)
         return WaferResponse(
             status_code=status,
             content=content,
@@ -8371,32 +8400,104 @@ class BaseSession:
             elapsed=time.monotonic() - start_time,
             was_retried=retries > 0,
             retries=retries,
+            challenge_type=challenge_type,
             emulation=REDDIT_APP_IDENTITY,
         )
 
-    def _reddit_app_gql_unserved(self, url: str) -> Exception:
-        """The error for a GraphQL request the app route could not send:
-        without the app's token it cannot be made at all."""
-        from wafer._errors import ConnectionFailed, RateLimited, TokenMintFailed
+    def _reddit_app_transport_delay(
+        self, retries: int, deadline: float, gql_payload: bytes | None
+    ) -> float | None:
+        """Wait before sending a read that got no answer again, None when it
+        ends there: no retries or time left, or a GraphQL POST."""
+        from wafer._retry import calculate_backoff
+
+        if gql_payload is not None or retries >= self.max_retries:
+            return None
+        delay = calculate_backoff(retries)
+        if time.monotonic() + delay >= deadline - REDDIT_APP_READ_MARGIN:
+            return None
+        return delay
+
+    def _reddit_app_mint_given_up(
+        self,
+        url: str,
+        status: int | None,
+        error: Exception | None,
+        reason: str,
+        retries: int,
+    ) -> tuple[None, int | None]:
+        """What a mint that failed for now returns, for the caller to hold the
+        route. A request that got no answer and ran out of its own time before
+        its retries raises here instead: that says nothing to the others, which
+        ask for themselves."""
+        if status is None and retries < self.max_retries:
+            stats = self._reddit_stats()
+            stats["app_last_outcome"] = REDDIT_APP_OUTCOME_TOKEN
+            stats["app_last_status"] = None
+            raise self._reddit_app_mint_error(url, None, reason) from error
+        self._reddit_app_last_mint_reason = reason
+        return None, status
+
+    def _reddit_app_unreachable(
+        self, url: str, reason: str, status: int | None = None
+    ) -> Exception:
+        """The error for a request for *url* that the app API never answered.
+        Other reads keep the route: the web path refuses anonymous JSON."""
+        from wafer._errors import ConnectionFailed
 
         stats = self._reddit_stats()
-        outcome, status = stats["app_last_outcome"], stats["app_last_status"]
-        if outcome == REDDIT_APP_OUTCOME_TOKEN:
-            if status is None:
-                return ConnectionFailed(
-                    url, "the Reddit app token endpoint could not be reached"
-                )
-            if status == 429:
-                return RateLimited(url, None)
-            return TokenMintFailed(
-                f"Reddit did not grant the app token (HTTP {status});"
-                f" {url} needs it",
-                stage="reddit_app",
-                status_code=status,
-            )
-        if outcome == REDDIT_APP_OUTCOME_RATELIMIT:
-            return RateLimited(url, self._reddit_app_ratelimit_wait() or None)
-        return ConnectionFailed(url, "the Reddit app route could not reach it")
+        stats["app_last_outcome"] = REDDIT_APP_OUTCOME_TRANSPORT
+        stats["app_last_status"] = status
+        return ConnectionFailed(url, reason)
+
+    def _reddit_app_rate_limited(self, url: str, response=None) -> Exception:
+        """The error for a request the app API's spent window cannot serve in
+        time. *response* is its 429, None when nothing was sent."""
+        from wafer._errors import RateLimited
+
+        stats = self._reddit_stats()
+        stats["app_last_outcome"] = REDDIT_APP_OUTCOME_RATELIMIT
+        stats["app_last_status"] = None if response is None else response.status_code
+        wait = self._reddit_app_ratelimit_wait()
+        if response is not None:
+            wait = max(wait, self._reddit_app_stated_wait(response.headers))
+        logger.debug("Reddit app budget spent (reset in %.0fs)", wait)
+        return RateLimited(url, wait or None, response)
+
+    def _reddit_app_mint_failed_for_now(self) -> bool:
+        """Whether the last app request ended for want of a token that Reddit
+        did not refuse: no answer, a 429 or a 5xx."""
+        stats = self._reddit_stats()
+        return stats["app_last_outcome"] == REDDIT_APP_OUTCOME_TOKEN and (
+            mint_failed_for_now(stats["app_last_status"])
+        )
+
+    def _reddit_app_unserved(self, url: str) -> Exception:
+        """The error for a request the app route could not send for want of a
+        token: any GraphQL request, and a read whose mint failed for now."""
+        return self._reddit_app_mint_error(
+            url,
+            self._reddit_stats()["app_last_status"],
+            self._reddit_app_last_mint_reason,
+        )
+
+    def _reddit_app_mint_error(
+        self, url: str, status: int | None, reason: str
+    ) -> Exception:
+        """The error a mint that ended with *status* calls for (None: no
+        answer, for *reason*)."""
+        from wafer._errors import ConnectionFailed, RateLimited, TokenMintFailed
+
+        if status is None:
+            return ConnectionFailed(url, reason)
+        if status == 429:
+            held = self._reddit_app_backoff_until - time.monotonic()
+            return RateLimited(url, max(0.0, held))
+        return TokenMintFailed(
+            f"Reddit did not grant the app token (HTTP {status}); {url} needs it",
+            stage="reddit_app",
+            status_code=status,
+        )
 
     def _reddit_app_gql_unroutable(
         self, method, url: str, extra_headers, kwargs
@@ -8446,23 +8547,20 @@ class BaseSession:
         reddit_gate_is_final): returned with ``max_rotations=0``, raised as
         RequestBlocked otherwise. The route stays on for every other read."""
         from wafer._challenge import ChallengeType
-        from wafer._response import WaferResponse
 
         stats = self._reddit_stats()
         stats["app_last_outcome"] = REDDIT_APP_OUTCOME_REFUSED
         stats["app_last_status"] = status
         logger.debug("Reddit refused this read to logged-out clients (HTTP %d)", status)
-        blocked = WaferResponse(
-            status_code=status,
+        blocked = self._reddit_app_answer(
+            status=status,
             content=content,
             headers=headers,
             url=url,
             history=history,
-            elapsed=time.monotonic() - start_time,
-            was_retried=retries > 0,
+            start_time=start_time,
             retries=retries,
             challenge_type=ChallengeType.REDDIT.value,
-            emulation=REDDIT_APP_IDENTITY,
         )
         # The app route never runs a browser: there is no attempt to report.
         return self._challenge_outcome(blocked, url, [], blocked=True)
@@ -8537,15 +8635,17 @@ class BaseSession:
             app_reads: JSON reads the Android app route served.
             app_token_mints: anonymous app tokens minted this session.
             app_fallbacks: reads the app route handed to the web path.
-            app_last_outcome: how the last app-route read ended --
-                ``"served"``, ``"token"`` (no token could be minted),
-                ``"gate"`` (Reddit's edge turned the app client away: a
-                non-JSON answer), ``"unauthorized"`` (a fresh token got 401:
-                an endpoint that needs an account), ``"ratelimit"`` (the
-                API's window would not reset within the deadline),
-                ``"transport"``, ``"redirect"`` (to something the app route
-                does not read) -- or ``None``. All but ``"served"`` sent the
-                read through the web path.
+            app_last_outcome: how the last app-route request ended --
+                ``"served"``, ``"refused"`` (Reddit's gate: a block),
+                ``"ratelimit"`` (the API's window would not reset within the
+                deadline: ``RateLimited``, or the 429 returned under
+                ``max_rotations=0``), ``"transport"`` (no answer:
+                ``ConnectionFailed``), ``"token"`` (no token could be minted:
+                the error its cause calls for, or the web path when Reddit
+                refused it), ``"unauthorized"`` (a fresh token got 401: an
+                endpoint that needs an account) or ``"redirect"`` (to
+                something the app route does not read), both of which send a
+                read through the web path -- or ``None``.
             app_last_status: HTTP status behind ``app_last_outcome``.
         """
         stats = self._reddit_stats()

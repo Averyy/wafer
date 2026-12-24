@@ -5,7 +5,7 @@ comments, or other Reddit content. There are two routes:
 
 | Request | Route |
 |---|---|
-| Reddit JSON read: `GET` of a `.json` path on `reddit.com`, `www.reddit.com` or `new.reddit.com`, or any path on `api.reddit.com` / `oauth.reddit.com` | **Android app API** (below). Falls back to the web route when the app route cannot serve the read, except a read Reddit refuses to every logged-out client (see "Refused reads"). |
+| Reddit JSON read: `GET` of a `.json` path on `reddit.com`, `www.reddit.com` or `new.reddit.com`, or any path on `api.reddit.com` / `oauth.reddit.com` | **Android app API** (below). Falls back to the web route only when Reddit refuses the app a token, answers a fresh one with 401, or redirects the read somewhere the app route does not read: the web route refuses anonymous JSON (see "Refused reads"). A read with a per-request option the app's clients do not apply (`proxy=`, a binding, `version=`), or one whose `resolve=` leaves an app host unpinned, never takes the app route. |
 | GraphQL: `POST https://gql-fed.reddit.com/` with `json=` or `body=` | **Android app API**: sent with the app's token and headers. The caller sends the persisted operation; wafer does not build or translate GraphQL. |
 | New Reddit HTML, any other body or non-GET request, a request that speaks for an account (`Authorization` / `Cookie` per request or on the session, a logged-in `reddit_session` cookie) | **Web route**: the anonymous-session bootstrap. |
 | Explicit `old.reddit.com` URL | Fetched as requested. A login wall is returned normally. Wafer never selects Old Reddit automatically or as a fallback. |
@@ -132,12 +132,14 @@ and session values never appear in logs, reprs, or `reddit_bootstrap_state()`.
 | 3xx to another app-readable URL | Followed on the app route (bounded by `max_redirects`); `resp.url` / `resp.history` show the caller's host. With `follow_redirects=False` the 3xx is returned and its `Location` names the caller's host. |
 | 3xx elsewhere | This read goes to the web route (no backoff). A GraphQL POST's 3xx is returned as its answer, never followed. |
 | 401 | A token minted more than 2 minutes earlier (a saved one, one revoked early) is dropped and reminted once. A fresh token's 401 is the API's answer for an endpoint that needs an account: a read goes to the web route, no remint, no backoff; a GraphQL POST returns the 401. |
-| 429 JSON, or `x-ratelimit-remaining` below 1 on the previous answer | Wait for `x-ratelimit-reset` / `Retry-After` and retry if that fits the deadline with 2 s to spare (`max_retries` bounds 429 retries); otherwise this read goes to the web route (no backoff), never a `WaferTimeout`. |
+| 429 JSON, or `x-ratelimit-remaining` below 1 on the previous answer | Wait for `x-ratelimit-reset` / `Retry-After` and retry if that fits the deadline with 2 s to spare (`max_retries` bounds 429 retries); otherwise `RateLimited` at once, `retry_after` the seconds to the reset, never a `WaferTimeout`. `e.response` is the 429, or None when the window was already spent and nothing was sent. Under `max_rotations=0` a read's 429 is returned instead; a GraphQL POST always raises. No web route: it refuses anonymous JSON too (below). |
 | 5xx | Backoff and retry within `max_retries`, then returned. |
 | Any non-JSON 2xx/4xx other than 429 (an HTML 403, the reCAPTCHA page) | **Block for this request only**: `RequestBlocked` (`challenge_type="reddit"`, the gate as `e.response`), or the gate returned under `max_rotations=0`. No web route, no backoff, other reads keep the app route. Reddit's rules are per path (r/all is refused while r/popular is served), and the web route refuses anonymous JSON as well, so falling back could only add a bootstrap (or a browser) per read. See "Refused reads". |
 | A non-JSON 429 | Rate limiting, handled as a 429 above. |
 | A token mint Reddit refuses (a 4xx other than 429, or a non-grant 200) | **Route held**: reads use the web route for 15 minutes. GraphQL POSTs keep the app route: with a held token they are sent, without one they raise `TokenMintFailed` (`stage="reddit_app"`, the mint's status) without minting again. Requests queued behind the refused mint do not mint either. |
-| Transport error (mint or read), a mint answered 429 or 5xx | Reads use the web route for 1 minute. A GraphQL POST raises by the cause: `ConnectionFailed` (no answer), `RateLimited` (a 429 mint), `TokenMintFailed` (a 5xx mint), or `WaferTimeout` when the deadline passed. |
+| No answer to a read (reset, timeout of one attempt, cut body) | Retried on the app route within `max_retries` and the deadline, then `ConnectionFailed`. Other reads keep the route. Until 2026-12-24 it went to the web route, with every other JSON read for the next minute, and all of them ended as `RequestBlocked`. A GraphQL POST raises `ConnectionFailed` at once. |
+| A mint with no answer | Sent again within `max_retries` and the deadline, then `ConnectionFailed`, for reads and GraphQL POSTs. Once the retries are spent, the next 5 seconds of requests raise the same without asking, so that those queued behind it do not each wait for their own. A request that runs out of its own `timeout=` first ends alone: the next one asks for itself. |
+| A mint answered 429 or 5xx | A 5xx is asked again within `max_retries` and the deadline. Then reads and GraphQL POSTs raise by the cause: `RateLimited` (429, `retry_after` the seconds until a token is asked for again), `TokenMintFailed` (5xx), or `WaferTimeout` when the deadline passed. No token is asked for again until the answer's `Retry-After` has passed (15 minutes at most), or for 1 minute when it gave none. Until 2026-12-24 reads used the web route for a minute and ended as `RequestBlocked`. |
 
 A GraphQL POST never goes out on the session's web identity: without the
 app's token Reddit answers 401, so every case above that would hand it to the
@@ -160,6 +162,22 @@ request's app host (`oauth.reddit.com`, or `gql-fed.reddit.com` for GraphQL)
 are pinned, so it never connects anywhere real DNS chose. An
 `AsyncSession` mints under a lock, so concurrent cold reads share one token.
 
+### What each route serves (2026-12-24)
+
+macOS, 0.8.4, reads at least 6 s apart:
+
+| Read | App route | Web route (`reddit_app=False`) |
+|---|---|---|
+| `/r/python/.json` | 200 | 403 |
+| `/r/popular/.json` | 200 | 403 |
+| `/r/python/new.json` | 403 | 403 |
+
+The web route's bootstrap worked (`last_outcome="established"`, `loid`,
+`token_v2` and `csv` in the jar) and the replay still got the network-security
+403. So a rate-limited read is not handed to it. Before this it was, and a read
+that would have been served minutes later ended as `RequestBlocked`, once after
+a browser start (fetchaller, 2026-12-21).
+
 ### Refused reads
 
 Since 2026-10-20 (about 18:40 UTC) Reddit refuses these JSON reads to every
@@ -170,8 +188,9 @@ token, an established anonymous web session and a fresh real Chrome (measured
 `/api/info`, `/api/morechildren`, `/user/<name>/about`, r/all in any form,
 and `/by_id` with more than one id (`_ANON_REFUSED_PATH_RE`, matched with any
 `.json` suffix removed; r/popular, names that only start with "all", and
-`/by_id` with one id are served). Listings,
-search, `/by_id`, `/duplicates`, `/r/<sub>/about`, wiki pages and a user's
+`/by_id` with one id are served). A subreddit's `/new` is refused too
+(2026-12-24, both routes), and fetchaller found the same for `/rising`. Other
+listings, search, `/by_id`, `/duplicates`, `/r/<sub>/about`, wiki pages and a user's
 overview, comments and submitted listings are still served. The token is not
 the reason: with no token even listings are gated, a forged one gets a
 different "Blocked" page, and the same token, TLS and headers read the same
@@ -324,7 +343,8 @@ origin also takes precedence over a session-level `solve_origin`.
 
 A successful solved response must itself set `loid` and either `token_v2` or
 `csv`. Existing jar contents are not accepted as proof that the current solve
-succeeded. Browser recovery requires the same cookie-name evidence from cookies
+succeeded, with one exception where there was nothing to solve ("A session that
+is already set up"). Browser recovery requires the same cookie-name evidence from cookies
 applicable to the Reddit solve origin. Only cookie names are examined; values
 are never logged.
 
@@ -364,18 +384,42 @@ Malformed verification, non-2xx legs, missing response cookie evidence, or a
 client replacement cause a safe failure or a restart on the replacement client
 under the same deadline. Wafer never falls back to Old Reddit.
 
+### A session that is already set up
+
+`GET https://www.reddit.com/` answers a cold session with the verification page
+(8,397 bytes on 2026-09-27 and again on 2026-12-24) and a session that holds
+the anonymous cookies with the whole home page (646,527 bytes, setting only
+`session_tracker`). wafer remembers for 15 minutes that Reddit refuses its JSON
+reads, so the next one after that bootstraps again on a jar that is already set
+up. Until 2026-12-24 the home page went over the 64 KB verification cap, was
+recorded as `verification_too_large` and started the browser (fetchaller,
+2026-12-21, once in 298 reads). For an anonymous JSON read whose jar holds `loid` with
+`token_v2` or `csv` it now counts as `established`, and the read ends as a block
+after its replay, with no browser. A cold session that gets an oversized page,
+an HTML request and a request that speaks for an account still fail over to the
+browser.
+
 ## Request pacing
 
 Wafer needs no pacing between Reddit requests and adds no delay of its own.
-The one limit is the app API's budget: 100 reads per 10-minute window (a
-sustained average of one read every 6 s; bursts are fine). A spent window
-makes the next read wait for the reset when that fits its `timeout=`, and
-otherwise sends it through the web route. At one read every 6 s or more
-(`rate_limit=6` or higher), a window never holds more than 100 reads, so the
-limit is never reached. The budget is Reddit's, not a host's: `rate_limit`
+The one limit is the app API's budget: 100 units per 10-minute window, and on
+2026-12-24 a listing read cost 3 (`x-ratelimit-remaining` 97, then 94), so
+about 33 listings; bursts are fine. Until some time in December a read cost 1.
+A spent window makes the next read wait for the reset when that fits its
+`timeout=`, and otherwise raises `RateLimited` with the seconds left. At one
+read every 19 s or more (`rate_limit=19`), a window never holds more than 33
+reads, so the limit is never reached. The budget is Reddit's, not a host's: `rate_limit`
 spaces each hostname separately, so `www.reddit.com` and `api.reddit.com` reads
 together can go faster, and so can sessions that share a `cache_dir` (one app
 install, one budget).
+
+Seen on a real spent window (2026-12-24, 33 listing reads 9 s apart): at 1 unit
+left the next read is a 429 with an empty body, `x-ratelimit-used: 100` and
+`x-ratelimit-reset: 50`, and raised `RateLimited` with `retry_after=50` under
+`timeout=8`. The reads after it raised in no time with nothing sent
+(`response=None`), with `max_rotations=0` too, and one whose `timeout=` outlasted
+the reset waited 49 s and was served, 97 units left. The web route was never
+touched. The failures of the token endpoint (429, 5xx) have only been simulated.
 
 ## Diagnostics
 
@@ -391,7 +435,7 @@ Outcome labels: `last_outcome` is one of "established",
 "verification_structure", "submission_status", "cookie_evidence",
 "transport", "client_rotated"; `last_browser_outcome` one of "established",
 "failed", "no_time_budget", "unavailable", "interrupted";
-`app_last_outcome` one of "served", "refused", "token", "gate",
+`app_last_outcome` one of "served", "refused", "token",
 "unauthorized", "ratelimit", "transport", "redirect".
 
 ## Live verification

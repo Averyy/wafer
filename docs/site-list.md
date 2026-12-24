@@ -19,6 +19,7 @@ When updating, change the **Status** column and add a date + note. Don't assume 
 
 **Status values:**
 - `pass` -confirmed working via TLS only (wreq Emulation)
+- `inline` -wafer answers the challenge itself, no browser
 - `browser-solve` -needs browser solver, confirmed working
 - `browser-passthrough` -browser returns the validated response body directly
 - `no-solver` -challenge has no dedicated wafer solver
@@ -447,7 +448,7 @@ Wafer has **no Arkose Labs solver**. Arkose presents 3D puzzle CAPTCHAs (rotate,
 | `google.com/search` | SearchGuard (Google) | unverified | 2026-10-25: Opera Mini no longer returns results (HTTP 403); its Google live test is retired. Modern profiles received a SearchGuard JS shell. Offline execution creates `SG_SS` and a same-host `sei` handoff, but live replay redirected to `/sorry`; successful results and page 2 through this route remain unconfirmed. CAPTCHA-safe probes do not follow `/sorry`. See [SearchGuard evidence](ref-searchguard.md). The separately verified general-web search solution is the [Docs research HTTP API](ref-google-research.md), listed above; it requires neither Opera Mini nor impersonation. Historical: Opera Mini returned 18 result links on 2026-10-06, but that route had stopped working by 2026-10-25. |
 | `bing.com/search` | In-house (Microsoft) | pass | 2026-02-21: 200 119KB via TLS |
 | `shein.com` | In-house (proprietary) | pass | 2026-02-21: 200 1.1MB via TLS |
-| `linkedin.com` | In-house (Microsoft), served through Cloudflare | pass + browser-solve | 2026-12-11: `/jobs-guest/` reads often pass over TLS (a posting, 31-42KB). LinkedIn's own guest 429 (24.6KB, a `ccookie` script plus a 1 s meta refresh to the home page) is read as `generic_js`. In one session the browser was served the page itself (200, passed through); in a later one it met the 429 on all three visits and went on to the home page by itself, which is not returned as the posting: read 1's HTTP replay with the browser's cookies got the posting (65KB), read 2's replay met the 429 again and `get()` returned it with `browser_outcome="cleared"` (`ref-linkedin.md`, `ref-passthrough.md`). 2026-02-21: 200 141KB via TLS -homepage renders without challenge |
+| `linkedin.com` | In-house (Microsoft), served through Cloudflare | pass + inline | 2026-12-24: the guest 429 is answered inline, no browser (`docs/ref-linkedin.md`). 2026-12-11: `/jobs-guest/` reads often pass over TLS (a posting, 31-42KB). LinkedIn's own guest 429 (24.6KB, a `ccookie` script plus a 1 s meta refresh to the home page) is read as `generic_js`. In one session the browser was served the page itself (200, passed through); in a later one it met the 429 on all three visits and went on to the home page by itself, which is not returned as the posting: read 1's HTTP replay with the browser's cookies got the posting (65KB), read 2's replay met the 429 again and `get()` returned it with `browser_outcome="cleared"` (`ref-linkedin.md`, `ref-passthrough.md`). 2026-02-21: 200 141KB via TLS -homepage renders without challenge |
 | `instagram.com` | In-house (Meta) | pass | 2026-02-21: 200 663KB via TLS -landing page renders |
 | `bet365.com` | In-house (custom) | pass | 2026-02-21: 200 40KB via TLS |
 | `ssense.com` | Riskified | pass | 2026-02-21: 200 521KB via TLS |

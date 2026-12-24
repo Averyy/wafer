@@ -451,6 +451,37 @@ the function returns. The per-page half is the same arrangement:
 Google Chrome is the exception: the solver sends it no user-agent override
 (see `Emulation.setUserAgentOverride` below).
 
+### `MacAppCodeSignClone`: the one flag set in the driver
+
+On macOS every Chrome start clones the whole app into
+`$TMPDIR/../X/com.google.Chrome.code_sign_clone/`, so its code signature stays
+valid if the app is updated under it, and only a clean exit removes the clone.
+Measured on Chrome 159 (2026-12-24, headless):
+
+| Chrome ended by | Clone left before | Clone made now |
+|---|---|---|
+| `BrowserSolver.close()`, the driver interrupt, the parent killed (SIGTERM, SIGINT, SIGKILL) | no | none |
+| SIGTERM or SIGKILL to Chrome itself | yes | none |
+| macOS force-quitting a headless Chrome about 30 s after launch | yes | none |
+
+Doing without the clone changes nothing for a solver whose Chrome is updated under it
+(a copy of Chrome 159, 2026-12-24, one run each). With the main executable, `Info.plist`
+and `Current` replaced and the running version's folder left in place, as the updater
+had left the installed Chrome (`159.0.8154.108` beside `.113`), new pages, a new site and a
+restarted network process all worked. With the running version's folder deleted too, every
+new page ended in `Target crashed`, and it did with the clone as well. If a solver open
+for days on a Mac starts failing that way, close it and start a new one.
+
+224 clones were on the Mac that day. They share the installed app's disk blocks,
+so each costs little until that version is replaced, then up to 1.5 GB.
+
+`_driver_preload.js` turns the feature off by adding it to the
+`--disable-features=` list Playwright builds. It cannot be an argument from
+`hardened_launch_config`: Chrome keeps only the last `--disable-features`, and
+Playwright appends a caller's arguments after its own, so a second list would
+switch Playwright's back on. Callers driving their own Playwright get it from
+`hardened_driver_env()`. Browser process only, invisible to pages.
+
 ### Removed
 
 `--disable-site-isolation-trials` and its companion

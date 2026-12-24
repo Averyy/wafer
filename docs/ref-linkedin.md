@@ -6,6 +6,32 @@ The challenge on the guest endpoints (`/jobs-guest/...`, no login) is LinkedIn's
 wafer reads as `generic_js`; it is not Cloudflare's. Which page wafer returns after a browser
 solve, for this site as for every other, is in `ref-passthrough.md`.
 
+## Answered without a browser (2026-12-24)
+
+wafer answers the guest 429 itself: it extends the `ccookie` the page was served with as the page's
+script does, and replays the read (`solve_linkedin_gate`). With no `ccookie` in the jar the script
+writes nothing, so the read is only replayed. It is only replayed, too, when the `ccookie` there is
+an answer already: an overlapping read on the same session wrote it, or it is from before a 429 that
+set none. After three tries the challenge goes on to the browser as before. The page is recognised by host,
+size (under 50 KB) and two strings of its script, `'ccookie='` and `'original_referer'`.
+
+The formula was checked against the page's own script, run in quickjs with a stub document: the
+cookie it writes is identical, and expires in 20 minutes. Without a `ccookie` it throws at
+`substring`, as read earlier. The 429 is one static page (the same bytes on every capture), kept as
+`tests/fixtures/linkedin_guest_429_2026-12-24.html`.
+
+Live, macOS, no browser, reads about 6 s apart on `seeMoreJobPostings/search` and `jobPosting/<id>`:
+
+| Session | Reads that met the 429 | What cleared it |
+|---|---|---|
+| Two sessions, never answered | 6 of 10 | a plain retry 1.5 s later, 6 of 6 |
+| One session, answered at its 4th read | 0 of 6 after the answer | the answer |
+| Two sessions on the finished code | 1 of 11 | the answer, 0.93 s for the whole read |
+
+So a plain retry clears the read it is made for, and the answer also covers the ones after it: the
+200 that follows an answer sets a new `ccookie` (`Max-Age=60`), which a plain retry's 200 does not.
+A first request often gets a 429 that sets no `ccookie` (3 of 5 sessions).
+
 ## A solve that returned the guest home page as a job posting (2026-12-10)
 
 fetchaller's LinkedIn session (wafer 0.7.22, headed Chrome 159, macOS, `max_retries=0`,
@@ -61,6 +87,8 @@ Two reads of `/jobs-guest/jobs/api/jobPosting/4494695092` from macOS, 32 s apart
 Neither met the 429 or its refresh, so the document rule was not exercised on LinkedIn.
 
 ## The browser meets the 429 (2026-12-11, later)
+
+Before the inline answer; the browser is now asked only when that fails.
 
 Two `get()`s of the same posting in one new `SyncSession(max_retries=0, max_rotations=0)` with a
 headed `BrowserSolver` (Chrome 159.0.8154.59, macOS), 35 s apart, on the current rules:
