@@ -813,10 +813,11 @@ solver = BrowserSolver(
                           # WAFs refuse UTC); an explicit TZ=UTC is kept
     platform=None,        # "chromeos" (Linux hosts only, else ValueError):
                           # the browser and every Chrome identity of the
-                          # sessions using it say Chrome OS. For a site that
-                          # refuses Linux browsers, e.g. a Cloudflare
-                          # challenge that comes back after every clearance
-                          # on a server
+                          # sessions using it say Chrome OS. Use it on a Linux
+                          # server: some Cloudflare and DataDome sites refuse
+                          # Linux browsers there, e.g. a Cloudflare challenge
+                          # that comes back after every clearance. A session
+                          # without this solver still says Linux
 )
 session = SyncSession(browser_solver=solver)
 resp = session.get("https://protected-site.com")  # solves automatically

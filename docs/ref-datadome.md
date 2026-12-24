@@ -59,7 +59,51 @@ DataDome answers SwiftShader's WebGL renderer with its interactive captcha or it
 
 Akamai needs the opposite (it refused a browser with no WebGL, see `ref-headless.md`), so the launch follows the challenge: `solve()` for `datadome` launches with `webgl=False`, every other solve with SwiftShader, and a running browser of the other kind is relaunched. `render()` learns the vendor only after navigating, so one that lands on DataDome starts over in a relaunched browser. Hosts with a GPU, macOS and Windows are unaffected. Not measured: DataDome on llvmpipe, or on a Linux host with a GPU.
 
-**The remaining refusals are amd64 emulation, not Linux or wafer.** On 2026-12-08 the emulated image refused the three Ahold sites 2 of 5 loads in an unautomated Chrome and 2 of 3 in wafer, and both Europe/London and America/Toronto passed and failed. On 2026-12-10 (18:04-18:43 UTC, one load at a time) the same image refused 16 of 16 loads on Stop & Shop, Food Lion, Giant Food and Hannaford, whether the browser was plain Chrome for Testing 158, plain stock Chrome 159 (no automation, outcome read from Chrome's NetLog) or wafer on either; DataDome's interstitial escalated to `/captcha/` every time. Within minutes, on the same network, a native linux/arm64 container with stock Chrome 159 was served: plain Chrome 4 of 4, wafer 4 of 5 (one Stop & Shop read escalated to the interactive challenge, and a later one passed); the browser's timezone did not separate them. The Mac was served too. On 2026-12-12 (wafer 0.8.0) the native container was served on all six reads of the same four sites, on the default Europe/London timezone, while the emulated image alternating with it passed one (Stop & Shop) and was escalated on the other (Food Lion); so emulation is refused on and off, not always. A real amd64 host was not measured. How to check a Linux refusal: `ref-headless.md`, Gotchas.
+**The remaining refusals are amd64 emulation, not Linux or wafer.** On 2026-12-08 the emulated image refused the three Ahold sites 2 of 5 loads in an unautomated Chrome and 2 of 3 in wafer, and both Europe/London and America/Toronto passed and failed. On 2026-12-10 (18:04-18:43 UTC, one load at a time) the same image refused 16 of 16 loads on Stop & Shop, Food Lion, Giant Food and Hannaford, whether the browser was plain Chrome for Testing 158, plain stock Chrome 159 (no automation, outcome read from Chrome's NetLog) or wafer on either; DataDome's interstitial escalated to `/captcha/` every time. Within minutes, on the same network, a native linux/arm64 container with stock Chrome 159 was served: plain Chrome 4 of 4, wafer 4 of 5 (one Stop & Shop read escalated to the interactive challenge, and a later one passed); the browser's timezone did not separate them. The Mac was served too. On 2026-12-12 (wafer 0.8.0) the native container was served on all six reads of the same four sites, on the default Europe/London timezone, while the emulated image alternating with it passed one (Stop & Shop) and was escalated on the other (Food Lion); so emulation is refused on and off, not always. Real amd64 hosts: next section. How to check a Linux refusal: `ref-headless.md`, Gotchas.
+
+## Linux on Server Addresses: Say Chrome OS
+
+GitHub's hosted runners (native amd64, no GPU), 2026-12-24, wafer 0.8.5 in fetchaller's 3.9.6 image (Chrome for Testing
+159), a fresh browser per read. Ahold is Stop & Shop, Food Lion, Giant Food and Hannaford, which challenge every cold
+visit; London Drugs mostly serves the plain client, so there the browser was also sent on its own. The five machines
+under "A captcha at once" are left out:
+
+| Browser says | WebGL | Ahold | London Drugs |
+|---|---|---|---|
+| Chrome OS (`platform="chromeos"`) | none, the default for DataDome | 33 of 33 | 29 of 29 |
+| Linux | none, the default for DataDome | 27 of 28 | 8 of 14 |
+| Chrome OS | SwiftShader | 0 of 3 | 3 of 3 |
+
+- **Chrome OS is the better claim here too**, as with Cloudflare (`ref-cloudflare.md`). On two machines London Drugs
+  refused Linux and passed Chrome OS minutes later. The refusals came after the interstitial had run (`t=bv`).
+- **`webgl=False` stays right with it.** A real Chromebook always has WebGL, but its absence was never held against the
+  claim, and SwiftShader was, on Ahold. From a home address SwiftShader passed once (Hannaford, arm64), so the address
+  counts too.
+- **A Linux read does not spoil the next one.** 31 of 31 Chrome OS reads passed on a machine that had just read as Linux.
+- **At home** (native arm64 container) both claims cleared Stop & Shop and Food Lion, one read each, 6 to 9 s.
+
+**A captcha at once: 5 of 79 machines.** There DataDome's first answer was the interactive captcha (`/captcha/`, `t=fe`)
+instead of the interstitial, on both customers or on one of them. Everything was refused for the 3 to 5 minutes four of
+them were watched: wafer as Linux and as Chrome OS, and plain Google Chrome 159 with no automation (13 runs of
+two loads). So neither the identity nor wafer decides it, and a second try would not help. What sets those
+machines apart is not known. All five had started with a Linux request (5 of 38, against 0 of 41 that started as Chrome
+OS), but the direct test found nothing: the first plain London Drugs request from 40 fresh machines, 20 per claim, was
+challenged once for each and never with a captcha. fetchaller's two failures that prompted this (London Drugs, Chrome OS,
+9.4 and 9.6 s, no log kept) may have been such machines. That is a guess.
+
+**Other protections, the same day and servers** (fetchaller's reads, wafer 0.8.4, one fresh container per job; passes of
+reads):
+
+| Site | Protection | Linux | Chrome OS |
+|---|---|---|---|
+| digikey.com product | Cloudflare | 0 of 2 | 2 of 2 (12-14 s) |
+| ca.indeed.com search | Cloudflare | 0 of 2 | 2 of 2 (15-17 s) |
+| realtor.ca search | Cloudflare | 4 of 5 (16-32 s) | 5 of 5 (14-16 s) |
+| staples.ca collection | Cloudflare | 2 of 2 (70-80 s) | 2 of 2 (12-15 s) |
+| ebay.com search | Akamai | 0 of 2 | 2 of 2 (14-15 s) |
+| homedepot.com `/c/` page | Akamai | 0 of 5 | 1 of 5 (11 s) |
+| shoppersdrugmart.ca search | Akamai | 2 of 5 | 2 of 5 |
+| costco.com search | Kasada | 0 of 1 | 1 of 1 (14 s) |
 
 ## Cookie Replay
 

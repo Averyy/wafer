@@ -208,9 +208,10 @@ nor the automation decide it, and no solver change clears it while the browser s
 Why macOS fails is not known: that claim contradicts `navigator.platform`, and so does Windows,
 which passed.
 
-`BrowserSolver(platform="chromeos")` is the way through. It stays opt-in: other sites were not
-measured with it. Chrome OS ships only even Chrome versions (158 was its stable that day, with
-no 159), so an even one is the pairing that exists; 159 passed too.
+`BrowserSolver(platform="chromeos")` is the way through. It stays opt-in. DataDome
+from servers takes it better than Linux too (`ref-datadome.md`, 2026-12-24). Chrome OS ships only
+even Chrome versions (158 was its stable that day, with no 159), so an even one is the pairing that
+exists; 159 passed too.
 
 After the clearance, F5 on the same site answers an API call that has no `Referer` with
 `"Invalid Request."` (400, 18 bytes) every time, and the same call with `Referer:

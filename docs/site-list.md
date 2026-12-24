@@ -257,7 +257,8 @@ cookies through the TLS client or returns a validated browser response.
 
 | URL | Challenge Type | Status | Notes |
 |---|---|---|---|
-| `stopandshop.com` | DataDome | browser-solve | 2026-12-07: macOS and fetchaller's Linux image pass (200, interstitial resolves by itself; `render()` 375KB in the image). The image was refused until the solver stopped using SwiftShader for DataDome (see `ref-datadome.md`). |
+| `stopandshop.com` | DataDome | browser-solve | 2026-12-07: macOS and fetchaller's Linux image pass (200, interstitial resolves by itself; `render()` 375KB in the image). The image was refused until the solver stopped using SwiftShader for DataDome (see `ref-datadome.md`). 2026-12-24, GitHub's servers: passes as Chrome OS and mostly as Linux; a few machines get a captcha no browser clears. |
+| `londondrugs.com/category/kettle-chips/c/1417` | DataDome | pass | 2026-12-24: 200 850KB via TLS from home and from most GitHub servers. Challenged now and then there; a browser saying Chrome OS passed 29 of 29, Linux 8 of 14 (see `ref-datadome.md`). |
 | `g2.com` | DataDome | pass | 2026-02-21: 200 420KB via TLS -no DD challenge on homepage. Previously required browser-solve. |
 | `airbnb.com` | DataDome | pass | 2026-02-21: 200 583KB via TLS -no DD challenge on homepage |
 | `neimanmarcus.com` | DataDome | browser-solve | 2026-02-21: Browser-solve verified. 403→browser→datadome cookie→200 760KB. 2026-02-22: passed TLS-only (intermittent) |
