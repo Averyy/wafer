@@ -644,7 +644,7 @@ any click.
 
 Akamai's script on www.mouser.com reads all of these. Supplying the first two rows changed nothing there: 3 of 8 browser contexts got through with them and 3 of 8 without, taken in turns. wafer leaves them out. With `WebShare` on, calling `navigator.share()` after a click hangs the page.
 
-The engine can also be newer than the version named: an installed Chrome 159 says 158, so a feature new in 159 contradicts it. No site held that against it on 2026-12-25 (native arm64 container, home address): Cloudflare on www.digikey.com 3 of 3, DataDome on Stop & Shop and Food Lion 1 of 1 each, Akamai on www.mouser.com 34 of 36 browser contexts and on www.shoppersdrugmart.ca 8 of 8 (`ref-akamai.md`), Kasada on www.chewy.com 4 of 4. DigiKey's challenge took 21, 22 and 42 s with it and 26 and 38 s with 159, on a busy machine. Not measured from a server address.
+The engine can also be newer than the version named: an installed Chrome 159 says 158, so a feature new in 159 contradicts it. No site held that against it on 2026-12-25 (native arm64 container, home address): Cloudflare on www.digikey.com 3 of 3, DataDome on Stop & Shop and Food Lion 1 of 1 each, Akamai on www.mouser.com 34 of 36 browser contexts and on www.shoppersdrugmart.ca 8 of 8 (`ref-akamai.md`), Kasada on www.chewy.com 4 of 4. DigiKey's challenge took 21, 22 and 42 s with it and 26 and 38 s with 159, on a busy machine. From six server addresses the day after, it passed Cloudflare on www.digikey.com and Akamai with DataDome behind it on www.mouser.com, 6 of 6 each (`ref-cloudflare.md`, `ref-akamai.md`).
 
 ## Stripped Patchright Defaults
 

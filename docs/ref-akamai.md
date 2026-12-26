@@ -305,6 +305,17 @@ past Akamai's page without meeting that check brings cookies that DataDome still
 the session, so the next product takes another solve; in fetchaller's session, a new wafer
 session per product on one `cache_dir`, every product did.
 
+From server addresses (12-26, 17:21 to 17:23 UTC): six of GitHub's Linux machines, wafer 0.8.6
+from PyPI, Chrome 159 saying Chrome OS 158, visible on Xvfb, three with Chrome for Testing and
+three with Google Chrome. Each was denied, let through on its first context and then past
+DataDome's check:
+
+| Product | Passed | Time |
+|---|---|---|
+| first, `get()` as a new visitor | 6 of 6 | 13.3 to 22.1 s |
+| second, `render()` | 6 of 6 | 7.1 to 8.1 s |
+| third, `get()` in a new session on the same `cache_dir` | 6 of 6 | 0.4 to 1.1 s |
+
 With the worn identity (12-24, 21:11 to 22:51) 6 of 7 `get()` sessions still read their products,
 the first in 12 to 36 s, on the third context as a rule, and `render()` one page of three. The
 seventh ran on a machine so busy that two contexts took 75 s.

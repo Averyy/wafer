@@ -320,6 +320,16 @@ One machine ran five of those in about 80 seconds: Linux refused twice, each in 
 then Chrome OS passed twice, then Windows refused. A refusal does not mark the address, and a
 fresh context does not help a browser whose identity is refused.
 
+Six of GitHub's Linux machines on 12-26, 17:20 to 17:23 UTC, Chrome for Testing 159 saying
+Chrome OS 158 (wafer 0.8.6 from PyPI): `browser_prime()` passed 6 of 6, 4.8 to 11.4 s each, and
+the API calls after it 15 of 15. 0.8.4, which says 159, passed 3 of 3 on three of them, 9.6 to
+12.4 s.
+
+A clearance belongs to the user agent that earned it, so an update that changes the version
+wafer names costs one solve. On those three machines 0.8.6 started with the clearance 0.8.4 had
+left in `cache_dir`. Its first API call was challenged each time, solved within the call (11.3 to
+15.2 s) and answered with 200, and the ones after a new clearance took 0.2 s.
+
 What the page does, step by step:
 
 - **While it says "Verifying..."** (4 to 14 s) the widget takes no click: Playwright's click times
