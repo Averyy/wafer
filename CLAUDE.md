@@ -35,7 +35,7 @@ uv run python -m wafer.browser.mousse    # mouse recorder / labeler
 
 ## Browser hardening
 
-- Chromium launch flags live only in `hardened_launch_config()` (except the one feature `_driver_preload.js` adds to Playwright's own list, `docs/ref-headless.md`), and per-page CDP commands only in `_page_hardening_commands` / `_child_target_commands`. `BrowserSolver` and external callers share them; never re-inline a copy, since a drifted browser gets different answers that then look like facts about the site
+- Chromium launch flags live only in `hardened_launch_config()` (except the two things `_driver_preload.js` adds on macOS, `docs/ref-headless.md`), and per-page CDP commands only in `_page_hardening_commands` / `_child_target_commands`. `BrowserSolver` and external callers share them; never re-inline a copy, since a drifted browser gets different answers that then look like facts about the site
 - Flag changes update the tables in `docs/ref-headless.md`
 - After touching either, run `tests/test_headless_leaks.py` (`WAFER_LIVE=1`, macOS)
 - `wafer/browser/_driver_preload.js` patches Patchright internals. Patchright is capped in `pyproject.toml`: raising it needs `tests/test_hardened_launch.py::TestHardenedDriverEnv`, that live suite and live solves including Alibaba's slider (see "Patchright 1.64 and the version cap" in `docs/ref-headless.md`)

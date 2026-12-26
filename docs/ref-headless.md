@@ -193,7 +193,7 @@ Where each came from, and what fixes it:
   frame. `--force-device-scale-factor=<the display's scale>` (headless macOS)
   sets every frame; with viewport emulation, pair it with the same
   `device_scale_factor`, or the top frame alone reports the context's value.
-  `harden_page` warns when it is not 2.
+  `harden_page` warns when it is not the display's.
 - **The real display, natively (2026-10-06).** Headless macOS launches now
   describe the Mac's main display to Chrome: `--screen-info` (bounds and
   work-area insets in device pixels, `colorDepth` 30 on a P3 display), read
@@ -219,6 +219,14 @@ Where each came from, and what fixes it:
   available area, `colorDepth` and the outer-inner deltas with headed Chrome
   outright; without `--screen-info` it fails (`1710x1070@0,37` against
   `1710x1018@0,34`). Headless solves on all nine solver sites passed on it.
+- **The display's colours (2026-12-26).** On a Mac mini with a 1920x1080
+  monitor headed Chrome says 8-bit, sRGB and standard range to CSS, and
+  `colorDepth` 24. wafer's headless one said 24 too, but 10-bit, P3 and HDR to
+  CSS: `--force-color-profile=scrgb-linear` and the `color-gamut` emulation
+  were sent on every Mac, and until then only one with a P3 display had been
+  measured. Both now go only to a P3 display, and without them the two agree in
+  every frame. The live suite compares these queries with headed Chrome's as
+  well; on that Mac five of its cases failed before.
 - **User activation.** The init-script fallback re-applied scripts with
   `Frame.evaluate`, which Playwright sends with `userGesture: true`. Under
   Patchright it also runs in an isolated world the page cannot see, so it
@@ -294,7 +302,10 @@ Formerly partly covered, now held (measured 2026-10-06):
   with it but no URL hold, a delay that blocks the thread looked fixed only
   because the blocked thread also delayed continuing the fetch.) The live
   suite now registers one from its cross-site iframe and checks the hints
-  it reads the moment its script runs.
+  it reads the moment its script runs. On a busy Mac (load 43, three browsers
+  at once, 2026-12-25) 1 of 63 still read empty hints, while the page's other
+  workers were right 63 of 63 times. Probably its script fetch was paused
+  before its attach was handled, with no hold on the URL yet; not confirmed.
 
 Constraints the design carries:
 
@@ -305,7 +316,10 @@ Constraints the design carries:
   (first script 1730ms after creation under a 2s sleep, against 18ms
   unhardened). Solver code sleeps through `wafer.browser._pump.idle`, which
   waits on the bound page instead; `test_solver_sleeps_release_late_iframes`
-  covers it. Callers of the sync `harden_page` must wait with
+  covers it. It can fail on a busy Mac, where Chrome itself starts such an
+  iframe late: 38 iframes each, in turns, at a load of 45 (2026-12-25), took a
+  median of 36 ms and up to 1133 ms hardened, 25 ms and up to 1914 ms plain.
+  Run it again alone. Callers of the sync `harden_page` must wait with
   `page.wait_for_timeout`, not `time.sleep`. Async callers are unaffected.
   In headless mode the browser session's hold works the same way: every
   request of type `Other` (worker scripts, `<object>` and `<embed>` loads)
@@ -451,7 +465,7 @@ the function returns. The per-page half is the same arrangement:
 Google Chrome is the exception: the solver sends it no user-agent override
 (see `Emulation.setUserAgentOverride` below).
 
-### `MacAppCodeSignClone`: the one flag set in the driver
+### `MacAppCodeSignClone`, set in the driver
 
 On macOS every Chrome start clones the whole app into
 `$TMPDIR/../X/com.google.Chrome.code_sign_clone/`, so its code signature stays
@@ -469,8 +483,10 @@ Doing without the clone changes nothing for a solver whose Chrome is updated und
 and `Current` replaced and the running version's folder left in place, as the updater
 had left the installed Chrome (`159.0.8154.108` beside `.113`), new pages, a new site and a
 restarted network process all worked. With the running version's folder deleted too, every
-new page ended in `Target crashed`, and it did with the clone as well. If a solver open
-for days on a Mac starts failing that way, close it and start a new one.
+new page ended in `Target crashed`, and it did with the clone as well. The solver takes that for
+a lost Chrome now and goes on in a new one ("A Chrome that goes away" below): with the running
+Chrome's files moved away and another copy in use from then on, the next `render()` came back
+in 3.3 s and later ones in the usual 1.4 s (2026-12-26).
 
 224 clones were on the Mac that day. They share the installed app's disk blocks,
 so each costs little until that version is replaced, then up to 1.5 GB.
@@ -481,6 +497,103 @@ so each costs little until that version is replaced, then up to 1.5 GB.
 Playwright appends a caller's arguments after its own, so a second list would
 switch Playwright's back on. Callers driving their own Playwright get it from
 `hardened_driver_env()`. Browser process only, invisible to pages.
+
+### `-ApplePersistence`, set in the driver
+
+macOS saves what an app has open, to open it again later: 15 s after a change, or sooner. It
+asks the app for its Dock menu each time, and Chrome 159.0.8154.113 crashed on that question, on
+a Mac under heavy load, 4 to 31 s after its start (three crash reports, 2026-12-22 and
+2026-12-25: `_createDockMenu:` called from `_copyPublicPersistentUIInfo`, reading a freed
+profile). A fourth, in which the system's question whether to open the last windows again had
+stood open since the start, ended on a failed check. None of it could be brought about on
+demand, also not with the saving set to every 0.4 s.
+
+So on macOS `_driver_preload.js` adds `-ApplePersistence about:blank`, the system's own switch for
+this, which holds for that one process. Measured on Chrome 159 with the saving's log on: 18
+lines and nothing saved, against 257 lines, 186 noted changes and an attempt to open the windows
+that were saved last, which are those of the user's own Chrome as both are the same app. What is
+open in Chrome after the start is the same with and without it.
+
+The value has to be a word of its own, and anything but a yes turns the saving off. Chrome takes
+such a word for a page to open, except under `--no-startup-window`, and a headless one accepts
+only one (with two it exits with code 13). Hence `about:blank`, and hence nothing is added for a
+persistent context, which Playwright starts without `--no-startup-window`. Browser process only,
+invisible to pages.
+
+### A Chrome that goes away
+
+Chrome can crash, and macOS quits a headless one 25 to 31 s after its start when the user has
+Chrome switched off among the apps allowed in the background (System Settings, General, Login Items
+& Extensions; `loginwindow` then logs "not allowed to run background processes"; seen on one Mac
+since 2026-12-22). A solve, render or iframe capture goes on in a new Chrome, once, with the same
+cookies and deadline, if 5 s are left (`_goes_on_in_a_new_chrome`). So does a start in which Chrome
+goes away (`_start_browser`). Not when the caller had given up, since wafer itself then has Chrome
+closed, not for a solver being closed, and not when the caller's own request, a signed Kasada call
+or an Imperva replay, may have gone out and is no GET. What happened in the lost Chrome says
+nothing of the site: `report["navigated"]` is False, so a returning visitor is kept
+(`ref-akamai.md`).
+
+It has to be noticed first, and three things stood in the way (2026-12-25, a Chrome killed or told
+to quit at different moments, on local pages):
+
+- The handlers of Kasada, PerimeterX and TMD took their failing reads for a page still at work and
+  waited 24 to 26 s more, to their deadline. `idle()`, through which every handler waits, now raises
+  when the browser is gone. The twelve handlers tried end within 0.4 s.
+- A call in flight on a session that `new_cdp_session()` opened never came back. Playwright fails the
+  calls on its root session and its pages' own when the connection closes, and leaves those out
+  (`crConnection.js`, `_onClose`). wafer reads pages through such sessions, so a solve or render hung
+  in 2 of 4 tries when Chrome was told to quit: it closes its pages first, and what is asked then
+  goes unanswered.
+- `new_page()` never came back when Chrome went away while the page was being set up. The driver
+  waits for the page to call itself initialized, with no deadline, and a page whose context has
+  closed returns without doing so (`page.js`, `_markInitialized`).
+
+`_driver_preload.js` lets both calls fail. The driver has the two gaps in Patchright 1.59.1, 1.61.2
+and 1.64.4 alike; `TestHardenedDriverEnv` runs them against a stand-in for Chrome that quits when
+asked.
+
+A Chrome told to quit has closed its pages about 0.1 s before it is gone itself, so work that ended
+without a page waits up to 1 s to see whether Chrome goes too (`_end_context`).
+
+**A crashed tab counts as a lost Chrome (2026-12-26).** Its process can die while Chrome runs on:
+short of memory, or with the files of the running version gone (above). A `render()` and an
+`akamai` solve then waited out their whole time (25 s of 25, the tab's process killed on a local
+page), other solves ended with nothing, and a render that was solving a challenge in its page
+returned that challenge as the site's answer. By the rules above the work now goes on in a new
+Chrome, and the next call starts one in any case. It is noticed in three ways:
+
+- Playwright reports the crash (`_notice_a_crash`), an iframe's too, which it takes for the page's.
+  `idle()` raises from then on. It asks for that mark itself, since Patchright 1.59 waits on a
+  crashed page as on any other.
+- A tab that crashes as it opens is not always reported: `new_page()` fails (`_new_tab`). It
+  never came back when the tab died at once, before Playwright listened for that, or when it was
+  still waiting for the tab's first document. On a Mac mini, with the tab's process killed 24 to
+  55 ms after the call, that was 11 of 320. With the preload listening from the start it was 0 of
+  640.
+- A call in flight on a session that `new_cdp_session()` opened never came back here either.
+  `_driver_preload.js` lets it fail when Chrome says `Inspector.targetCrashed` on that session.
+  Patchright marks only its own session as crashed. The mark fails later calls, and the ones in
+  flight since 1.64 only, so the preload does that for 1.59 and 1.61 too.
+
+**A Chrome that runs and opens no page (2026-12-26).** One that cannot start its own helper
+processes keeps trying, and `new_page()` waits for the page without a limit. A copy of Chrome 159
+in a folder whose name does not end in `.app` does this. A solve or render ends with its timeout
+and has that Chrome closed. `preflight()` had none and never returned, nor did anything queued
+behind it: it now raises `TimeoutError` after 120 s (`_PREFLIGHT_SECONDS`), and the solver can be
+used again.
+
+### The time Chrome gets to end, set in the driver
+
+Asked to end, Chrome first finishes what its background threads have begun, and on a Mac under
+heavy load (200 to 300) those got no processor time: it took 5 to 17 s (2026-12-25, nineteen
+exits, shortly after the start). Twice a child of Chrome's was slower still and kept its output
+open, which Playwright waits for, up to its own limit of 30 s. The next solve pays for that when
+the solver has to start another Chrome, for one after `idle_timeout`.
+
+`_driver_preload.js` gives Chrome 3 s from the command, then kills its process group, as Playwright
+does after its 30 s. Closing took 3.1 to 3.6 s on that Mac since. A Chrome that ends sooner is not
+touched: in a Linux VM on the same Mac it needed about 2 s. The profile is thrown away either way; a
+persistent context, whose profile is kept, has Playwright's limit.
 
 ### Removed
 
@@ -505,18 +618,33 @@ any click.
 | `--accept-lang=en-US,en` | The browser's languages, natively: `navigator.languages` `["en-US", "en"]` in every frame and worker and `Accept-Language: en-US,en;q=0.9`, the plain client's, whatever the host's language: a French-locale Linux image measured `fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7` without it and exactly `en-US,en;q=0.9` with it, and so did a Mac whose preferred languages were French (Chrome started with `-AppleLanguages "(fr-FR, fr)"`, 2026-11-03). It does not change Chrome's UI locale, which on macOS comes only from the system (`--lang` is ignored there), so a non-English host keeps its own `Intl` default locale, as a real Chrome whose user put English first does. Never through the CDP UA override's `acceptLanguage`: Chrome then sends Accept-Language right after User-Agent instead of last, an order no stock Chrome has. homedepot.com's Akamai denied that order outright (403 "Error Page" on the first request) from Linux 3 of 3 and Windows 1 of 1, macOS was let through, and natural order got the solvable behavioral page on all three (2026-11-03). That was why every solve in fetchaller's Linux image failed. | Both |
 | `--use-gl=angle` | Uses ANGLE for GPU rendering (pairs with `--enable-gpu`). | Both |
 | `--use-angle=gl` + `--ignore-gpu-blocklist` | Linux with a GPU (`gpu=True`, or by default when the process can open a `/dev/dri/renderD*` node): selects Mesa OpenGL explicitly; automatic ANGLE selection can yield `gl=none` and remove WebGL. | Linux |
-| `--use-angle=swiftshader` + `--enable-unsafe-swiftshader` | Linux without a GPU (`gpu=False`, or by default with no usable render node, e.g. a container without GPU passthrough). Mesa's OpenGL driver there is its `llvmpipe` software rasterizer, and Akamai refuses that renderer outright: homedepot.com under Xvfb (fetchaller's image, Chrome for Testing 154) answered every llvmpipe launch's sensor with a 403 block page within 3s (6 of 6), with or without mouse replay, and passed every SwiftShader launch (4 of 4; then `get()` 200 897KB and `render()` 200 919KB end to end, 2026-10-08). No WebGL at all (`gl=none`, `--disable-3d-apis`) was refused too. `--enable-unsafe-swiftshader` because Chrome no longer falls back to SwiftShader for WebGL on its own. `BrowserSolver` also reads the launched renderer and relaunches on SwiftShader when a render node still led to llvmpipe. Not passed when `webgl=False`, which `BrowserSolver` sets for DataDome: DataDome refuses SwiftShader and accepts the missing WebGL that Akamai refuses (see `ref-datadome.md`). | Linux |
+| `--use-angle=swiftshader` + `--enable-unsafe-swiftshader` | Linux without a GPU (`gpu=False`, or by default with no usable render node, e.g. a container without GPU passthrough). Mesa's OpenGL driver there is its `llvmpipe` software rasterizer, and Akamai refuses that renderer outright: homedepot.com under Xvfb (fetchaller's image, Chrome for Testing 154) answered every llvmpipe launch's sensor with a 403 block page within 3s (6 of 6), with or without mouse replay, and passed every SwiftShader launch (4 of 4; then `get()` 200 897KB and `render()` 200 919KB end to end, 2026-10-08). No WebGL at all (`gl=none`, `--disable-3d-apis`) was refused too, but no longer: on 2026-12-25, as Chrome OS 158, homedepot.com let such a browser in 4 of 4 times (10 to 15 s) and one with SwiftShader 5 of 5 (14 to 25 s). `--enable-unsafe-swiftshader` because Chrome no longer falls back to SwiftShader for WebGL on its own. `BrowserSolver` also reads the launched renderer and relaunches on SwiftShader when a render node still led to llvmpipe. Not passed when `webgl=False`, which `BrowserSolver` sets for DataDome, Kasada and Mouser's denial page: DataDome and www.chewy.com's Kasada refuse SwiftShader and accept a browser with no WebGL (see `ref-datadome.md` and `ref-kasada.md`). The Akamai in front of them on Mouser and Chewy accepted it as well (`ref-akamai.md`). | Linux |
+| `--disable-gpu-compositing` | With the two above: SwiftShader draws WebGL only. Without it Chrome takes SwiftShader for a GPU and paints every page through it. A page of moving cards then ran at 3 to 4 frames a second with the GPU process at 130 to 150% CPU, and `getContext('webgl')` took 3.4 to 4.6 s; with the flag it was 17 to 61 frames, 80 to 95% and 6 to 140 ms (Chrome 159, native arm64 container, 2026-12-25). On www.mouser.com's product page, which draws all the time, 35 s were enough for 3 reads of the DOM, one of them 10 s long, and a `render()` ended at its 85 s without a page; with the flag 31 reads, 2.8 s at most, and with no WebGL at all 38 to 47. The WebGL a page sees is the same with and without it: vendor, renderer, extensions, every parameter and the pixels of a test drawing. A 2D canvas now draws as in a Chrome with no GPU flags. `--use-angle=swiftshader-webgl` does the same but takes away `EXT_disjoint_timer_query`. | Linux |
 | `--use-angle=metal` | Selects Metal backend on macOS. Only on `sys.platform == "darwin"`. | Both (macOS) |
 | `--disable-quic` + `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | Disables page-controlled UDP paths that would bypass the TCP-only proxy. Omitted for direct browsers so their launch fingerprint stays unchanged. A session with no `proxy=` configures its solver with the environment's HTTPS proxy (HTTPS_PROXY / ALL_PROXY, as wreq reads them), so an environment-proxied browser is proxied here too, as is a solver no session configured on macOS and Windows, which takes that proxy at launch; before 2026-12-10 it launched without these flags and followed the platform's proxy settings (ignoring the environment on macOS and Windows). | Proxied only |
 | `--no-proxy-server` | `direct=True`, which `BrowserSolver` passes when it has no proxy (no `proxy=`, `configure_proxy()` or egress guard): the browser connects directly, where wafer's wreq clients go when the session has no proxy (wafer always gives them their route, so wreq never reads the OS settings; `ref-wreq.md`, Upgrading, item 9). On Linux only when the environment names no proxy by wreq's rules (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`), or the session the solver serves goes direct (`configure_direct`: a `resolve=` session, whose wreq takes no proxy, or one whose environment names no HTTPS proxy; before 2026-12-11 a `resolve=` session's Linux solver still followed the variables). A Linux solver no session configured, with a proxy in the environment, launches with no proxy flag, and Chrome applies its own Linux proxy configuration: the desktop's settings where it finds them, else the proxy variables per scheme with `no_proxy`, read by Chrome's rules, which were not measured against wreq's. macOS and Windows Chrome read none of the variables, so there a solver no session configured first takes the environment's HTTPS proxy at launch (launched proxied, without this flag), and any other solver without a proxy gets the flag, a `resolve=` session's included; before 2026-12-11 any proxy variable left it with no flag there, following the OS settings. Without a proxy flag Chrome follows the system proxy settings (Chrome 159's framework imports `SCDynamicStoreCopyProxies`; on Windows the registry; on Linux as above), which wafer never lets wreq read, so a solve could leave from another address than its replay. Chrome lets it override `--proxy-server` in either order (Chrome 159 on loopback, 2026-12-10), so it is never combined with a proxy: `direct` with `proxied` raises, external callers get it only by asking, and the solver's offline UA probe keeps its dead proxy instead. Routing only, invisible to pages. | Direct only (opt-in) |
 | `--start-maximized` | Headed browsers run under a real window manager; gives screen, outer-window and viewport geometry one coherent envelope instead of JWM's half-screen tiling. | Headed (Linux) |
 | `--headless=new` | Chrome 112+ new headless mode. Uses real compositor pipeline - fixes `performance.now` timer resolution (old `--headless` clamps to 100us, detectable via timing loop). | Headless |
-| `--force-color-profile=scrgb-linear` | Makes the rendering pipeline report 10-bit color (`(color: 10)` true, `(color: 8)` false) and HDR (`(dynamic-range: high)` true). Without this, headless Chrome on macOS reports 8-bit sRGB. Kasada cross-checks CSS computed styles against `screen.colorDepth` to detect headless. macOS only. | Headless |
+| `--force-color-profile=scrgb-linear` | Makes the rendering pipeline report 10-bit color (`(color: 10)` true, `(color: 8)` false) and HDR (`(dynamic-range: high)` true). Without this, headless Chrome on macOS reports 8-bit sRGB. Kasada cross-checks CSS computed styles against `screen.colorDepth` to detect headless. macOS with a P3 display only: on another one headed Chrome reports 8-bit sRGB itself (see "The display's colours"). | Headless |
 | `--force-device-scale-factor=<scale>` | Every frame reports the display's devicePixelRatio (its AppKit backing scale; 2 on any Retina Mac). Playwright's `device_scale_factor` reaches only the top frame: without this a cross-site iframe reports 1 under a top document reporting 2, and an A->B->A page drags the top document to 1 (measured on Chrome 154). macOS only. | Headless |
 | `--screen-info={0,0 WxH colorDepth=C workAreaTop=... workAreaBottom=... workAreaLeft=... workAreaRight=...}` | The Mac's main display, from AppKit, in device pixels: size, menu bar and Dock insets, `colorDepth` 30 on a P3 display (24 otherwise). Every frame of a `no_viewport` context then reports headed Chrome's screen, available area and `colorDepth` natively. macOS only. | Headless |
 | `--window-size=W,H` | The page size (`viewport=`, default the largest common size fitting the work area) plus Chrome's 87px toolbar, so `outerWidth == innerWidth` and `outerHeight - innerHeight == 87`, as in headed Chrome. macOS only. | Headless |
 | `--user-agent=<browser UA, HeadlessChrome scrubbed>` | Only when `user_agent=` is passed. Chromium puts `HeadlessChrome` in its default UA whenever `--headless` is present, and service and shared workers read that default before any CDP session can change it. Costs the default high-entropy client hints, which per-target CDP overrides restore. | Headless |
-| `--user-agent=<Chrome OS's>` | `BrowserSolver(platform="chromeos")`, or a Chrome OS `user_agent=` on Linux. On the command line because service and shared workers read the launch's user agent before any override reaches them. Composed from the executable's `--version`, so no extra launch reads it. `_CHROMEOS_BUILDS` holds the Chrome OS build each stable Chrome shipped in, from chromiumdash's `cros/fetch_serving_builds?deviceCategory=ChromeOS` (2026-12-21): add a row when Chrome OS moves. The client hints come from the same user agent (`_hint_platform` in `wafer/_fingerprint.py`), in the CDP override and on the requests of every session using the solver: its Chrome identities say Chrome OS before any solve, after a retirement and on each rotated Chrome profile (`FingerprintManager(chromeos=)`). Chrome OS is the only claim offered because it is the only one a Linux Chrome can hold everywhere: `navigator.platform` is `Linux x86_64` on both, and a worker's cannot be overridden (claiming Windows, workers still said `Linux x86_64`, 2026-12-21). Checked in the page, a cross-site iframe, dedicated, shared and service workers and every request. See `ref-cloudflare.md`, "Linux browsers on server addresses". | Linux (opt-in) |
+| `--user-agent=<Chrome OS's>` | `BrowserSolver(platform="chromeos")`, or a Chrome OS `user_agent=` on Linux. On the command line because service and shared workers read the launch's user agent before any override reaches them. Composed from the executable's `--version`, so no extra launch reads it. It names the newest release Chrome OS has that is no newer than the executable (`chromeos_version`), with that release's own build number. After 152 Chrome OS has only even versions, so Chrome 159 is presented as 158.0.8127.138. Up to 0.8.5 it named 159, which no Chromebook runs. `_CHROMEOS_BUILDS` holds each release's Chrome build and platform version (2026-12-25): from chromiumdash's `cros/fetch_serving_builds?deviceCategory=ChromeOS` for 144, 150, 152 and later, whose recovery images also show which versions exist, and from Google's release posts for the others. Add a row when Chrome OS moves. The client hints come from the same user agent (`_hint_platform` in `wafer/_fingerprint.py`), in the CDP override and on the requests of every session using the solver: its Chrome identities say Chrome OS before any solve, after a retirement and on each rotated Chrome profile (`FingerprintManager(chromeos=)`). Chrome OS is the only claim offered because it is the only one a Linux Chrome can hold everywhere: `navigator.platform` is `Linux x86_64` on both, and a worker's cannot be overridden (claiming Windows, workers still said `Linux x86_64`, 2026-12-21). Checked in the page, a cross-site iframe, dedicated, shared and service workers and every request. See `ref-cloudflare.md`, "Linux browsers on server addresses". | Linux (opt-in) |
+
+### What the Chrome OS identity still lacks
+
+`BrowserSolver(platform="chromeos")` is Chrome for Linux under another name, so what Chrome ships on Chrome OS only is missing. Read in Chromium 159.0.8154.112's `runtime_enabled_features.json5` and measured in an arm64 container (2026-12-24):
+
+| Missing | What supplies it on Linux |
+|---|---|
+| `navigator.bluetooth`, `navigator.share` / `canShare`, `BarcodeDetector`, `connection.type` / `downlinkMax` | `--enable-blink-features=WebBluetooth,WebShare,BarcodeDetector,NetInfoDownlinkMax` |
+| Camera, microphone and speaker in `enumerateDevices()` (a server has none) | `--use-fake-device-for-media-stream`: one of each, labels blank, as on a Mac before permission |
+| WebGL, on a host without a GPU | SwiftShader, which DataDome and Kasada refuse |
+
+Akamai's script on www.mouser.com reads all of these. Supplying the first two rows changed nothing there: 3 of 8 browser contexts got through with them and 3 of 8 without, taken in turns. wafer leaves them out. With `WebShare` on, calling `navigator.share()` after a click hangs the page.
+
+The engine can also be newer than the version named: an installed Chrome 159 says 158, so a feature new in 159 contradicts it. No site held that against it on 2026-12-25 (native arm64 container, home address): Cloudflare on www.digikey.com 3 of 3, DataDome on Stop & Shop and Food Lion 1 of 1 each, Akamai on www.mouser.com 34 of 36 browser contexts and on www.shoppersdrugmart.ca 8 of 8 (`ref-akamai.md`), Kasada on www.chewy.com 4 of 4. DigiKey's challenge took 21, 22 and 42 s with it and 26 and 38 s with 159, on a busy machine. Not measured from a server address.
 
 ## Stripped Patchright Defaults
 
@@ -587,12 +715,14 @@ Resolution lookup table (common macOS CSS-pixel resolutions):
 
 | Property | Headless default | Patched value |
 |---|---|---|
-| `screen.colorDepth` | 24 | 30 |
-| `screen.pixelDepth` | 24 | 30 |
+| `screen.colorDepth` | 24 | The display's: 30 with P3, else 24 |
+| `screen.pixelDepth` | 24 | The same |
 
-These are safe to patch because `--force-color-profile=scrgb-linear` makes the CSS media queries match (`(color: 10)` true, `(dynamic-range: high)` true), so there's no cross-check inconsistency. Previously left unpatched because the CSS queries couldn't be fixed.
+On a P3 display these are safe to patch because `--force-color-profile=scrgb-linear` makes the CSS media queries match (`(color: 10)` true, `(dynamic-range: high)` true), so there's no cross-check inconsistency. On another one 24 is headed Chrome's value too, and the flag is not sent. Previously left unpatched because the CSS queries couldn't be fixed.
 
 **Kasada exception (viewport emulation only since 2026-10-06; native pages need no script, see "The real display, natively"):** The `_HEADLESS_FIX_SCRIPT` (which includes colorDepth patches) is **skipped** for Kasada challenges. Kasada's ips.js detects the `Function.prototype.toString` wrapper used for getter reflection hardening. scrgb-linear alone suffices for Kasada - the CSS media queries pass and Kasada accepts colorDepth=24 when the rendering pipeline reports 10-bit color.
+
+**macOS only.** The script does nothing on another platform, so a headless Linux page does not get it. Up to 0.8.5 it was registered there all the same, and `_verify_headless_patches` read the 24 that Linux Chrome has anyway as a script that never ran: a false "identifiable as headless" warning for every page (arm64 container, 2026-12-25).
 
 ### Getter reflection hardening
 
@@ -620,7 +750,7 @@ Where it applies, it goes to the page and, through auto-attach on the page's CDP
 | `architecture` | Real arch (e.g. `"arm"`) | High-entropy Client Hints |
 | `platformVersion` | What Chrome itself reports: the macOS marketing version (e.g. `"26.3.0"`), an empty string on Linux, and on Windows the `Windows.Foundation.UniversalApiContract` version from the registry (e.g. `"15.0.0"` on Windows 11 23H2), not the build (`GetPlatformVersion` in Chromium's `user_agent_utils.cc`) | Frozen `10.15.7` is a headless tell. On Linux wafer sent the kernel's version (`7.0.0` in a container) until 2026-11-04, which no Linux Chrome sends; stock Google Chrome 157 in the same container reported `""` |
 
-### `Emulation.setEmulatedMedia` (headless macOS)
+### `Emulation.setEmulatedMedia` (headless macOS, P3 display)
 
 | Feature | Value | Status |
 |---|---|---|

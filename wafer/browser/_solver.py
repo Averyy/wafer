@@ -58,6 +58,7 @@ from wafer._challenge import (
     ChallengeType,
     detect_challenge,
     ebay_splash_return_url,
+    is_akamai_check_page,
     is_akamai_denial,
     is_discourse_challenge,
     is_ebay_captcha,
@@ -65,10 +66,16 @@ from wafer._challenge import (
     is_fastly_challenge,
     loads_cf_challenge_platform,
 )
-from wafer._cookies import browser_cookie_matches_host, registrable_domain
+from wafer._cookies import (
+    browser_cookie_matches_host,
+    is_waf_cookie,
+    registrable_domain,
+)
 from wafer._errors import ResponseTooLarge, TooManyRedirects
 from wafer._fingerprint import (
     chrome_full_version,
+    chromeos_full_version,
+    chromeos_version,
     host_user_agent,
     is_chromeos_user_agent,
 )
@@ -574,24 +581,43 @@ def _handler_budget_ms(deadline: float) -> int:
     return max(1, int((remaining - margin) * 1000))
 
 
-def _log_unsolved(page, challenge_type, documents, started, budget_ms) -> bool:
-    """Say what an unsolved handler left on screen. Returns True when it used up
-    its time, which is no verdict from the site."""
+def _log_unsolved(
+    page,
+    challenge_type,
+    documents,
+    started,
+    budget_ms,
+    *,
+    starts_over: bool = False,
+    tab: bool = False,
+) -> bool:
+    """Say what an unsolved handler left on screen, or in the second tab it
+    ended in (*tab*), closed by now. Returns True when it used up its time,
+    which is no verdict from the site.
+
+    With *starts_over* the solve goes on in a fresh context: no warning where
+    several contexts are ordinary (Akamai's), while Cloudflare's one refusal
+    stays a warning, which is how refusals are counted in a log
+    (docs/ref-cloudflare.md)."""
     elapsed = time.monotonic() - started
     budget = budget_ms / 1000
     ran_out = elapsed >= budget - min(1.0, budget * 0.1)
     status = documents[-1][1] if documents else None
     try:
-        parsed = urlparse(str(page.url))
+        parsed = urlparse(str(documents[-1][0] if tab else page.url))
         where = f"{parsed.netloc}{parsed.path}"[:120]
     except Exception:
         where = "?"
-    try:
-        title = str(_quiet_read(page, "document.title"))[:80]
-    except Exception:
-        title = "?"
+    title = "?"
+    if not tab and not _navigation_pending(page):
+        try:
+            title = str(_quiet_read(page, "document.title"))[:80]
+        except Exception:
+            pass
     note = getattr(page, "_wafer_solve_note", None)
-    logger.warning(
+    ordinary = starts_over and _FRESH_CONTEXTS.get(challenge_type, 0) > 1
+    logger.log(
+        logging.INFO if ordinary else logging.WARNING,
         "Browser solve %s after %.1fs (challenge_type=%s): last document "
         "HTTP %s, now at %s, title %r%s",
         "ran out of time" if ran_out else "gave up",
@@ -637,6 +663,47 @@ def _main_document_response(records: list[tuple], landed):
         except ValueError:
             continue
     return None
+
+
+def _served_text(response) -> str | None:
+    """A document's text as its server sent it. None for one Chrome no longer
+    has. Waits for a document still coming in (_MainNavigation.arriving)."""
+    try:
+        body = response.body()
+    except Exception:
+        return None
+    if not isinstance(body, bytes):
+        return None
+    return body.decode("utf-8", errors="replace")
+
+
+def _served_page(records: list[tuple], address: str) -> str | None:
+    """The page at *address* as its server sent it, if that is one: a 2xx which
+    an HTTP request would take for its answer. None for a challenge, and for a
+    page of next to nothing."""
+    landed = urlparse(address)
+    status = _main_document_status(records, landed)
+    response = _main_document_response(records, landed)
+    if response is None or not isinstance(status, int) or not 200 <= status < 300:
+        return None
+    text = _served_text(response)
+    if (
+        text is None
+        or len(text) <= 1024
+        or _is_passthrough_challenge_html(text)
+        or detect_challenge(status, _detection_headers(response), text, url=address)
+    ):
+        return None
+    return text
+
+
+def _idled(seconds: float) -> bool:
+    """idle(), and whether the browser is still there after it."""
+    try:
+        idle(seconds)
+    except RuntimeError:
+        return False
+    return True
 
 
 # Chrome ends a navigation after this many server redirects.
@@ -687,24 +754,121 @@ class _MainNavigation:
     Playwright's DOM read waits for that navigation to commit, past any
     deadline: metacpan.org answered the reload of its sitemap behind Fastly
     (a 504) after 66 s, and the solve's read waited that long (2026-12-11).
+    Its read of a response's body waits likewise, for the end of the document:
+    ``arriving`` is the answered navigation until then.
     """
 
     def __init__(self, page) -> None:
         self.pending = None
+        self.arriving = None
         self._page = weakref.ref(page)
         page.on("request", self._requested)
-        page.on("response", lambda answer: self._ended(answer.request))
+        page.on("response", lambda answer: self._answered(answer.request))
+        page.on("requestfinished", self._ended)
         page.on("requestfailed", self._ended)
         _MAIN_NAVIGATIONS[page] = self
 
     def _requested(self, request) -> None:
         # The page is alive while it emits its own events.
         if _is_main_document_request(request, self._page()):
-            self.pending = request
+            self.pending, self.arriving = request, None
+
+    def _answered(self, request) -> None:
+        if request is self.pending:
+            self.pending, self.arriving = None, request
 
     def _ended(self, request) -> None:
         if request is self.pending:
             self.pending = None
+        elif request is self.arriving:
+            self.arriving = None
+
+
+# Pages whose requests a _SiteRequests tracks.
+_SITE_REQUESTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+class _SiteRequests:
+    """The requests *page* still waits for: a page can earn its cookie with one
+    its site answers late."""
+
+    # One this old is no quick poll, and one past the end a long poll.
+    _WAITED_FOR_SECONDS = (1.0, 15.0)
+
+    def __init__(self, page) -> None:
+        self._sent: dict = {}
+        page.on("request", self._requested)
+        page.on("requestfinished", self._ended)
+        page.on("requestfailed", self._ended)
+        _SITE_REQUESTS[page] = self
+
+    def _requested(self, request) -> None:
+        if request.resource_type in ("document", "script", "xhr", "fetch"):
+            self._sent[request] = time.monotonic()
+
+    def _ended(self, request) -> None:
+        self._sent.pop(request, None)
+
+    def waits_for(self, address: str) -> bool:
+        """Whether one to the site of *address* is unanswered."""
+        site = registrable_domain(urlparse(address).hostname or "")
+        young, old = self._WAITED_FOR_SECONDS
+        now = time.monotonic()
+        return any(
+            young <= now - sent < old
+            and registrable_domain(urlparse(str(request.url)).hostname or "") == site
+            for request, sent in list(self._sent.items())
+        )
+
+
+class _ShownDocument:
+    """The main-frame document *page* shows, by the response it came from.
+
+    Not always the newest one answered: Chrome saves a file instead of showing
+    it, and shows nothing for a 204, and the page stays as it was. A challenge
+    page left on screen that way went out under the file's 200 (loopback,
+    2026-12-25). ``framenavigated`` reports each document that does replace the
+    page.
+    """
+
+    def __init__(self, page) -> None:
+        self._page = page
+        self._answered = None
+        self._shown = None
+        page.on("framenavigated", self._replaced)
+
+    def answered(self, response) -> None:
+        self._answered = response
+
+    def saved(self):
+        """The page downloaded something. Returns the answer that became it, or
+        None for a file the page itself offered."""
+        answered, self._answered = self._answered, None
+        return answered
+
+    def _replaced(self, frame) -> None:
+        if self._answered is None or frame != self._page.main_frame:
+            return
+        try:
+            shown = urlparse(str(frame.url))
+            # history.pushState() is reported too, and replaces nothing. Chrome
+            # shows an empty error answer as a page of its own.
+            if shown.scheme != "chrome-error" and _network_url_identity(
+                shown
+            ) != _network_url_identity(urlparse(str(self._answered.url))):
+                return
+        except ValueError:
+            pass
+        self._shown, self._answered = self._answered, None
+
+    def response(self, navigation_response):
+        """That response: the newest answered while none has replaced the page
+        yet, and goto()'s *navigation_response* with none recorded (a cached or
+        synthetic document)."""
+        for response in (self._shown, self._answered):
+            if response is not None:
+                return response
+        return navigation_response
 
 
 def _navigation_pending(page) -> bool:
@@ -715,6 +879,53 @@ def _navigation_pending(page) -> bool:
     except TypeError:
         return False
     return tracked is not None and tracked.pending is not None
+
+
+def _document_arriving(page) -> bool:
+    """Whether *page*'s newest document is asked for or still coming in."""
+    try:
+        tracked = _MAIN_NAVIGATIONS.get(page)
+    except TypeError:
+        return False
+    return tracked is not None and (tracked.pending or tracked.arriving) is not None
+
+
+def _page_gone(solver, page) -> bool:
+    """Whether *page* was closed, or its browser was under a call its caller
+    gave up on: nothing more comes of it, and the solver's worker is needed."""
+    return page.is_closed() is True or solver._browser_interrupted is True
+
+
+def _for_a_fresh_context(cookies: list[dict] | None) -> list[dict]:
+    """The *cookies* a refused context's successor starts with. The site's
+    protections know it as another visitor, not the refused one."""
+    return [
+        cookie
+        for cookie in cookies or ()
+        if isinstance(cookie, dict)
+        and not is_waf_cookie(str(cookie.get("name")))
+    ]
+
+
+def _visitor_cookies(cookies: list[dict] | None) -> set[str]:
+    """The names among *cookies* that a site's protections know a visitor by. A
+    context that starts with any comes back as one they let through before
+    (BaseSession._browser_seed_cookies)."""
+    return {
+        str(cookie.get("name"))
+        for cookie in cookies or ()
+        if isinstance(cookie, dict) and is_waf_cookie(str(cookie.get("name")))
+    }
+
+
+def _standing_challenge(page, documents: list | None) -> ChallengeType | None:
+    """The challenge *page* shows. None too before it has a document, or while
+    the next one is on its way."""
+    from wafer.browser._akamai import _document_head, standing_challenge
+
+    if not documents or _navigation_pending(page):
+        return None
+    return standing_challenge(documents, _document_head(page)[1])
 
 
 def _log_main_document(response) -> None:
@@ -1090,10 +1301,11 @@ _GATE_RESERVE_SECONDS = 3.0
 _GATE_PASS_SECONDS = 15.0
 
 # The generic wait waits for the network to go idle in slices this long, and
-# between them looks at where the page is (_shown_elsewhere).
+# between them looks at where the page is (_shown_elsewhere,
+# _shown_past_cloudflare).
 _GENERIC_IDLE_SLICE_SECONDS = 1.0
-# How long a page must stay on a document of another origin, nothing about it
-# changing, before the generic wait stops waiting for the network to go idle.
+# How long a page must stay on such a document, nothing about it changing,
+# before the generic wait stops waiting for the network to go idle.
 # A bound, not a measured time: it outlasts a meta refresh (LinkedIn's guest
 # 429 has a 1 s one) and a script's next navigation after a page loads.
 _GENERIC_ELSEWHERE_SECONDS = 5.0
@@ -1153,6 +1365,38 @@ def _shown_elsewhere(page, documents: list | None) -> tuple | None:
     except Exception:
         return None
     return address, latest
+
+
+def _shown_past_cloudflare(page, documents: list | None) -> tuple | None:
+    """Where *page* stands when Cloudflare showed it without a challenge, its
+    background check has set a ``cf_clearance`` and the page waits for nothing
+    more from its site (``_SiteRequests``): the visit has earned what it came
+    for. www.digikey.com's home page was open like that for hours on 2026-12-24
+    and its network never went idle, so ten primes in a row took half their
+    budget, 30 s each. The result is ``_shown_elsewhere``'s, with the names of
+    the page's cookies: a new one starts the page's rest again.
+    """
+    from wafer.browser._cloudflare import met_no_challenge
+
+    if not met_no_challenge(documents) or _navigation_pending(page):
+        return None
+    latest = documents[-1]
+    try:
+        address = str(page.url)
+        names = frozenset(c["name"] for c in page.context.cookies(address))
+        requests = _SITE_REQUESTS.get(page)
+        if (
+            not 200 <= latest[1] < 300
+            or _origin_of(str(latest[0])) != _origin_of(address)
+            or "cf_clearance" not in names
+            or (requests is not None and requests.waits_for(address))
+            or _quiet_read(page, "document.readyState")
+            not in ("interactive", "complete")
+        ):
+            return None
+    except Exception:
+        return None
+    return address, latest, names
 
 
 def _challenge_shown(page, latest, address: str) -> bool:
@@ -1219,9 +1463,11 @@ def _generic_network_wait(page, idle_ms: int, documents: list | None) -> bool:
     on a page of another origin (``_shown_elsewhere``). ``solve()`` replays
     rather than pass such a page through, and the network of one like eBay's
     sign-in page never goes idle: the solve sat on it for 40 s, 56 s in
-    another run (2026-12-11). A page there that detection calls a challenge
-    is waited on as before, as it may still go back. *documents* is the
-    solve's live list of main-frame ``(url, status, response)``.
+    another run (2026-12-11). So does a page that Cloudflare showed without a
+    challenge, once its clearance is there (``_shown_past_cloudflare``). A page
+    that detection calls a challenge is waited on as before, as it may still go
+    on. *documents* is the solve's live list of main-frame ``(url, status,
+    response)``.
 
     True, at once, when the page is back where an eBay splash sends it
     (``_back_from_ebay_splash``): the challenge is over there, and eBay's
@@ -1251,11 +1497,13 @@ def _generic_network_wait(page, idle_ms: int, documents: list | None) -> bool:
                 # Not the slice running out: the wait itself failed (a closed
                 # page). One failed wait always ended it.
                 break
-        shown = _shown_elsewhere(page, documents)
+        shown = _shown_elsewhere(page, documents) or _shown_past_cloudflare(
+            page, documents
+        )
         if shown is None:
             resting = None
             continue
-        key = (shown[0], len(documents))
+        key = (shown[0], len(documents), *shown[2:])
         now = time.monotonic()
         if resting is None or resting[0] != key:
             resting = (key, now)
@@ -1283,6 +1531,95 @@ def _generic_network_wait(page, idle_ms: int, documents: list | None) -> bool:
 # gave no timeout of its own). eBay's captcha page can show reCAPTCHA v2 (its
 # /captcha/init reply named it as the fallback, 2026-12-11).
 _SLOW_INPLACE_CHALLENGES = frozenset({"recaptcha", "ebay_captcha"})
+
+# Solved in a browser without SwiftShader's WebGL on a Linux host with no GPU.
+# DataDome answers it with a captcha, and stands behind Mouser's denial page,
+# whose own check takes a browser with no WebGL (docs/ref-akamai.md). Kasada
+# keeps it on its check page at www.chewy.com (docs/ref-kasada.md).
+_NO_SWIFTSHADER_CHALLENGES = frozenset({"datadome", "akamai_denied", "kasada"})
+
+# Mouser's edge puts up any of these in place of another, so none of them is
+# the page a solve of one of them was for.
+_STACKED_CHALLENGES = frozenset({"akamai", "akamai_denied", "datadome"})
+
+# How many fresh contexts a solve may start over in, by the challenge it works
+# on. Akamai settles a whole context at once on Mouser, and a refused one gets
+# no further (docs/ref-akamai.md); Cloudflare gets a second try.
+_FRESH_CONTEXTS = {"akamai": 4, "akamai_denied": 4, "datadome": 4, "cloudflare": 1}
+
+# What a solve or render needs left to go on in a new Chrome after its own went
+# away (BrowserSolver._goes_on_in_a_new_chrome).
+_NEW_CHROME_SECONDS = 5.0
+
+# How long BrowserSolver.preflight() waits. Headless starts Chrome twice, in up to
+# 30 s each (_launch_chromium).
+_PREFLIGHT_SECONDS = 120.0
+
+# How long a Chrome whose pages are gone has to go itself, when it is quitting
+# (BrowserSolver._end_context): it took 0.1 s on a Mac under heavy load.
+_CHROME_QUITS_SECONDS = 1.0
+
+
+def _may_start_over(challenge_type: str | None, used: int) -> bool:
+    """Whether a solve that has started over *used* times may again."""
+    return used < _FRESH_CONTEXTS.get(challenge_type, 0)
+
+
+# What stands behind Akamai's own judgement where wafer has met both
+# (docs/ref-akamai.md), for the visitors it has let through too.
+_BEHIND_AKAMAI = frozenset({"datadome", "kasada"})
+
+
+def _is_welcome(
+    challenge: ChallengeType | None, status: int | None, html: str = ""
+) -> bool:
+    """Whether Akamai still has to do with the visitor a context came back as,
+    by the *challenge* on its page, the page's *status* (None: no document) and
+    its *html*. The check page only asks for the proof again, which the browser
+    gives by running it (docs/ref-akamai.md)."""
+    if challenge is ChallengeType.AKAMAI:
+        return is_akamai_check_page(html)
+    if challenge is not None:
+        return challenge.value in _BEHIND_AKAMAI
+    return status is not None and status not in (403, 429)
+
+
+def _refuses_visitor(page, documents: list) -> bool:
+    """Whether the newest of *page*'s main *documents* refuses the visitor its
+    context came back as. One that is on its way counts by its status, and a
+    site that has not answered yet is a slow one."""
+    from wafer.browser._akamai import _document_head, standing_challenge
+
+    if not documents:
+        return False
+    head = "" if _navigation_pending(page) else _document_head(page)[1]
+    challenge = standing_challenge(documents, head) if head else None
+    return not _is_welcome(challenge, documents[-1][1], head)
+
+
+def _shows_a_page(page, documents: list) -> bool:
+    """Whether *page* ended on a page of the site's: the newest of its main
+    *documents* has loaded, and is no challenge and no refusal."""
+    return (
+        bool(documents)
+        and not _navigation_pending(page)
+        and _standing_challenge(page, documents) is None
+        and _is_welcome(None, documents[-1][1])
+    )
+
+
+def _may_come_as_a_new_visitor(page, deadline: float) -> bool:
+    """Whether *page*'s context came back as a visitor (_visitor_cookies), with
+    time left to start over as a new one. A visitor that is not welcome does so
+    at once: working on its refusal took the time of the new one, which is what
+    every context was before any came back."""
+    from wafer.browser._akamai import _FRESH_CONTEXT_SECONDS
+
+    return (
+        getattr(page, "_wafer_comes_back", False) is True
+        and deadline - time.monotonic() >= _FRESH_CONTEXT_SECONDS
+    )
+
 
 # The only content types whose serialized DOM is the resource. Everything else
 # Chrome shows inside a generated viewer document.
@@ -1820,7 +2157,7 @@ def _playwright_proxy(value: str) -> dict[str, str]:
 #
 # Headless Chrome on macOS leaks 6 properties that WAFs detect from
 # cross-origin iframes (e.g. DataDome's geo.captcha-delivery.com):
-#   colorDepth/pixelDepth: 24 (should be 30 on Retina)
+#   colorDepth/pixelDepth: 24 (should be 30 on a P3 display)
 #   outerWidth: == innerWidth (should be +2 for window chrome)
 #   outerHeight: == innerHeight (should be +80 for title/tab/toolbar)
 #   screenY/screenTop: ~22 (should be ~56 with menu bar)
@@ -1876,7 +2213,7 @@ _HEADLESS_FIX_TEMPLATE = r"""(function () {
     g = {screenWidth: sw, screenHeight: sh,
          outerWidth: function () { return window.innerWidth + 2; },
          outerHeight: function () { return window.innerHeight + 80; }};
-  } else if (screen.colorDepth === 30 && screen.width === g.screenWidth &&
+  } else if (screen.colorDepth === __DEPTH__ && screen.width === g.screenWidth &&
              window.outerWidth === g.outerWidth) {
     return;
   }
@@ -1899,12 +2236,12 @@ _HEADLESS_FIX_TEMPLATE = r"""(function () {
     Object.defineProperty(obj, prop, desc);
     _m.set(g, _ts.call(orig.get));
   }
-  // screen.colorDepth/pixelDepth: headless reports 24 (8-bit), real
-  // macOS is 30 (10-bit).  Safe to patch because --force-color-profile=
-  // scrgb-linear makes the CSS media queries match (color:10 = true,
-  // dynamic-range:high = true), so there's no cross-check inconsistency.
-  patch(Screen.prototype, 'colorDepth', 30);
-  patch(Screen.prototype, 'pixelDepth', 30);
+  // screen.colorDepth/pixelDepth: headless reports 24 (8-bit), a P3 display
+  // is 30 (10-bit).  Safe to patch because --force-color-profile=scrgb-linear
+  // makes the CSS media queries match (color:10 = true, dynamic-range:high =
+  // true), so there's no cross-check inconsistency.  Any other display is 24.
+  patch(Screen.prototype, 'colorDepth', __DEPTH__);
+  patch(Screen.prototype, 'pixelDepth', __DEPTH__);
   patch(window, 'outerWidth', g.outerWidth);
   patch(window, 'outerHeight', g.outerHeight);
   patch(window, 'screenY', 56);
@@ -1934,13 +2271,14 @@ def _headless_geometry(viewport_width: int, viewport_height: int) -> dict:
     }
 
 
-def _headless_fix_script(geometry: dict | None = None) -> str:
+def _headless_fix_script(geometry: dict | None = None, color_depth: int = 30) -> str:
     """The macOS headless window fix, with *geometry* fixed or derived."""
     return (
         _HEADLESS_FIX_TEMPLATE.replace(
             "__GEOMETRY__", "null" if geometry is None else json.dumps(geometry)
         )
         .replace("__DISPLAYS__", json.dumps([list(d) for d in _MAC_DISPLAYS]))
+        .replace("__DEPTH__", str(color_depth))
         .replace("__CHROME_HEIGHT__", str(_MAC_CHROME_HEIGHT))
     )
 
@@ -2263,6 +2601,11 @@ def _host_screen() -> "_MacScreen":
         return screen
 
 
+def _mac_screen() -> "_MacScreen":
+    """This Mac's main display, or a default when building for macOS elsewhere."""
+    return _host_screen() if sys.platform == "darwin" else _DEFAULT_MAC_SCREEN
+
+
 def _screen_info_switch(screen: "_MacScreen") -> str:
     """``--screen-info`` for *screen*: bounds and insets in device pixels."""
     s = screen.scale
@@ -2384,8 +2727,15 @@ def _linux_gpu_available() -> bool:
     )
 
 
-class _RelaunchWithoutWebGL(Exception):
-    """A render met DataDome in a browser DataDome refuses for its WebGL."""
+class _RenderStartsOver(Exception):
+    """A render needs a fresh context, in a browser without SwiftShader unless
+    *webgl*."""
+
+    def __init__(self, *, webgl: bool = False):
+        super().__init__()
+        self.webgl = webgl
+        # The page the context was refused with, for a caller that gets no other.
+        self.refused: SolveResult | None = None
 
 
 @dataclass(frozen=True)
@@ -2519,11 +2869,11 @@ def hardened_launch_config(
     relaunches on SwiftShader when a render node still led to ``llvmpipe``.
 
     DataDome is the opposite: it answers SwiftShader with its interactive
-    captcha. ``webgl=False`` (Linux without a GPU only) leaves ANGLE alone, so
-    the page gets no WebGL, as stock Chrome does there, and DataDome serves the
-    page (stopandshop.com under Xvfb, 2026-12-07). :class:`BrowserSolver` sets
-    it for DataDome challenges only, since Akamai refuses a browser without
-    WebGL.
+    captcha, and Kasada can keep it on its check page (www.chewy.com,
+    2026-12-25). ``webgl=False`` (Linux without a GPU only) leaves ANGLE alone,
+    so the page gets no WebGL, as stock Chrome does there, and both serve the
+    page. :class:`BrowserSolver` sets it for DataDome, for Mouser's denial page
+    in front of one, for Kasada, and for a site that has shown any of them.
 
     The CDP screenX/screenY compatibility patch is deliberately absent. It is
     only correct on a Chrome whose event descriptors are already wrong, which
@@ -2578,6 +2928,10 @@ def hardened_launch_config(
                     # Chrome no longer falls back to SwiftShader for WebGL on
                     # its own; without this WebGL is unavailable on it.
                     "--enable-unsafe-swiftshader",
+                    # SwiftShader for WebGL only. Painting the page with it
+                    # too kept the GPU process at 100 to 200% CPU: 3 frames a
+                    # second, and a script waited 4 s for a WebGL context.
+                    "--disable-gpu-compositing",
                 ]
             )
     else:
@@ -2616,22 +2970,22 @@ def hardened_launch_config(
         args.append("--headless=new")
         ignored.append("--headless")
 
+        color_depth = 30
         if host == "darwin":
+            screen = _mac_screen()
+            color_depth = screen.color_depth
             # Force scRGB-linear so the rendering pipeline reports 10-bit color
             # (color: 10) and HDR (dynamic-range: high). Without this, headless
             # Chrome on macOS reports 8-bit sRGB, and WAFs like Kasada
-            # cross-check CSS computed styles against screen.colorDepth.
-            args.append("--force-color-profile=scrgb-linear")
+            # cross-check CSS computed styles against screen.colorDepth. On a
+            # display without P3, headed Chrome reports 8-bit sRGB itself.
+            if color_depth == 30:
+                args.append("--force-color-profile=scrgb-linear")
             # The Mac's backing scale for every frame. Playwright's
             # device_scale_factor reaches only the top frame, so without this a
             # cross-site iframe reports devicePixelRatio 1 under a top document
             # reporting 2, and an iframe nested back on the top document's site
             # (A->B->A) drags the top document to 1 too.
-            # The real display when running on a Mac; a default when building
-            # a macOS configuration elsewhere.
-            screen = (
-                _host_screen() if sys.platform == "darwin" else _DEFAULT_MAC_SCREEN
-            )
             args.append(f"--force-device-scale-factor={screen.scale}")
             # The real display, natively: without it a headless page's screen
             # is its viewport, with no menu bar or Dock, and colorDepth is 24
@@ -2642,7 +2996,7 @@ def hardened_launch_config(
             args.append(f"--window-size={width},{height + _MAC_TOOLBAR_HEIGHT}")
         # Self-guarding: the script returns immediately unless it finds the
         # macOS headless signature, so registering it off-target is inert.
-        init_scripts.append(_HEADLESS_FIX_SCRIPT)
+        init_scripts.append(_headless_fix_script(color_depth=color_depth))
         if user_agent:
             args.append(f"--user-agent={scrub_headless_ua(user_agent)}")
     elif host.startswith("linux"):
@@ -2773,7 +3127,7 @@ def _color_gamut_command(headless: bool, host: str) -> list[tuple[str, dict]]:
     # --force-color-profile=scrgb-linear already makes (color: 10) and
     # (dynamic-range: high) match headed Chrome on macOS; color-gamut is the
     # one media feature it leaves behind.
-    if headless and host == "darwin":
+    if headless and host == "darwin" and _mac_screen().color_depth == 30:
         return [
             (
                 "Emulation.setEmulatedMedia",
@@ -3637,9 +3991,8 @@ def _page_scripts(headless: bool, viewport: tuple[int, int] | None) -> list[str]
     """
     if not headless:
         return []
-    if viewport is None:
-        return [_HEADLESS_FIX_SCRIPT]
-    return [_headless_fix_script(_headless_geometry(*viewport))]
+    geometry = None if viewport is None else _headless_geometry(*viewport)
+    return [_headless_fix_script(geometry, _mac_screen().color_depth)]
 
 
 def _viewport_of(size) -> tuple[int, int] | None:
@@ -3795,19 +4148,20 @@ def _native_window(state) -> bool:
 def _check_window_state(
     state, *, headless: bool, platform: str | None = None
 ) -> tuple[int, int] | None:
-    """The viewport from *state*, warning about a scale factor no Mac has."""
+    """The viewport from *state*, warning about a scale factor not the display's."""
     host = sys.platform if platform is None else platform
     try:
         width, height, ratio = json.loads(state)[:3]
     except (TypeError, ValueError):
         return None
-    if headless and host == "darwin" and ratio != 2:
+    if headless and host == "darwin" and ratio != (scale := _mac_screen().scale):
         logger.warning(
-            "harden_page: devicePixelRatio is %s; pass device_scale_factor=2 to "
-            "new_context. hardened_launch_config forces 2 for every frame of a "
-            "headless macOS browser, so any other value leaves the top document "
-            "disagreeing with its iframes.",
+            "harden_page: devicePixelRatio is %s; pass device_scale_factor=%s to "
+            "new_context. hardened_launch_config forces the display's for every "
+            "frame of a headless macOS browser, so any other value leaves the top "
+            "document disagreeing with its iframes.",
             ratio,
+            scale,
         )
     return _viewport_of((width, height))
 
@@ -3854,6 +4208,22 @@ def _quiet_read(page, expression: str):
         reason = thrown.splitlines()[0] if thrown else details.get("text")
         raise RuntimeError(f"Page read failed: {reason}")
     return (reply.get("result") or {}).get("value")
+
+
+def _dom_over(page, max_size: int | None) -> int | None:
+    """The size of *page*'s DOM when it is past *max_size*, else None: what
+    ``_bounded_page_content`` reads as no document. None too under an unanswered
+    navigation, which the read would wait for."""
+    if max_size is None or _navigation_pending(page):
+        return None
+    try:
+        size = _quiet_read(page, _DOCUMENT_LENGTH)
+        if size <= max_size < 3 * size:
+            # Counted in characters, of up to three bytes each.
+            size = len(page.content().encode("utf-8"))
+        return int(size) if size > max_size else None
+    except Exception:
+        return None
 
 
 def _harden_popups(page, harden) -> None:
@@ -3964,7 +4334,8 @@ def harden_page(page, *, headless: bool, user_agent: str | None = None) -> None:
       with it in every frame and worker;
     - ``navigator.languages``;
     - in headless mode on macOS, the window and screen patch with one
-      geometry for the page and all its iframes, and ``color-gamut``.
+      geometry for the page and all its iframes, and ``color-gamut`` on a P3
+      display.
 
     This is the same per-page setup :class:`BrowserSolver` applies, except that
     the solver leaves headed Google Chrome's own user agent alone, which this
@@ -4049,6 +4420,9 @@ async def harden_page_async(
     """:func:`harden_page` for an async Playwright page."""
     if getattr(page, "_wafer_hardened", False) is True:
         return
+    if headless and sys.platform == "darwin" and not _HOST_SCREEN:
+        # The system is asked once, which takes a moment: not on the event loop.
+        await asyncio.to_thread(_host_screen)
     cdp = await page.context.new_cdp_session(page)
     version = await cdp.send("Browser.getVersion")
     ua, full_version = _browser_identity(version, user_agent, headless=headless)
@@ -4176,15 +4550,6 @@ def _page_address(page) -> str | None:
     return address if scheme in ("http", "https") else None
 
 
-def _current_document(document_responses: list, navigation_response):
-    """The response the page's current document came from.
-
-    The last main-frame document response recorded, else the goto() response
-    when none was recorded (a cached or synthetic document).
-    """
-    return document_responses[-1] if document_responses else navigation_response
-
-
 def _served_a_body(response) -> bool:
     """Whether *response* says it had a body (``Content-Length``). One sent in
     chunks does not say, and reading it can wait on a page that is gone."""
@@ -4226,7 +4591,8 @@ def _response_status(response) -> int:
 def _render_budget(
     start: float, timeout: float, challenge_budget: float | None
 ) -> dict:
-    """The deadline a render shares with its worker, and how far it may move."""
+    """The deadline a render shares with its worker, and how far it may move.
+    The worker adds the page a context was "refused" with, once one was."""
     deadline = start + timeout
     challenge_deadline = None
     if challenge_budget is not None and challenge_budget > timeout:
@@ -4307,9 +4673,13 @@ class BrowserSolver:
         # on SwiftShader (False). ``None`` until the first launch decides it;
         # kept across idle relaunches so the browser does not change renderer.
         self._linux_gpu: bool | None = None
-        # False while the running browser was launched for DataDome, without
-        # SwiftShader's WebGL (see hardened_launch_config).
+        # False while the running browser was launched without SwiftShader's
+        # WebGL (see hardened_launch_config).
         self._browser_webgl = True
+        # Registrable domains that showed one of _NO_SWIFTSHADER_CHALLENGES,
+        # which can follow another protection's challenge: opened without
+        # SwiftShader from then on.
+        self._no_swiftshader_sites: set[str] = set()
         # A transport session can read this while the browser worker is busy.
         # Publish one immutable pair at a time; never take the long-lived
         # browser-operation lock in that read path.
@@ -4368,6 +4738,8 @@ class BrowserSolver:
         # connection, so is_connected() keeps answering True until then;
         # _ensure_browser relaunches on this instead.
         self._browser_interrupted = False
+        # Set when one of its tabs crashed (see _notice_a_crash).
+        self._tab_crashed = False
         # Patchright's synchronous Playwright objects are greenlet-bound to
         # the thread that created them. Every public browser operation,
         # including preflight and close, must therefore use one dedicated
@@ -4617,14 +4989,93 @@ class BrowserSolver:
         finally:
             BrowserSolver._browser_install_lock.release()
 
+    def _start_browser(self, deadline: float | None = None, **launch) -> None:
+        """Have a browser ready for a page (see _ensure_browser), in a second try
+        when Chrome went away while it started."""
+        try:
+            self._ensure_browser(deadline, **launch)
+            self._probe_screenxy_patch()
+        except Exception as exc:
+            if (
+                type(exc).__name__ != "TargetClosedError"
+                and "crashed" not in str(exc)
+            ) or not self._goes_on_in_a_new_chrome("start", deadline):
+                raise
+            self._ensure_browser(deadline, **launch)
+            self._probe_screenxy_patch()
+
+    def _end_context(self, context) -> None:
+        """Close the *context* some work ran in. A Chrome that is told to quit
+        closes its pages first and is gone a moment later, which is waited for:
+        _lost_browser() asks next."""
+        if context is None:
+            return
+        quits = False
+        try:
+            quits = context.pages == [] and not self._browser_interrupted
+            context.close()
+        except Exception:
+            pass
+        until = time.monotonic() + _CHROME_QUITS_SECONDS
+        while quits and self._browser.is_connected() and time.monotonic() < until:
+            time.sleep(0.02)
+            try:
+                # The driver itself refuses this, and hands over what came in.
+                context.cookies()
+            except Exception:
+                pass
+
+    def _lost_browser(self) -> bool:
+        """Whether Chrome went away in the middle of the work: it crashed, or
+        macOS quit it, or a tab of its crashed (docs/ref-headless.md)."""
+        return self._browser is not None and (
+            self._tab_crashed or self._browser.is_connected() is False
+        )
+
+    def _notice_a_crash(self, page) -> None:
+        """Have a crash of the tab *page* taken for a lost Chrome. Chrome runs on
+        then, so nothing else tells."""
+
+        def crashed(*_args) -> None:
+            page._wafer_crashed = True
+            self._tab_crashed = True
+
+        page.on("crash", crashed)
+
+    def _new_tab(self, context):
+        """Open a tab in *context*. One that crashes meanwhile may report no crash:
+        the call fails."""
+        try:
+            return context.new_page()
+        except Exception as exc:
+            self._tab_crashed = self._tab_crashed or "crashed" in str(exc)
+            raise
+
+    def _goes_on_in_a_new_chrome(self, what: str, deadline: float | None) -> bool:
+        """Whether *what* may, which _start_browser() gives it: not when a caller
+        that gave up had Chrome closed, for a solver being closed, or with too
+        little time left."""
+        if self._browser_interrupted or self._executor_closed or (
+            deadline is not None
+            and deadline - time.monotonic() < _NEW_CHROME_SECONDS
+        ):
+            return False
+        logger.warning(
+            "%s during the %s; going on in a new Chrome",
+            "A tab crashed" if self._tab_crashed else "Chrome went away",
+            what,
+        )
+        return True
+
     def _ensure_browser(
         self, deadline: float | None = None, *, webgl: bool | None = None
     ) -> None:
         """Launch browser if not running or if idle too long.
 
         ``webgl`` is what a Linux host without a GPU should launch with: False
-        for DataDome, True for everything else, None to keep whatever is
-        running. A running browser launched the other way is relaunched.
+        for DataDome (see hardened_launch_config), True for everything else,
+        None to keep whatever is running. A running browser launched the other
+        way is relaunched.
         """
         now = time.monotonic()
 
@@ -4647,8 +5098,11 @@ class BrowserSolver:
                     now - self._last_used,
                 )
                 self._close_browser(preserve_identity=True)
-            elif not self._browser.is_connected():
-                logger.debug("Browser disconnected, relaunching")
+            elif self._tab_crashed or not self._browser.is_connected():
+                logger.debug(
+                    "%s, relaunching",
+                    "A tab crashed" if self._tab_crashed else "Browser disconnected",
+                )
                 self._close_browser(preserve_identity=True)
             elif self._direct and self._on_environment:
                 # preflight() started it before a session that goes direct
@@ -4707,9 +5161,9 @@ class BrowserSolver:
                 self._browser_executable(),
                 None if deadline is None else max(0.1, deadline - time.monotonic()),
             )
-            self._browser_ua = host_user_agent(
-                int(version.split(".")[0]), "ChromeOS"
-            )
+            release = chromeos_version(int(version.split(".")[0]))
+            self._browser_ua = host_user_agent(release, "ChromeOS")
+            self._browser_version = chromeos_full_version(release)
 
         try:
             logger.debug("Starting playwright driver...")
@@ -4964,7 +5418,7 @@ class BrowserSolver:
             # ``about:blank`` is local and creates no network traffic.  Use a
             # normal context so the observed UA is exactly what solves use.
             context = self._create_context()
-            page = context.new_page()
+            page = self._new_tab(context)
             ua = page.evaluate("navigator.userAgent")
             if isinstance(ua, str) and ua:
                 self._browser_ua = ua
@@ -4995,7 +5449,7 @@ class BrowserSolver:
         context = None
         try:
             context = self._create_context()
-            page = context.new_page()
+            page = self._new_tab(context)
             page.set_content(
                 "<button id='probe' style='width:240px;height:240px'>probe</button>"
             )
@@ -5080,6 +5534,7 @@ class BrowserSolver:
             except Exception:
                 pass
             self._playwright = None
+        self._tab_crashed = False
         if not preserve_identity:
             self._browser_ua = None
             self._browser_version = None
@@ -5142,6 +5597,7 @@ class BrowserSolver:
         # reports architecture x86 and platformVersion 10.15.7 in every
         # cross-site iframe whatever the host.
         context = self._browser.new_context(**kwargs)
+        context.on("page", self._notice_a_crash)
         if cookies:
             _seed_context_cookies(context, cookies)
         return context
@@ -5307,9 +5763,9 @@ class BrowserSolver:
         then silently never executes under some Patchright builds, which
         makes every fingerprint patch below a no-op. Headed Chrome does not
         care -- its values are already native-correct -- but headless keeps
-        ``outerWidth == innerWidth`` and ``colorDepth == 24``, which is a
-        plain headless signature. Surface it once per page instead of letting
-        a solve fail for reasons nothing logs.
+        ``outerWidth == innerWidth``, which is a plain headless signature.
+        Surface it once per page instead of letting a solve fail for reasons
+        nothing logs.
         """
 
         if not self._headless or getattr(page, "_wafer_patch_checked", False):
@@ -5328,7 +5784,7 @@ class BrowserSolver:
             outer, inner, depth = state
         except Exception:
             return
-        if outer == inner or depth == 24:
+        if outer == inner:
             logger.warning(
                 "Headless fingerprint patches did not apply "
                 "(outerWidth=%s innerWidth=%s colorDepth=%s); the CDP init "
@@ -5370,7 +5826,7 @@ class BrowserSolver:
           the launch's real display (``_native_window``; a ``no_viewport``
           macOS context does, natively). Also skipped for Kasada and Akamai,
           whose challenge JS detects its Function.prototype.toString wrapper.
-        - ``color-gamut: p3`` on macOS.
+        - ``color-gamut: p3`` on a Mac whose display shows it.
 
         Every iframe and worker the page starts is attached paused and given
         the same scripts and user-agent override before it runs; see
@@ -5410,8 +5866,10 @@ class BrowserSolver:
                 native = _native_window(state.get("result", {}).get("value"))
             except Exception:
                 logger.debug("Could not read the window state", exc_info=True)
+        # The script fixes a headless Mac's window and does nothing elsewhere.
         window_patch = (
             self._headless
+            and sys.platform == "darwin"
             and not native
             and challenge_type not in ("kasada", "akamai")
         )
@@ -6204,20 +6662,37 @@ class BrowserSolver:
         )
 
     def preflight(self) -> None:
-        """Launch Chrome on the solver worker to verify runtime readiness."""
+        """Launch Chrome on the solver worker to verify runtime readiness.
+
+        Raises ``TimeoutError`` when it is not ready in time. A Chrome that
+        cannot start its own helper processes runs on and opens no page, which
+        the driver waits for without a limit.
+        """
 
         if self._driver_lost:
             raise RuntimeError(
                 "BrowserSolver's driver exited while its worker was busy; "
                 "create a new BrowserSolver"
             )
-        self._run_on_worker(self._preflight_on_worker)
+        deadline = time.monotonic() + _PREFLIGHT_SECONDS
+        if threading.get_ident() == self._worker_ident:
+            return self._preflight_on_worker(deadline)
+        future = self._submit_on_worker(self._preflight_on_worker, deadline)
+        try:
+            future.result(timeout=_PREFLIGHT_SECONDS)
+        except FutureTimeoutError:
+            if future.done():
+                return future.result()
+            still = "The solver was still busy"
+            if not future.cancel():
+                self._recover_timed_out_worker(future)
+                still = "Chrome was not ready"
+            raise TimeoutError(f"{still} after {_PREFLIGHT_SECONDS:.0f} s") from None
 
-    def _preflight_on_worker(self) -> None:
+    def _preflight_on_worker(self, deadline: float | None = None) -> None:
         with self._lock:
-            self._ensure_browser()
+            self._start_browser(deadline)
             self._capture_preflight_identity()
-            self._probe_screenxy_patch()
 
     def solve(
         self,
@@ -6243,6 +6718,11 @@ class BrowserSolver:
         ``"outcome"`` (``"refused"``: the site's answer was no; ``"cleared"``:
         the challenge cleared but nothing came back to carry over HTTP;
         ``"failed"``: no verdict, e.g. busy, no time, launch failure, crash).
+        A Cloudflare solve says two more things, with a result too:
+        ``"at_url"``, whether the browser was answered at *url* itself, and
+        ``"unchallenged"``, whether it was and met no challenge to pass. A
+        ``generic_js`` one, which ends on any page that goes quiet, says with
+        its result whether that was a page of the site's, in ``"welcome"``.
         """
 
         if report is not None:
@@ -6311,25 +6791,51 @@ class BrowserSolver:
         cookies: list[dict] | None = None,
         report: dict | None = None,
     ) -> SolveResult | None:
-        """Solve, and once more in a fresh context after a Cloudflare refusal.
+        """Solve, starting over in a fresh context when the handler asks for it
+        (see _FRESH_CONTEXTS), and once in a new Chrome when that went away in
+        the middle, all on one deadline.
 
-        Both share one deadline. See _solve_once for the arguments.
+        See _solve_once for the arguments.
         """
         if timeout is None:
             timeout = self._solve_timeout
         deadline = _deadline if _deadline is not None else time.monotonic() + timeout
         args = (url, challenge_type, timeout, embedder, replay, max_size)
-        restart = {"wanted": False}
-        result = self._solve_once(
-            *args, _deadline=deadline, cookies=cookies, report=report, restart=restart
-        )
-        if result is not None or not restart["wanted"] or self._browser_interrupted:
-            return result
-        if report is not None:
-            report.pop("outcome", None)
-        return self._solve_once(
-            *args, _deadline=deadline, cookies=cookies, report=report
-        )
+        webgl = True
+        used = 0
+        replaced = False
+        while True:
+            restart = {"used": used, "wanted": False, "webgl": True, "sent": False}
+            result = self._solve_once(
+                *args,
+                _deadline=deadline,
+                cookies=cookies,
+                report=report,
+                restart=restart,
+                webgl=webgl,
+            )
+            if result is not None or self._browser_interrupted:
+                break
+            if self._lost_browser():
+                if report is not None:
+                    # It says nothing of the site, nor of the visitor in it,
+                    # whom an earlier context may have been refused as.
+                    report.update(navigated=used > 0, outcome="failed")
+                    report.pop("welcome", None)
+                if replaced or restart["sent"] or not self._goes_on_in_a_new_chrome(
+                    "solve", deadline
+                ):
+                    break
+                replaced = True
+            elif restart["wanted"] and used < max(_FRESH_CONTEXTS.values()):
+                used += 1
+                webgl = webgl and restart["webgl"]
+                cookies = _for_a_fresh_context(cookies)
+            else:
+                break
+            if report is not None:
+                report.pop("outcome", None)
+        return result
 
     def _solve_once(
         self,
@@ -6344,6 +6850,7 @@ class BrowserSolver:
         cookies: list[dict] | None = None,
         report: dict | None = None,
         restart: dict | None = None,
+        webgl: bool = True,
     ) -> SolveResult | None:
         """Solve a WAF challenge by navigating in a real browser.
 
@@ -6369,9 +6876,11 @@ class BrowserSolver:
         solve replays it as a same-site XHR from that page and returns the
         response as a passthrough using the body bytes returned by the browser.
 
-        ``restart``: ``{"wanted": False}`` from a caller that can solve again.
-        ``"wanted"`` turns True when Cloudflare refused this context early
-        enough for another.
+        ``restart``: from a caller that can solve again, ``"used"`` holding how
+        often it has. ``"wanted"`` comes back True when this context was
+        refused early enough for another, and ``"webgl"`` False when that one
+        needs a browser without SwiftShader. ``"sent"`` says that the caller's
+        own request, which must not go out twice, may have.
         """
         if not _valid_browser_url(url) or (
             embedder is not None and not _valid_browser_url(embedder)
@@ -6416,10 +6925,17 @@ class BrowserSolver:
                 )
                 return None
             try:
-                self._ensure_browser(
-                    overall_deadline, webgl=challenge_type != "datadome"
+                if (
+                    challenge_type in _NO_SWIFTSHADER_CHALLENGES
+                    or "datadome" in _visitor_cookies(cookies)
+                ):
+                    self._note_no_swiftshader(embedder or url)
+                self._start_browser(
+                    overall_deadline,
+                    webgl=webgl
+                    and challenge_type not in _NO_SWIFTSHADER_CHALLENGES
+                    and not self._refuses_swiftshader(embedder or url),
                 )
-                self._probe_screenxy_patch()
             except Exception as exc:
                 logger.warning("Failed to launch browser (%s)", type(exc).__name__)
                 return None
@@ -6436,12 +6952,18 @@ class BrowserSolver:
                     )
                 else:
                     context = self._create_context(cookies=cookies)
-                page = context.new_page()
+                page = self._new_tab(context)
+                page._wafer_comes_back = (
+                    restart is not None and "_abck" in _visitor_cookies(cookies)
+                )
                 self._setup_headless_patches(
                     page,
                     challenge_type=challenge_type,
                 )
-                page_limit = max_size if embedder is None else None
+                page_load = (replay or {}).get("page_load", True)
+                # Of a page that may be the request's answer.
+                answer_limit = max_size if page_load else None
+                page_limit = answer_limit if embedder is None else None
                 _track_challenged_fetches(page, page_limit)
                 size_guard = self._install_navigation_size_limit(page, page_limit)
 
@@ -6490,12 +7012,16 @@ class BrowserSolver:
                     # fetch). A 2xx is the exact bytes a browser would get, so
                     # we return it directly; on any failure we fall back to
                     # cookie replay (the harvested token still rides the retry).
+                    # So does a request with a key or a login of the caller's,
+                    # which this one goes without.
                     captured = None
-                    if solved and replay:
+                    if solved and replay and page_load:
                         rem_ms = max(
                             1,
                             int((overall_deadline - time.monotonic()) * 1000),
                         )
+                        if restart is not None:
+                            restart["sent"] = replay.get("method") != "GET"
                         res = imperva_xhr_replay(
                             page,
                             url,
@@ -6554,7 +7080,7 @@ class BrowserSolver:
                 if challenge_type == "kasada" and embedder and replay:
                     return self._solve_kasada_api(
                         context, page, url, embedder, replay,
-                        overall_deadline, max_size, size_guard,
+                        overall_deadline, max_size, size_guard, restart,
                     )
 
                 # No JS stealth injection needed.  The launch flag
@@ -6635,6 +7161,8 @@ class BrowserSolver:
                 # The main-frame navigation the page has asked for and the
                 # server not yet answered, which a DOM read would wait for.
                 navigation = _MainNavigation(page)
+                if challenge_type == "generic_js":
+                    _SiteRequests(page)
 
                 # Navigate the origin page when one was supplied
                 # (solve_origin / a non-Imperva embedder): the request URL is
@@ -6679,6 +7207,10 @@ class BrowserSolver:
                         "Browser navigation timeout/error (%s)",
                         type(exc).__name__,
                     )
+                if challenge_type == "akamai":
+                    from wafer.browser._akamai import note_check_page
+
+                    note_check_page(page, main_documents)
                 self._verify_headless_patches(page)
                 if size_guard["exceeded"]:
                     raise ResponseTooLarge(
@@ -6709,17 +7241,50 @@ class BrowserSolver:
                         "solving it as cloudflare"
                     )
                     dispatch_type = "cloudflare"
+                elif self._landed_on_akamai(challenge_type, page, main_documents):
+                    dispatch_type = "akamai_denied"
                 handler_started = time.monotonic()
-                page._wafer_may_restart = restart is not None
-                dispatch_result = self._dispatch_challenge(
+                page._wafer_may_restart = restart is not None and _may_start_over(
+                    dispatch_type, restart["used"]
+                )
+                turned_away = _may_come_as_a_new_visitor(
+                    page, overall_deadline
+                ) and _refuses_visitor(page, main_documents)
+                dispatch_result = not turned_away and self._dispatch_challenge(
                     page,
                     dispatch_type,
                     dispatch_ms,
                     challenge_url=url,
                     documents=main_documents,
                 )
+                in_a_tab = False
+                if challenge_type == "cloudflare":
+                    from wafer.browser._cloudflare import met_no_challenge
+
+                    if nav_target != url:
+                        dispatch_result, in_a_tab = self._clear_at_the_url(
+                            page,
+                            url,
+                            dispatch_result,
+                            main_documents,
+                            handler_started + dispatch_ms / 1000,
+                            max_size,
+                        )
+                    if report is not None:
+                        report["at_url"] = in_a_tab or nav_target == url
+                        report["unchallenged"] = report[
+                            "at_url"
+                        ] and met_no_challenge(main_documents)
                 if restart is not None:
-                    restart["wanted"] = getattr(page, "_wafer_restart", False) is True
+                    restart["wanted"] = getattr(
+                        page, "_wafer_restart", False
+                    ) is True or (
+                        dispatch_result is False
+                        and _may_come_as_a_new_visitor(page, overall_deadline)
+                    )
+                    restart["webgl"] = (
+                        getattr(page, "_wafer_restart_without_webgl", False) is not True
+                    )
                 if dispatch_result is False and (
                     _log_unsolved(
                         page,
@@ -6727,6 +7292,8 @@ class BrowserSolver:
                         main_documents,
                         handler_started,
                         dispatch_ms,
+                        starts_over=restart is not None and restart["wanted"],
+                        tab=in_a_tab,
                     )
                     # The gate clearing stops short of the handler's budget.
                     or getattr(page, "_wafer_gate_out_of_time", False) is True
@@ -6864,7 +7431,7 @@ class BrowserSolver:
                             final_document,
                             page,
                             url,
-                            max_size,
+                            answer_limit,
                         )
                         if captured is not None:
                             cookies = context.cookies()
@@ -6876,7 +7443,11 @@ class BrowserSolver:
                             )
                     solved = x5sec_ready
                     if not solved and captured is None:
-                        logger.warning(
+                        logger.log(
+                            # _log_unsolved has warned of this one.
+                            logging.INFO
+                            if dispatch_result is False
+                            else logging.WARNING,
                             "TMD challenge produced neither new target-scoped "
                             "x5sec nor validated browser content "
                             "(widget_solved=%s target_reached=%s)",
@@ -6895,7 +7466,7 @@ class BrowserSolver:
                         navigation_response,
                         page,
                         url,
-                        max_size,
+                        answer_limit,
                     )
                     if captured is not None:
                         logger.info(
@@ -6940,7 +7511,11 @@ class BrowserSolver:
                     # Cap the passthrough wait at the overall deadline so
                     # a near-deadline solve can't overshoot the caller's
                     # request timeout.
-                    passthrough_deadline = min(overall_deadline, time.monotonic() + 5)
+                    begun = time.monotonic()
+                    passthrough_deadline = min(overall_deadline, begun + 5)
+                    # The replay would ask for a document still coming in once
+                    # more, so that has half the time there is left.
+                    arrival_deadline = (begun + overall_deadline) / 2
                     while time.monotonic() < passthrough_deadline:
                         if size_guard["exceeded"]:
                             raise ResponseTooLarge(
@@ -6952,15 +7527,33 @@ class BrowserSolver:
                             # The page's navigation is on its way, and reading
                             # the DOM now would wait for it (_MainNavigation).
                             # Once this window ends, the replay asks the server.
-                            idle(1)
+                            if not _idled(1):
+                                break
                             continue
-                        try:
-                            html = self._bounded_page_content(
-                                page,
-                                max_size,
+                        if navigation.arriving is not None:
+                            passthrough_deadline = max(
+                                passthrough_deadline,
+                                min(arrival_deadline, time.monotonic() + 5),
                             )
-                        except Exception:
-                            html = ""
+                            if not _idled(0.1):
+                                break
+                            continue
+                        # The page's address, read once for this poll.
+                        address = str(page.url)
+                        # What the server sent tells as much as the DOM, which
+                        # the page's scripts can make a hundred times as long
+                        # (14 MB at www.shoppersdrugmart.ca) and keep Chrome
+                        # from handing over.
+                        html = _served_page(main_documents, address)
+                        if html is None:
+                            try:
+                                html = self._bounded_page_content(
+                                    page,
+                                    answer_limit,
+                                )
+                            except Exception:
+                                html = ""
+                            address = str(page.url)
                         downloaded = _download_of(downloads, url)
                         if downloaded is not None:
                             # The navigation to the URL became a download: a
@@ -6978,8 +7571,6 @@ class BrowserSolver:
                             )
                             break
                         is_challenge = _is_passthrough_challenge_html(html)
-                        # The page's address, read once for this poll.
-                        address = str(page.url)
                         # Detect soft-block pages (e.g. F5 Shape
                         # redirects to siteclosed/invitation.html).
                         page_url = address.lower()
@@ -7135,12 +7726,15 @@ class BrowserSolver:
                                             body = None
                                             set_cookie = []
                                             used_network = False
-                                        elif network_verdict.value in (
-                                            challenge_type,
-                                            dispatch_type,
+                                        elif (
+                                            network_verdict.value
+                                            in (challenge_type, dispatch_type)
+                                            or {network_verdict.value, dispatch_type}
+                                            <= _STACKED_CHALLENGES
                                         ):
                                             # Still the challenge on screen.
-                                            idle(1)
+                                            if not _idled(1):
+                                                break
                                             continue
                                         # Otherwise the page carries a verdict
                                         # of its own (a login page's widget):
@@ -7202,7 +7796,8 @@ class BrowserSolver:
                                     _url_for_log(returned_url),
                                 )
                             break
-                        idle(1)
+                        if not _idled(1):
+                            break
 
                 if solved:
                     # The generic wait can finish on a quiet denial. Cookies
@@ -7229,20 +7824,33 @@ class BrowserSolver:
                         len(cookies),
                     )
                 elif captured is None:
-                    logger.warning(
-                        "Browser solve did not reach authoritative success "
-                        "(challenge_type=%s)",
-                        challenge_type or "unknown",
-                    )
+                    if dispatch_result is not False:
+                        # _log_unsolved has said it otherwise.
+                        logger.warning(
+                            "Browser solve did not reach authoritative success "
+                            "(challenge_type=%s)",
+                            challenge_type or "unknown",
+                        )
                     if report is not None:
                         # A TMD slider that was accepted but earned no x5sec
                         # got past the challenge: a browser read may still work.
+                        # So did a browser that Cloudflare let through to the
+                        # URL, though nothing it got can be handed back.
+                        let_through = (
+                            challenge_absent
+                            and report.get("at_url")
+                            and main_documents
+                            and main_documents[-1][1] not in (403, 429, 503)
+                        )
                         report["outcome"] = (
-                            "cleared" if widget_solved else "refused"
+                            "cleared" if widget_solved or let_through else "refused"
                         )
                     return None
 
                 extras = getattr(page, "_kasada_result", None)
+                if report is not None and challenge_type == "generic_js":
+                    # Its wait ends on any page that goes quiet.
+                    report["welcome"] = _shows_a_page(page, main_documents)
 
                 return SolveResult(
                     cookies=cookies,
@@ -7278,11 +7886,7 @@ class BrowserSolver:
                             cancel()
                         except Exception:
                             pass
-                if context:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
+                self._end_context(context)
                 unbind_page()
         finally:
             self._lock.release()
@@ -7299,6 +7903,7 @@ class BrowserSolver:
         *,
         challenge_budget: float | None = None,
         cookies: list[dict] | None = None,
+        report: dict | None = None,
     ) -> SolveResult | None:
         """Navigate ``url`` and return the settled document as a passthrough.
 
@@ -7331,10 +7936,18 @@ class BrowserSolver:
 
         ``cookies``: Playwright ``add_cookies`` entries the fresh context
         starts with, as for :meth:`solve`.
+
+        ``report``: a dict the render fills in, for what a ``None`` result says
+        about the visitor in ``cookies``: ``"navigated"`` as for :meth:`solve`,
+        and ``"welcome"``, whether the site last answered it with a page.
         """
 
+        if report is not None:
+            report["navigated"] = False
         if threading.get_ident() == self._worker_ident:
-            return self._render_on_worker(url, timeout, max_size, cookies=cookies)
+            return self._render_on_worker(
+                url, timeout, max_size, cookies=cookies, report=report
+            )
         if self._worker_lost("render"):
             return None
         if not _valid_browser_url(url):
@@ -7353,6 +7966,7 @@ class BrowserSolver:
             _deadline=budget["deadline"],
             _budget=budget,
             cookies=cookies,
+            report=report,
         )
         while True:
             # The worker moves the deadline when it lands on a slow challenge.
@@ -7371,7 +7985,7 @@ class BrowserSolver:
             "Browser render timed out after %.1fs",
             time.monotonic() - start,
         )
-        return None
+        return budget.get("refused")
 
     def _render_on_worker(
         self,
@@ -7382,18 +7996,94 @@ class BrowserSolver:
         _deadline: float | None = None,
         _budget: dict | None = None,
         cookies: list[dict] | None = None,
-        _webgl: bool = True,
+        report: dict | None = None,
     ) -> SolveResult | None:
-        """Render ``url`` on the dedicated worker and capture the DOM."""
+        """Render, starting over in a fresh context when a refusal asks for it,
+        and once in a new Chrome when that went away in the middle, all on one
+        deadline.
+
+        See _render_once for the arguments.
+        """
+        if timeout is None:
+            timeout = self._solve_timeout
+        deadline = _deadline if _deadline is not None else time.monotonic() + timeout
+        report = {} if report is None else report
+        refused = None
+        webgl = True
+        used = 0
+        replaced = False
+        while True:
+            start = None
+            try:
+                result = self._render_once(
+                    url,
+                    timeout,
+                    max_size,
+                    deadline=deadline,
+                    budget=_budget,
+                    cookies=cookies,
+                    report=report,
+                    webgl=webgl,
+                    used=used,
+                )
+                if result is not None:
+                    return result
+            except _RenderStartsOver as asked:
+                start = asked
+            if self._browser_interrupted:
+                # The caller is gone, or its time is up.
+                return refused
+            if _budget is not None:
+                deadline = _budget["deadline"]
+            if start is not None:
+                # The next context's answers are another visitor's.
+                report["welcome"] = False
+                report = {}
+                refused = start.refused or refused
+                if _budget is not None:
+                    _budget["refused"] = refused
+                used += 1
+                webgl = webgl and start.webgl
+                cookies = _for_a_fresh_context(cookies)
+            if self._lost_browser():
+                # It says nothing of the site, nor of the visitor in it.
+                report["navigated"] = False
+                report.pop("welcome", None)
+                if replaced or not self._goes_on_in_a_new_chrome("render", deadline):
+                    return refused
+                replaced = True
+            elif start is not None:
+                logger.info(
+                    "Render was refused in this browser context; rendering again "
+                    "in a fresh one"
+                )
+            else:
+                return refused
+
+    def _render_once(
+        self,
+        url: str,
+        timeout: float,
+        max_size: int | None,
+        *,
+        deadline: float,
+        budget: dict | None,
+        cookies: list[dict] | None,
+        report: dict,
+        webgl: bool,
+        used: int,
+    ) -> SolveResult | None:
+        """Render ``url`` in one browser context and capture the DOM.
+
+        ``budget`` is what render() shares with its worker, and ``used`` how
+        often this render has started over. Raises _RenderStartsOver when it
+        has to.
+        """
 
         if not _valid_browser_url(url):
             logger.warning("Refusing invalid browser navigation target")
             return None
-        if timeout is None:
-            timeout = self._solve_timeout
-        overall_deadline = (
-            _deadline if _deadline is not None else time.monotonic() + timeout
-        )
+        overall_deadline = deadline
         timeout = min(timeout, overall_deadline - time.monotonic())
         if timeout <= 0:
             logger.debug("No render budget left")
@@ -7411,9 +8101,14 @@ class BrowserSolver:
             if time.monotonic() >= overall_deadline:
                 logger.debug("Render budget exhausted waiting for lock")
                 return None
+            comes_back_with = _visitor_cookies(cookies)
+            if "datadome" in comes_back_with:
+                self._note_no_swiftshader(url)
             try:
-                self._ensure_browser(overall_deadline, webgl=_webgl)
-                self._probe_screenxy_patch()
+                self._start_browser(
+                    overall_deadline,
+                    webgl=webgl and not self._refuses_swiftshader(url),
+                )
             except Exception as exc:
                 logger.warning("Failed to launch browser (%s)", type(exc).__name__)
                 return None
@@ -7421,7 +8116,8 @@ class BrowserSolver:
             context = None
             try:
                 context = self._create_context(cookies=cookies)
-                page = context.new_page()
+                page = self._new_tab(context)
+                page._wafer_comes_back = "_abck" in comes_back_with
                 self._setup_headless_patches(page, challenge_type=None)
                 _track_challenged_fetches(page, max_size)
                 size_guard = self._install_navigation_size_limit(page, max_size)
@@ -7435,15 +8131,16 @@ class BrowserSolver:
                 # The main-frame navigation the page has asked for and the
                 # server not yet answered: the DOM is never read under one.
                 _MainNavigation(page)
-                # Track main-frame document responses so the status and headers
-                # returned describe the SAME document as the captured DOM. A
-                # page that client-side redirects after load (location.href)
-                # replaces the document, and reporting the first navigation's
-                # status against the destination's body would be a lie. A
-                # history.pushState route change issues no document response,
-                # so the last recorded one stays correct there too.
-                document_responses = []
-                # The same documents as (url, status, response), the shape the
+                # Track the main-frame document on screen so the status and
+                # headers returned describe the SAME document as the captured
+                # DOM. A page that client-side redirects after load
+                # (location.href) replaces the document, and reporting the
+                # first navigation's status against the destination's body
+                # would be a lie. A history.pushState route change issues no
+                # document response, so the one before it stays correct there
+                # too.
+                shown = _ShownDocument(page)
+                # Every one answered as (url, status, response), the shape the
                 # per-WAF handlers read when one solves in place.
                 handler_documents: list[tuple[str, int, object]] = []
 
@@ -7456,21 +8153,32 @@ class BrowserSolver:
                             return
                     except Exception:
                         return
-                    document_responses.append(response)
+                    shown.answered(response)
                     try:
+                        status = int(response.status)
                         handler_documents.append(
-                            (str(response.url), int(response.status), response)
+                            (str(response.url), status, response)
                         )
                     except Exception:
                         return
+                    report["welcome"] = _is_welcome(None, status)
                     _log_main_document(response)
 
                 page.on("response", _record_document)
                 # What the page downloaded: a navigation Chrome saved instead
                 # of showing, which leaves the page as it was.
                 downloads: list[str] = []
-                page.on("download", lambda download: downloads.append(download.url))
+
+                def _record_download(download) -> None:
+                    downloads.append(download.url)
+                    answer = shown.saved()
+                    if answer is not None:
+                        # Asked for by another URL, if redirected to the file.
+                        downloads.append(_navigated_url(answer, download.url))
+
+                page.on("download", _record_download)
                 navigation_response = None
+                report["navigated"] = True
                 try:
                     navigation_response = page.goto(
                         url,
@@ -7486,7 +8194,12 @@ class BrowserSolver:
                 if size_guard["exceeded"]:
                     raise ResponseTooLarge(url, int(size_guard["size"]), max_size)
 
-                self._wait_for_hydration(page, overall_deadline)
+                # Akamai's denial never changes by itself.
+                if (
+                    _standing_challenge(page, handler_documents)
+                    is not ChallengeType.AKAMAI_DENIED
+                ):
+                    self._wait_for_hydration(page, overall_deadline)
                 if size_guard["exceeded"]:
                     raise ResponseTooLarge(url, int(size_guard["size"]), max_size)
 
@@ -7518,12 +8231,13 @@ class BrowserSolver:
                 # is a no-op when the classifier finds nothing.
                 solved_challenge = False
                 in_place = ""
+                # The document html was read from. The page can have gone on to
+                # a newer one since, answered 200 with no time left to read it.
+                read_from = None
                 # Amazon's error page to a visitor with no session: visit the
                 # homepage in this same context, then ask for the URL again.
                 homepage = amazon_session_url(
-                    _response_status(
-                        _current_document(document_responses, navigation_response)
-                    ),
+                    _response_status(shown.response(navigation_response)),
                     url,
                     html,
                 )
@@ -7541,13 +8255,9 @@ class BrowserSolver:
                             homepage,
                             self._bounded_page_content(page, max_size),
                             overall_deadline,
-                            _response_status(
-                                _current_document(document_responses, home_response)
-                            ),
+                            _response_status(shown.response(home_response)),
                             documents=handler_documents,
-                            response=_current_document(
-                                document_responses, home_response
-                            ),
+                            response=shown.response(home_response),
                         )
                         navigation_response = page.goto(
                             url,
@@ -7574,14 +8284,13 @@ class BrowserSolver:
                     # /sorry/, which answered 429: classified at the goto()
                     # status, its reCAPTCHA was not a challenge, and render
                     # handed it back unsolved (2026-10-06).
-                    current_document = _current_document(
-                        document_responses, navigation_response
-                    )
-                    nav_status = _response_status(current_document)
+                    read_from = shown.response(navigation_response)
+                    nav_status = _response_status(read_from)
+
                     def extend_for(challenge_value: str) -> float:
                         nonlocal overall_deadline
                         overall_deadline = _extend_render_budget(
-                            _budget, challenge_value, overall_deadline
+                            budget, challenge_value, overall_deadline
                         )
                         return overall_deadline
 
@@ -7593,7 +8302,8 @@ class BrowserSolver:
                         nav_status,
                         extend=extend_for,
                         documents=handler_documents,
-                        response=current_document,
+                        response=read_from,
+                        used=used,
                     )
                     if solved:
                         solved_challenge = True
@@ -7613,9 +8323,7 @@ class BrowserSolver:
                             page,
                             url,
                             max_size,
-                            lambda: _current_document(
-                                document_responses, navigation_response
-                            ),
+                            lambda: shown.response(navigation_response),
                             settle_deadline,
                         )
                         if size_guard["exceeded"]:
@@ -7624,6 +8332,7 @@ class BrowserSolver:
                             )
                         if in_place:
                             html = in_place
+                            read_from = shown.response(navigation_response)
                             logger.info(
                                 "Render kept the page the solve left in place"
                             )
@@ -7675,11 +8384,8 @@ class BrowserSolver:
                             )
                             if candidate:
                                 html = candidate
-                                nav_status = _response_status(
-                                    _current_document(
-                                        document_responses, navigation_response
-                                    )
-                                )
+                                read_from = shown.response(navigation_response)
+                                nav_status = _response_status(read_from)
                                 if (
                                     detect_challenge(
                                         nav_status,
@@ -7690,6 +8396,14 @@ class BrowserSolver:
                                     is None
                                 ):
                                     break
+                            elif _page_gone(self, page):
+                                break
+                            else:
+                                # Its script can have grown the page past the
+                                # cap, and then it is never read.
+                                size = _dom_over(page, max_size)
+                                if size is not None:
+                                    raise ResponseTooLarge(url, size, max_size)
                             downloaded = _download_of(downloads, url)
                             if downloaded is not None:
                                 # The navigation to the URL became a download
@@ -7720,13 +8434,10 @@ class BrowserSolver:
                             "Render cleared a Cloudflare challenge while the "
                             "page settled"
                         )
-                # The document currently in the page, which is the one the DOM
-                # above was serialized from. Falls back to the goto() response
-                # when the listener recorded nothing (a cached or synthetic
-                # document that produced no response event).
-                final_response = _current_document(
-                    document_responses, navigation_response
-                )
+                # The document the DOM above was serialized from, or with none
+                # read the one currently in the page.
+                newest = shown.response(navigation_response)
+                final_response = newest if read_from is None else read_from
                 status = _response_status(final_response)
                 # The page's address, as its own script left it: what the
                 # DOM's links resolve against and Chrome's next Referer. A
@@ -7735,10 +8446,13 @@ class BrowserSolver:
                 # script put the requested URL back (www.bjs.com's
                 # ?recToken=, 2026-12-10).
                 page_url = str(page.url) or url
+                if final_response is not newest:
+                    page_url = str(final_response.url)
                 browser_hops, another_page = _render_redirects(
                     handler_documents, final_response, url
                 )
-                if urlsplit(page_url).scheme == "chrome-error":
+                shown_scheme = urlsplit(page_url).scheme
+                if shown_scheme in ("chrome-error", "about"):
                     # Chrome's own error page, never the site's document. Render
                     # returned it as a 200 page at chrome-error://chromewebdata/
                     # (or, under a small cap, as too large) when the navigation
@@ -7746,19 +8460,27 @@ class BrowserSolver:
                     # So is an HTTP error's own page that went on to another
                     # URL which failed: Chrome shows its page in place of an
                     # HTTP error only when that had no body.
+                    # Or the blank page the context began with: a URL Chrome
+                    # downloads came back as that page, a 200 (loopback,
+                    # 2026-12-25).
                     if (
                         final_response is None
-                        or status < 400
+                        or (status < 400 and status not in (204, 205))
                         or _served_a_body(final_response)
                     ):
                         logger.warning(
-                            "Render got no document for %s (browser error page)",
+                            "Render got no document for %s (%s)",
                             _url_for_log(url),
+                            "the browser downloaded it"
+                            if downloads
+                            else "browser error page"
+                            if shown_scheme == "chrome-error"
+                            else "the page is still blank",
                         )
                         return None
                     # Chrome shows the same page for an HTTP error with an
-                    # empty body: the site answered, with that status and
-                    # nothing to render.
+                    # empty body, and none for a 204: the site answered, with
+                    # that status and nothing to render.
                     served_headers, served_cookies = _response_headers(
                         final_response
                     )
@@ -7778,24 +8500,13 @@ class BrowserSolver:
                         browser_version=self._browser_version,
                         challenge_absent=not solved_challenge,
                     )
-                if not html and max_size is not None:
-                    # _bounded_page_content returns "" for both an absent
-                    # document and one over the cap. Ask which it was, so a DOM
-                    # that hydrates past the budget raises the same error as an
-                    # oversize transfer instead of looking like a failed render.
-                    try:
-                        rendered_length = _quiet_read(page, _DOCUMENT_LENGTH)
-                    except Exception:
-                        rendered_length = 0
-                    if (
-                        isinstance(rendered_length, (int, float))
-                        and rendered_length > max_size
-                    ):
-                        raise ResponseTooLarge(
-                            page_url,
-                            int(rendered_length),
-                            max_size,
-                        )
+                # _bounded_page_content returns "" for both an absent document
+                # and one over the cap. Ask which it was, so a DOM that hydrates
+                # past the budget raises the same error as an oversize transfer
+                # instead of looking like a failed render.
+                size = None if html else _dom_over(page, max_size)
+                if size is not None:
+                    raise ResponseTooLarge(page_url, size, max_size)
 
                 # A non-HTML resource has no DOM worth serializing: Chrome
                 # displays JSON, plain text, XML and images inside a generated
@@ -7820,6 +8531,19 @@ class BrowserSolver:
                         raw_body = final_response.body()
                     except Exception:
                         logger.debug("Could not read non-HTML render body")
+                    if (
+                        served_type in ("application/pdf", "text/pdf")
+                        and isinstance(raw_body, bytes)
+                        and b"%PDF" not in raw_body[:1024]
+                    ):
+                        # Chrome's viewer page in place of the file, whose own
+                        # bytes only the viewer gets.
+                        logger.warning(
+                            "Render got no document for %s (a PDF, shown in "
+                            "Chrome's viewer)",
+                            _url_for_log(url),
+                        )
+                        return None
                     if isinstance(raw_body, bytes) and raw_body:
                         if max_size is not None and len(raw_body) > max_size:
                             raise ResponseTooLarge(
@@ -7895,34 +8619,71 @@ class BrowserSolver:
                 )
             except ResponseTooLarge:
                 raise
-            except _RelaunchWithoutWebGL:
-                logger.info(
-                    "Render met DataDome on SwiftShader; rendering again "
-                    "without WebGL"
-                )
+            except _RenderStartsOver as start:
+                if handler_documents:
+                    headers, set_cookie = _rendered_headers(read_from)
+                    start.refused = SolveResult(
+                        cookies=[],
+                        user_agent=self._browser_ua or "",
+                        extras=None,
+                        response=CapturedResponse(
+                            url=url if read_from is None else str(read_from.url),
+                            status=nav_status,
+                            headers=headers,
+                            body=html.encode("utf-8"),
+                            set_cookie=set_cookie,
+                        ),
+                        browser_version=self._browser_version,
+                        challenge_absent=True,
+                    )
+                raise
             except Exception as exc:
                 logger.warning("Browser render failed (%s)", type(exc).__name__)
                 return None
             finally:
-                if context:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
+                self._end_context(context)
                 unbind_page()
         finally:
             self._lock.release()
-        # Only _RelaunchWithoutWebGL falls through to here: the launch is what
-        # DataDome refused, so the navigation starts over in a new browser.
-        return self._render_on_worker(
-            url,
-            timeout,
-            max_size,
-            _deadline=overall_deadline,
-            _budget=_budget,
-            cookies=cookies,
-            _webgl=False,
+
+    def _on_swiftshader(self) -> bool:
+        """Whether the running browser draws WebGL with SwiftShader."""
+        return (
+            self._browser_webgl
+            and self._linux_gpu is False
+            and sys.platform.startswith("linux")
         )
+
+    def _note_no_swiftshader(self, url: str) -> None:
+        """Remember that *url*'s site has a protection that refuses
+        SwiftShader (_NO_SWIFTSHADER_CHALLENGES)."""
+        site = registrable_domain(urlsplit(url).hostname or "")
+        self._no_swiftshader_sites.add(site)
+
+    def _refuses_swiftshader(self, url: str) -> bool:
+        site = registrable_domain(urlsplit(url).hostname or "")
+        return site in self._no_swiftshader_sites
+
+    def _landed_on_akamai(self, challenge_type, page, documents: list | None) -> bool:
+        """Whether a solve sent for another challenge shows one of Akamai's.
+
+        Mouser's edge puts Akamai's behavioral page or its denial in front of
+        DataDome's interstitial, or behind it, and gives the browser its own
+        answer. Any other site's Akamai page stays with the generic wait.
+        """
+        stages = {
+            "datadome": (ChallengeType.AKAMAI, ChallengeType.AKAMAI_DENIED),
+            "generic_js": (ChallengeType.AKAMAI_DENIED,),
+        }.get(challenge_type)
+        landed = _standing_challenge(page, documents) if stages else None
+        if landed is None or landed not in stages:
+            return False
+        logger.info(
+            "Browser landed on %s instead of %s; working on that",
+            landed.value,
+            challenge_type,
+        )
+        return True
 
     def _solve_challenge_in_place(
         self,
@@ -7934,6 +8695,7 @@ class BrowserSolver:
         extend=None,
         documents: list | None = None,
         response=None,
+        used: int | None = None,
     ) -> bool:
         """Run the per-WAF handler on the interstitial a render landed on.
 
@@ -7945,10 +8707,13 @@ class BrowserSolver:
         *documents* is the render's live list of main-frame
         ``(url, status, response)``, handed to the handler as the solve path
         hands it its own. *response* is the one the DOM came from; its
-        headers take part in the classification at its real status.
+        headers take part in the classification at its real status. *used* is
+        how often the render has started over; without it the handler may not
+        ask for that. Raises _RenderStartsOver when the render has to.
         """
 
         from wafer._challenge import detect_challenge
+        from wafer.browser._akamai import _FRESH_CONTEXT_SECONDS
 
         if time.monotonic() >= deadline:
             return False
@@ -7974,17 +8739,22 @@ class BrowserSolver:
             and _is_passthrough_challenge_html(html)
         ):
             challenge = detect_challenge(403, headers, html, url=url)
-        # render() already has the settled document and its real response.
-        # Preserve an explicit refusal for the session's caller.
-        if challenge is None or challenge is ChallengeType.AKAMAI_DENIED:
-            return False
-        if (
-            challenge is ChallengeType.DATADOME
-            and self._browser_webgl
-            and self._linux_gpu is False
-            and sys.platform.startswith("linux")
+        if _may_come_as_a_new_visitor(page, deadline) and not _is_welcome(
+            challenge, status, html
         ):
-            raise _RelaunchWithoutWebGL
+            raise _RenderStartsOver(webgl=True)
+        if challenge is None:
+            return False
+        if challenge.value in _NO_SWIFTSHADER_CHALLENGES:
+            self._note_no_swiftshader(url)
+            if self._on_swiftshader():
+                if deadline - time.monotonic() >= _FRESH_CONTEXT_SECONDS:
+                    raise _RenderStartsOver
+                if challenge is not ChallengeType.KASADA:
+                    return False
+                # Some sites' Kasada takes SwiftShader (www.hyatt.com).
+        if is_akamai_check_page(html):
+            page._wafer_check_page = response
         logger.info(
             "Render landed on a %s challenge; solving in place",
             challenge.value,
@@ -7993,6 +8763,12 @@ class BrowserSolver:
             deadline = extend(challenge.value)
         generic = challenge.value == "generic_js"
         before = _page_snapshot(page) if generic else None
+        # Cloudflare's second try is a solve's only.
+        page._wafer_may_restart = (
+            used is not None
+            and challenge is not ChallengeType.CLOUDFLARE
+            and _may_start_over(challenge.value, used)
+        )
         try:
             solved = self._dispatch_challenge(
                 page,
@@ -8002,12 +8778,21 @@ class BrowserSolver:
                 documents=documents,
             )
         except Exception as exc:
+            if self._lost_browser():
+                raise
             logger.warning(
                 "Render challenge solve failed (challenge_type=%s error=%s)",
                 challenge.value,
                 type(exc).__name__,
             )
             return False
+        if getattr(page, "_wafer_restart", False) is True:
+            raise _RenderStartsOver
+        if self._lost_browser():
+            # The challenge read before is no answer of the site's to return.
+            raise RuntimeError("Chrome went away")
+        if solved is False and _may_come_as_a_new_visitor(page, deadline):
+            raise _RenderStartsOver(webgl=challenge is ChallengeType.AKAMAI)
         # The generic wait reports success on any page that goes quiet. When
         # nothing moved, the same document and the same cookies, nothing was
         # earned, and re-navigating and polling it through the post-solve
@@ -8052,6 +8837,11 @@ class BrowserSolver:
         previous = -1
         stable = 0
         while stable < _RENDER_STABLE_POLLS and time.monotonic() < settle_deadline:
+            if _navigation_pending(page):
+                # The read would wait for it, past the deadline.
+                if not _sleep_before_deadline(settle_deadline, _RENDER_POLL_INTERVAL):
+                    return
+                continue
             try:
                 length = _quiet_read(page, _DOCUMENT_LENGTH)
             except Exception:
@@ -8137,13 +8927,8 @@ class BrowserSolver:
         """
 
         for _ in range(_RENDER_REREADS):
-            if max_size is not None:
-                try:
-                    length = _quiet_read(page, _DOCUMENT_LENGTH)
-                except Exception:
-                    length = None
-                if isinstance(length, (int, float)) and length > max_size:
-                    return ""
+            if _dom_over(page, max_size) is not None:
+                return ""
             if not _sleep_before_deadline(deadline, _RENDER_POLL_INTERVAL):
                 return ""
             try:
@@ -8174,6 +8959,7 @@ class BrowserSolver:
         overall_deadline: float,
         max_size: int | None,
         size_guard: dict,
+        restart: dict | None = None,
     ) -> "SolveResult | None":
         """Make a Kasada-signed API call from the *embedder* page.
 
@@ -8206,6 +8992,8 @@ class BrowserSolver:
         remaining_ms = int((overall_deadline - time.monotonic()) * 1000)
         if remaining_ms <= 0:
             return None
+        if restart is not None:
+            restart["sent"] = replay.get("method") != "GET"
         res = kasada_api_replay(page, url, replay, remaining_ms, max_size)
         if res is None:
             return None
@@ -8271,10 +9059,22 @@ class BrowserSolver:
             from wafer.browser._akamai import wait_for_akamai
 
             return wait_for_akamai(self, page, timeout_ms, documents=documents)
+        elif challenge_type == "akamai_denied":
+            from wafer.browser._akamai import wait_for_akamai_denial
+
+            return wait_for_akamai_denial(
+                self, page, timeout_ms, documents=documents
+            )
         elif challenge_type == "datadome":
+            from wafer.browser._akamai import wait_for_akamai_denial
             from wafer.browser._datadome import wait_for_datadome
 
-            return wait_for_datadome(self, page, timeout_ms)
+            deadline = time.monotonic() + timeout_ms / 1000
+            solved = wait_for_datadome(self, page, timeout_ms)
+            if solved and self._landed_on_akamai(challenge_type, page, documents):
+                left_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                return wait_for_akamai_denial(self, page, left_ms, documents=documents)
+            return solved
         elif challenge_type == "perimeterx":
             from wafer.browser._perimeterx import (
                 solve_perimeterx,
@@ -8304,7 +9104,7 @@ class BrowserSolver:
         elif challenge_type == "imperva":
             from wafer.browser._imperva import wait_for_imperva
 
-            return wait_for_imperva(self, page, timeout_ms)
+            return wait_for_imperva(self, page, timeout_ms, documents=documents)
         elif challenge_type == "geetest":
             from wafer.browser._drag import solve_drag
 
@@ -8413,32 +9213,29 @@ class BrowserSolver:
         except Exception:
             return False
 
-    def _clear_challenged_fetch(
-        self, page, target: str, documents: list, deadline: float
-    ) -> bool:
-        """Earn clearance for a gate page's challenged request, then reload it.
+    def _clear_in_a_tab(
+        self,
+        page,
+        target: str,
+        answers: list[tuple[str, int, object]],
+        deadline: float,
+        max_size: int | None,
+    ) -> bool | None:
+        """What Cloudflare's handler says of *target*, opened in a second tab
+        beside *page* (see wait_for_cloudflare). The tab's main-frame
+        documents go into *answers*, as ``(url, status, response)``; its note
+        for the log and its wish for a fresh context are left on *page*, where
+        the solve looks."""
+        from wafer.browser._cloudflare import clearance_values, wait_for_cloudflare
 
-        *target* is opened in a second tab, so a challenge that does not clear
-        leaves the gate and its documents as they were. *documents* is the
-        live list of the gate page's main-frame ``(url, status, response)``.
-        True once the reloaded page is answered 2xx.
-        """
-        from wafer.browser._cloudflare import wait_for_cloudflare
-
-        logger.info(
-            "A request this page makes is Cloudflare-challenged; clearing it at %s",
-            urlparse(target).path[:80],
-        )
-        tab = page.context.new_page()
+        held = clearance_values(page.context)
+        tab = self._new_tab(page.context)
         try:
             self._setup_headless_patches(tab)
             # An oversize answer here is only cut off, not raised: nothing in
             # this tab is returned, so it says nothing about the size of the
             # caller's page, and the clearance may already be earned.
-            self._install_navigation_size_limit(
-                tab, getattr(page, "_wafer_max_size", None)
-            )
-            answers: list[tuple[str, int, object]] = []
+            self._install_navigation_size_limit(tab, max_size)
 
             def record(response) -> None:
                 try:
@@ -8452,24 +9249,78 @@ class BrowserSolver:
                     return
 
             tab.on("response", record)
+            tab._wafer_may_restart = getattr(page, "_wafer_may_restart", False)
+            tab._wafer_held_clearances = held
             try:
+                # The handler goes by the answer's headers. An API's body can
+                # take long, and nothing here reads it.
                 tab.goto(
                     target,
-                    wait_until="domcontentloaded",
+                    wait_until="commit",
                     timeout=_navigation_budget_ms(deadline),
                 )
             except Exception as exc:
                 logger.debug("Challenged address: %s", type(exc).__name__)
             self._verify_headless_patches(tab)
-            cleared = wait_for_cloudflare(
+            return wait_for_cloudflare(
                 self,
                 tab,
                 max(1, int((deadline - time.monotonic()) * 1000)),
                 documents=answers,
             )
         finally:
+            page._wafer_solve_note = getattr(tab, "_wafer_solve_note", None)
+            page._wafer_restart = getattr(tab, "_wafer_restart", False)
             bind_page(page)
             tab.close()
+
+    def _clear_at_the_url(
+        self,
+        page,
+        url: str,
+        verdict: bool | None,
+        documents: list,
+        deadline: float,
+        max_size: int | None,
+    ) -> tuple[bool | None, bool]:
+        """*verdict* of a Cloudflare solve sent to another page than the
+        challenged *url* (``solve_origin``), or the one reached at *url* itself
+        when that page showed no challenge to pass, and whether *url* answered
+        there. *documents*, the page's, then get *url*'s as well."""
+        from wafer.browser._cloudflare import met_no_challenge
+
+        if (
+            not met_no_challenge(documents)
+            or deadline - time.monotonic() < _GATE_CLEARANCE_MIN_SECONDS
+        ):
+            return verdict, False
+        logger.info(
+            "%s shows no Cloudflare challenge; clearing the one at %s",
+            _url_for_log(documents[-1][0]),
+            _url_for_log(url),
+        )
+        answers: list[tuple[str, int, object]] = []
+        cleared = self._clear_in_a_tab(page, url, answers, deadline, max_size)
+        documents.extend(answers)
+        return verdict if cleared is None else cleared, bool(answers)
+
+    def _clear_challenged_fetch(
+        self, page, target: str, documents: list, deadline: float
+    ) -> bool:
+        """Earn clearance for a gate page's challenged request, then reload it.
+
+        *target* is opened in a second tab, so a challenge that does not clear
+        leaves the gate and its documents as they were. *documents* is the
+        live list of the gate page's main-frame ``(url, status, response)``.
+        True once the reloaded page is answered 2xx.
+        """
+        logger.info(
+            "A request this page makes is Cloudflare-challenged; clearing it at %s",
+            urlparse(target).path[:80],
+        )
+        cleared = self._clear_in_a_tab(
+            page, target, [], deadline, getattr(page, "_wafer_max_size", None)
+        )
         if cleared is not True:
             # Out of time is no verdict from the site (see solve()'s report).
             page._wafer_gate_out_of_time = time.monotonic() >= deadline
@@ -8574,6 +9425,32 @@ class BrowserSolver:
         *,
         _deadline: float | None = None,
     ) -> InterceptResult | None:
+        """Capture iframe traffic, once more in a new Chrome when that went away
+        in the middle, on one deadline.
+
+        See _intercept_iframe_once for the arguments.
+        """
+        if timeout is None:
+            timeout = self._solve_timeout
+        deadline = _deadline if _deadline is not None else time.monotonic() + timeout
+        asked = (embedder_url, target_domain, timeout)
+        result = self._intercept_iframe_once(*asked, _deadline=deadline)
+        if (
+            result is None
+            and self._lost_browser()
+            and self._goes_on_in_a_new_chrome("iframe intercept", deadline)
+        ):
+            result = self._intercept_iframe_once(*asked, _deadline=deadline)
+        return result
+
+    def _intercept_iframe_once(
+        self,
+        embedder_url: str,
+        target_domain: str,
+        timeout: float,
+        *,
+        _deadline: float,
+    ) -> InterceptResult | None:
         """Navigate to an embedder page and capture iframe traffic.
 
         Loads ``embedder_url`` in a real browser, waits for iframes to
@@ -8585,7 +9462,7 @@ class BrowserSolver:
             target_domain: Domain to capture traffic from. Matches any
                 subdomain (e.g., "marinetraffic.com" matches
                 "www.marinetraffic.com").
-            timeout: Max seconds to wait. Defaults to ``solve_timeout``.
+            timeout: Max seconds to wait, within ``_deadline``.
 
         Returns:
             InterceptResult with cookies and captured responses, or
@@ -8594,11 +9471,7 @@ class BrowserSolver:
         if not _valid_browser_url(embedder_url):
             logger.warning("Refusing invalid iframe embedder navigation target")
             return None
-        if timeout is None:
-            timeout = self._solve_timeout
-        overall_deadline = (
-            _deadline if _deadline is not None else time.monotonic() + timeout
-        )
+        overall_deadline = _deadline
         timeout = min(timeout, overall_deadline - time.monotonic())
         if timeout <= 0:
             return None
@@ -8614,8 +9487,7 @@ class BrowserSolver:
             return None
         try:
             try:
-                self._ensure_browser(overall_deadline, webgl=True)
-                self._probe_screenxy_patch()
+                self._start_browser(overall_deadline, webgl=True)
             except Exception as exc:
                 logger.warning(
                     "Failed to launch browser for iframe intercept (%s)",
@@ -8626,7 +9498,7 @@ class BrowserSolver:
             context = None
             try:
                 context = self._create_context()
-                page = context.new_page()
+                page = self._new_tab(context)
                 self._setup_headless_patches(page)
 
                 if self._browser_ua is None:
@@ -8754,11 +9626,7 @@ class BrowserSolver:
                 )
                 return None
             finally:
-                if context:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
+                self._end_context(context)
                 unbind_page()
         finally:
             self._lock.release()
@@ -8871,6 +9739,7 @@ class BrowserSolver:
         *,
         challenge_budget: float | None = None,
         cookies: list[dict] | None = None,
+        report: dict | None = None,
     ) -> "SolveResult | None":
         """Async wrapper around :meth:`render` - identical args and result.
 
@@ -8878,6 +9747,8 @@ class BrowserSolver:
         the render drives Playwright's blocking API, so awaiting it directly
         would stall the event loop.
         """
+        if report is not None:
+            report["navigated"] = False
         if self._worker_lost("render"):
             return None
         render_timeout = self._solve_timeout if timeout is None else timeout
@@ -8903,6 +9774,7 @@ class BrowserSolver:
                     _deadline=deadline,
                     _budget=budget,
                     cookies=cookies,
+                    report=report,
                 )
             from wafer._base import _callable_accepts_keyword
 
@@ -8914,6 +9786,11 @@ class BrowserSolver:
                 extra["max_size"] = max_size
             if cookies and _callable_accepts_keyword(render_callable, "cookies"):
                 extra["cookies"] = cookies
+            if report is not None:
+                if _callable_accepts_keyword(render_callable, "report"):
+                    extra["report"] = report
+                else:
+                    report.clear()
             return render_callable(url, render_timeout, **extra)
 
         future = self._submit_on_worker(invoke_render)
@@ -8953,7 +9830,7 @@ class BrowserSolver:
                 time.monotonic() - start,
                 not cancelled and not future.done(),
             )
-            return None
+            return budget.get("refused")
 
     async def aintercept_iframe(
         self,

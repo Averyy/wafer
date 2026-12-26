@@ -29,8 +29,12 @@ from wafer._bytes import as_text, is_binary
 from wafer._cookies import (
     CookieCache,
     _default_cookie_path,
+    akamai_visitor,
+    browser_cookie_matches_host,
+    browser_visitors,
     cookie_entry,
     extract_domain,
+    is_akamai_cookie,
     is_edge_cookie,
     is_waf_cookie,
     registrable_domain,
@@ -205,10 +209,21 @@ _REDIRECT_CREDENTIAL_KWARGS = (
     "bearer_auth",
     "basic_auth",
     "cookies",
-    # wreq re-applies query= on every hop it is passed to; an api_key there
-    # must not ride to another host either.
-    "query",
 )
+# What a page load asks with by itself, or that asks for nothing else. With any
+# other header of the caller's on a request (an API key, a login), the page a
+# browser gets at the URL answers another one (_page_load_sends). "cookie" is
+# here although the browser goes without them: a request's own cookies replace
+# the jar's, so its retry goes without the clearance, and the browser's page is
+# the only one it can get.
+_PAGE_LOAD_HEADERS = frozenset({
+    "accept", "accept-charset", "accept-encoding", "accept-language", "alt-used",
+    "cache-control", "connection", "content-type", "cookie", "device-memory",
+    "dnt", "downlink", "dpr", "ect", "host", "if-modified-since",
+    "if-none-match", "origin", "pragma", "priority", "referer", "rtt",
+    "save-data", "te", "upgrade-insecure-requests", "user-agent",
+    "viewport-width", "x-client-data",
+})
 # Headers that carry credentials. The session's own are kept off the wreq
 # client (it can only add headers per request, never remove one), so a
 # redirect that leaves their host can leave them out.
@@ -756,6 +771,11 @@ def _check_origin_param(name: str, value: str | None, *, page: bool) -> None:
         )
 
 
+# How often a session looks whether another one is done with the browser that
+# both want for one site (CookieCache.claim).
+_CLAIM_POLL_SECONDS = 0.1
+
+
 def _browser_solve_timeout(remaining: float) -> float:
     """Reserve part of a request deadline for cookie replay after solving.
 
@@ -1025,6 +1045,30 @@ def _callable_accepts_keyword(callable_obj, keyword: str) -> bool:
     return any(
         item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
     )
+
+
+def _render_takes_report(solver) -> bool:
+    """Whether a render can say what became of the visitor it came back as.
+
+    A wrapper that hands any keyword on counts, unlike for a solve
+    (``_callable_names_keyword``): it hands on ``cookies=``, with which alone
+    *report* is passed. Both entry points have to, as an ``arender`` may hand
+    its keywords to a ``render`` that predates this one. What such a wrapper
+    hands them to may still turn it down (``_turned_down_report``).
+    """
+    entries = [getattr(solver, name, None) for name in ("render", "arender")]
+    return all(
+        _callable_accepts_keyword(entry, "report") for entry in entries if entry
+    )
+
+
+def _turned_down_report(exc: TypeError, render_kwargs: dict) -> bool:
+    """Whether *exc* is a render that knows no ``report=``, which then leaves
+    *render_kwargs* for another call."""
+    if "report" not in render_kwargs or "'report'" not in str(exc):
+        return False
+    del render_kwargs["report"]
+    return True
 
 
 def _solver_takes_cookies(solver, entry, sync_name: str) -> bool:
@@ -2296,6 +2340,15 @@ class BaseSession:
         self._caller_cookies: dict[
             tuple[str, str, str], tuple[bool, str | None]
         ] = {}
+        # The Akamai visitor a browser was let through as on each registrable
+        # domain (akamai_visitor), and when, in this session or in one it
+        # shares cache_dir with, for the next to come back as
+        # (_browser_seed_cookies), until one is refused
+        # (_forget_akamai_visitor).
+        self._akamai_visitors: dict[str, tuple[str, float]] = {}
+        # Registrable domain -> when a browser last gave this jar its cookies
+        # (_note_browser_solve).
+        self._browser_cookies_at: dict[str, float] = {}
         # High-entropy Client Hints each origin asked for with Accept-CH.
         self._accept_ch: dict[str, frozenset[str]] = {}
 
@@ -5618,6 +5671,10 @@ class BaseSession:
         cookies are earned on ``www`` and stored in the canonical
         ``reddit.com`` namespace. Clear every Reddit namespace together so a
         rebuilt client never rehydrates cookies earned by the old fingerprint.
+
+        Not those of a visitor that a browser was let through as when this
+        session is another one, or has left it (``_leave_akamai_visitor``):
+        they are for the other sessions on ``cache_dir``.
         """
         if self._cookie_cache is None:
             return
@@ -5635,8 +5692,14 @@ class BaseSession:
                     "Failed to enumerate Reddit cookie cache",
                     exc_info=True,
                 )
+        def of_another(saved: list[dict]) -> bool:
+            return any(
+                self._akamai_visitors.get(site, ("", 0.0))[0] != visitor
+                for site, (visitor, _) in browser_visitors(saved).items()
+            )
+
         for cached in domains:
-            self._cookie_cache.clear(cached)
+            self._cookie_cache.clear(cached, keep=of_another)
 
     @staticmethod
     def _apply_params(url: str, params: dict[str, str] | None) -> str:
@@ -5653,8 +5716,8 @@ class BaseSession:
     @staticmethod
     def _url_with_query(url: str, query) -> str:
         """*url* with wreq's ``query=`` applied (it replaces the URL's own
-        query), for the transports that are not wreq. Written as wreq writes
-        it (``wafer._body``); an empty one leaves the URL's own, as wreq does."""
+        query), written as wreq writes it (``wafer._body``); an empty one
+        leaves the URL's own, as wreq does."""
         if query is None:
             return url
         from wafer._body import encode_params
@@ -6823,20 +6886,23 @@ class BaseSession:
     def _browser_outcome(log: list, url: str) -> str | None:
         """How the request's latest browser attempt for *url* ended, as
         ``ChallengeDetected.browser_outcome`` reports it. An attempt that ran
-        on another page (``solve_origin``, an embedder, the caller's page) is
-        ``"other_page"`` unless it reached no verdict at all (``"failed"``).
+        on another page (``solve_origin``, an embedder, the caller's page) and
+        was not answered at *url* as well (``at_url``) is ``"other_page"``
+        unless it reached no verdict at all (``"failed"``).
         """
+        attempt = BaseSession._latest_browser_attempt(log, url)
+        result = attempt.get("result")
+        if result == "failed":
+            return "failed"
+        if not (attempt.get("on_url", True) or attempt.get("at_url")):
+            return "other_page"
+        return result if result in _BROWSER_OUTCOMES else None
+
+    @staticmethod
+    def _latest_browser_attempt(log: list, url: str) -> dict:
+        """The request's latest browser attempt for *url*, {} with none."""
         key = _attempt_url_key(url)
-        for attempt in reversed(log):
-            if attempt.get("url") != key:
-                continue
-            result = attempt.get("result")
-            if result == "failed":
-                return "failed"
-            if not attempt.get("on_url", True):
-                return "other_page"
-            return result if result in _BROWSER_OUTCOMES else None
-        return None
+        return next((a for a in reversed(log) if a.get("url") == key), {})
 
     def _challenge_outcome(
         self, response, url: str, log: list, *, blocked: bool = False
@@ -6852,6 +6918,7 @@ class BaseSession:
         from wafer._errors import ChallengeDetected, RequestBlocked
 
         response.browser_outcome = self._browser_outcome(log, url)
+        self._warn_of_a_refused_solve(response, url, log)
         if self.max_rotations == 0:
             return response
         raise (RequestBlocked if blocked else ChallengeDetected)(
@@ -6860,6 +6927,58 @@ class BaseSession:
             response.status_code,
             response=response,
             browser_outcome=response.browser_outcome,
+        )
+
+    def _note_browser_solve(
+        self, url: str, attempt: dict | None, report: dict, cookies: list
+    ) -> None:
+        """Record in *attempt* when a browser solve of *url* worked, how old
+        the browser cookies its *cookies* replace in the jar are, and what the
+        solver's *report* says of the challenge."""
+        site = registrable_domain(extract_domain(url) or "")
+        now = time.monotonic()
+        earlier = self._browser_cookies_at.get(site)
+        if cookies:
+            self._browser_cookies_at[site] = now
+        if attempt is not None:
+            attempt["solved_at"] = now
+            attempt["unchallenged"] = report.get("unchallenged") is True
+            if cookies and earlier is not None:
+                attempt["replaced_age"] = now - earlier
+
+    @staticmethod
+    def _warn_of_a_refused_solve(response, url: str, log: list) -> None:
+        """Say that a browser solve worked and the site challenged the retry
+        all the same. A solve that failed has logged its own warning; this one
+        left nothing above INFO, and under ``max_rotations=0`` no error
+        either (www.digikey.com, 2026-12-24). A browser that met no challenge
+        passed none: the site then challenges this client and not Chrome. A
+        solve for the site a redirect came from says nothing of this one."""
+
+        def site(address: str) -> str:
+            return registrable_domain(extract_domain(address) or "")
+
+        solves = [
+            a
+            for a in log
+            if not a.get("render_fallback") and site(a.get("url", "")) == site(url)
+        ]
+        if not solves or "solved_at" not in solves[-1]:
+            return
+        solve = solves[-1]
+        replaced = solve.get("replaced_age")
+        logger.warning(
+            "Challenged again at %s %.1fs after a browser solve%s%s "
+            "(challenge_type=%s status=%s browser_outcome=%s)",
+            url_for_log(url),
+            time.monotonic() - solve["solved_at"],
+            " that met no challenge" if solve.get("unchallenged") else "",
+            ""
+            if replaced is None
+            else f", which replaced browser cookies {replaced:.0f}s old",
+            response.challenge_type,
+            response.status_code,
+            response.browser_outcome,
         )
 
     def _render_after_cleared_allowed(
@@ -6873,8 +6992,10 @@ class BaseSession:
         solve can hand back only cookies (the page under 1 KB, a redirect to
         another site or one the request would not follow, a slow load), and
         a render reads the page a browser shows there. Only for a plain GET,
-        which a navigation reproduces, once per request, and not for Reddit
-        or Brave, whose browser paths are their own. Nor in a request that
+        which a navigation reproduces (``_page_load_sends``), once per
+        request, and not for Reddit or Brave, whose browser paths are their
+        own, nor for a request solved on another page (``solve_origin``: an
+        API's, which a page load rarely asks for). Nor in a request that
         has had a browser attempt at eBay's captcha, whichever challenge is
         at hand now: render() solves whatever challenge its page lands on,
         so a browser sent back to the captcha would solve it a second time,
@@ -6895,7 +7016,12 @@ class BaseSession:
         body, _ = self._extract_native_body(kwargs)
         if body:
             return False
-        return self._browser_outcome(log, url) == "cleared"
+        attempt = self._latest_browser_attempt(log, url)
+        return (
+            attempt.get("result") == "cleared"
+            and attempt.get("on_url", True)
+            and attempt.get("page_load", True)
+        )
 
     def _render_landing_allowed(
         self,
@@ -7018,6 +7144,19 @@ class BaseSession:
             merged[str(name).lower()] = (str(name), str(value))
         return dict(merged.values())
 
+    @staticmethod
+    def _page_load_sends(headers: dict[str, str]) -> bool:
+        """Whether a request with the caller's *headers* asks for what a
+        browser that opens its URL does. The page the browser gets is no
+        answer to one with an API key or a login: that API's 401, or the page
+        of a visitor who is not logged in."""
+        return all(
+            not value
+            or name.lower() in _PAGE_LOAD_HEADERS
+            or name.lower().startswith("sec-")
+            for name, value in headers.items()
+        )
+
     def _browser_replay(
         self,
         method,
@@ -7032,22 +7171,30 @@ class BaseSession:
         with its form/json/body - as a fetch from the origin page, so the
         caller gets the real response directly. ``headers`` are the caller's
         per-request headers, sent with its session ``headers=`` (see
-        ``_caller_headers``): a Kasada API reads its parameters from them
-        (costco.com's ``client_id``, ``locale``), so its signed replay sends
-        them; the Imperva replay does not. ``body_b64`` is the exact body
-        bytes, which the signed replay sends; ``body`` is its text for the
-        Imperva replay.
+        ``_caller_headers``) and the ``Authorization`` of its ``auth=``,
+        ``bearer_auth=`` or ``basic_auth=``: a Kasada API reads its parameters
+        from them (costco.com's ``client_id``, ``locale``), so its signed
+        replay sends them; the Imperva replay does not. ``body_b64`` is the
+        exact body bytes, which the signed replay sends; ``body`` is its text
+        for the Imperva replay.
 
         ``body_unavailable`` marks a request whose body cannot be remade: a
         ``multipart=`` body is wreq's own object, which cannot be read back,
         so an in-page replay would send the request without its upload and
         could hand back the API's answer to an empty one; a stream ``body=``
         (an iterator) was used up sending it. ``redirects_left`` is what the
-        request may still follow after *redirects_followed*.
+        request may still follow after *redirects_followed*. ``page_load``
+        says a browser opening the URL makes the same request
+        (``_page_load_sends``), which a GET with a body is not either.
         """
         import base64
 
         body, content_type = self._extract_native_body(kwargs)
+        callers = self._caller_headers(
+            {**_credential_kwarg_headers(kwargs), **(headers or {})},
+            drop_credentials,
+        )
+        with_body = bool(body) or kwargs.get("multipart") is not None
         streamed = body is not None and not isinstance(body, bytes)
         if streamed:
             body = None
@@ -7057,7 +7204,9 @@ class BaseSession:
             "body_b64": base64.b64encode(body).decode("ascii") if body else None,
             "content_type": content_type,
             "body_unavailable": kwargs.get("multipart") is not None or streamed,
-            "headers": self._caller_headers(headers, drop_credentials),
+            "headers": callers,
+            "page_load": self._page_load_sends(callers)
+            and not (with_body and str(method).upper() == "GET"),
             "follow_redirects": bool(self.follow_redirects),
             "max_redirects": self.max_redirects,
             "redirects_left": max(0, self.max_redirects - redirects_followed),
@@ -7424,7 +7573,212 @@ class BaseSession:
         while len(self._caller_cookies) > _MAX_CALLER_COOKIES:
             self._caller_cookies.pop(next(iter(self._caller_cookies)), None)
 
-    def _browser_seed_cookies(self, *urls: str | None) -> list[dict]:
+    def _adopt_akamai_visitor(
+        self, cookies: list[dict], url: str, *, let_through_at: float
+    ) -> None:
+        """Go on as the Akamai visitor a browser solve of *url* came back as.
+
+        Akamai's cookies name one visitor together, and the solve's *cookies*
+        replace the jar's only name by name, so what *url* would still be sent
+        of another visitor's leaves the jar first. The next browser comes back
+        as this one too if it was let through (*let_through_at* is not 0).
+        """
+        for cookie in cookies:
+            if cookie.get("name") == "_abck":
+                site = registrable_domain(cookie["domain"].lstrip(".").lower())
+                self._akamai_visitors.pop(site, None)
+                if let_through_at:
+                    self._akamai_visitors[site] = (
+                        akamai_visitor(str(cookie.get("value"))),
+                        let_through_at,
+                    )
+                break
+        else:
+            return
+        host = extract_domain(url) or ""
+        try:
+            held = self._client.cookie_jar.get_all()
+        except Exception:
+            logger.debug("Cookie jar read failed", exc_info=True)
+            return
+        for cookie in held:
+            # The jar names a Domain cookie's domain only, and without its dot.
+            domain = (cookie.domain or "").lstrip(".")
+            if is_akamai_cookie(cookie.name or "") and (
+                not domain or browser_cookie_matches_host("." + domain, host)
+            ):
+                self._drop_jar_cookie(cookie.name, url, domain, cookie.path)
+
+    def _forget_akamai_visitor(self, seeded: list[dict]) -> None:
+        """Let no browser come back as the visitor in *seeded* again, one that
+        did having got no page: kept, it was refused in every later render and
+        every session on the same ``cache_dir``."""
+        for cookie in seeded:
+            if cookie["name"] != "_abck":
+                continue
+            site = registrable_domain(cookie["domain"].lstrip("."))
+            visitor = akamai_visitor(cookie["value"])
+            if self._akamai_visitors.get(site, ("", 0.0))[0] == visitor:
+                self._akamai_visitors.pop(site, None)
+            if self._cookie_cache is not None:
+                try:
+                    self._cookie_cache.forget_browser_visitor(site, visitor)
+                except Exception:
+                    logger.debug("Failed to forget a cached visitor", exc_info=True)
+
+    def _leave_akamai_visitor(self, url: str) -> None:
+        """Go on at *url* as somebody new: the visitor this session came as is
+        asked for a proof that no browser gave here. ``cache_dir`` keeps it for
+        the other sessions, and this one no longer loads it (``_has_left``)."""
+        site = registrable_domain(extract_domain(url) or "")
+        _, let_through_at = self._akamai_visitors.get(site, ("", 0.0))
+        self._akamai_visitors[site] = ("", let_through_at)
+
+    def _has_left(self, cookies: list[dict]) -> bool:
+        """Whether saved *cookies* are those of a visitor this session has left
+        (``_leave_akamai_visitor``), and not a later pass."""
+        return any(
+            let_through_at <= self._akamai_visitors[site][1]
+            for site, (_, let_through_at) in browser_visitors(cookies).items()
+            if self._akamai_visitors.get(site, (None, 0.0))[0] == ""
+        )
+
+    def _drop_left_visitor(self, url: str) -> None:
+        """Take the visitor this session has left out of ``cache_dir`` too, as
+        the site answered *url* to somebody new: with that one, every new
+        session would be asked for its proof first."""
+        site = registrable_domain(extract_domain(url) or "")
+        if self._akamai_visitors.get(site, (None, 0.0))[0] != "":
+            return
+        if self._cookie_cache is not None:
+            try:
+                for domain in self._cookie_cache.list_domains():
+                    if registrable_domain(domain) == site:
+                        self._cookie_cache.clear(
+                            domain, keep=lambda saved: not self._has_left(saved)
+                        )
+            except Exception:
+                logger.debug("Failed to drop a cached visitor", exc_info=True)
+        self._akamai_visitors.pop(site, None)
+
+    def _shares_akamai_pass(self, challenge, url: str) -> bool:
+        """Whether a browser solve of *challenge* earns a pass that every session
+        on this ``cache_dir`` can use: Akamai's, or DataDome's behind Akamai."""
+        from wafer._challenge import ChallengeType
+
+        if self._cookie_cache is None or self._client is None:
+            return False
+        if challenge is not ChallengeType.DATADOME:
+            return challenge in (ChallengeType.AKAMAI, ChallengeType.AKAMAI_DENIED)
+        site = registrable_domain(extract_domain(url) or "")
+        try:
+            return any(
+                cookie.name == "_abck"
+                and registrable_domain((cookie.domain or "").lstrip(".")) == site
+                for cookie in self._client.cookie_jar.get_all()
+            )
+        except Exception:
+            logger.debug("Cookie jar read failed", exc_info=True)
+            return False
+
+    def _later_pass(self, challenge, url: str) -> list[dict]:
+        """The cookies ``cache_dir`` holds of a visitor that Akamai has let a
+        browser of another session through as since this one got its own, for a
+        session that meets *challenge* to go on with (``_take_over_pass``). Two
+        sessions would be two visitors otherwise, each to be judged, and each
+        with a browser visit of its own."""
+        if not self._shares_akamai_pass(challenge, url):
+            return []
+        site = registrable_domain(extract_domain(url) or "")
+        visitor, own = self._akamai_visitors.get(site, ("", 0.0))
+        if not visitor and self._browser_solver is not None:
+            # Left in an earlier request, for want of a browser then.
+            own = 0.0
+        try:
+            return self._cookie_cache.later_pass(site, own)
+        except Exception:
+            logger.debug("Failed to look for a later pass", exc_info=True)
+            return []
+
+    def _pass_is_no_use_twice(self, saved: list[dict], since: float) -> bool:
+        """Whether a request sent at *since* that goes on with the *saved* pass
+        takes no other after it: a browser earned this one in the meantime, so
+        a site that refuses it over HTTP refuses the next one too. An older one
+        may just have run out."""
+        return any(at >= since for _, at in browser_visitors(saved).values())
+
+    def _take_over_pass(self, saved: list[dict], url: str) -> None:
+        """Go on as the visitor whose *saved* cookies these are, as a new
+        session on the same ``cache_dir`` would: one that rotation had taken to
+        another browser family leaves it."""
+        logger.info(
+            "Going on as the visitor another session was let through as (%s)",
+            url_for_log(url),
+        )
+        on_safari = self._earning_identity() is not None
+        if on_safari:
+            self._switch_to_chrome()
+        if self._fingerprint is not None and (
+            on_safari
+            or emulation_family(self._fingerprint.current) != self._emulation_family
+        ):
+            self._fingerprint.reset()
+            self._align_preflight_browser_identity()
+            self._sync_headers_to_fingerprint()
+            self._rebuild_client(keep_cookies=True)
+        for site, (visitor, let_through_at) in browser_visitors(saved).items():
+            self._adopt_akamai_visitor(
+                [{"name": "_abck", "domain": site, "value": visitor}],
+                url,
+                let_through_at=let_through_at,
+            )
+        for entry in saved:
+            try:
+                self._drop_jar_cookie(
+                    entry["name"], url, entry.get("domain"), entry.get("path")
+                )
+                self._record_cookie_scope(entry["raw"], entry["url"])
+                self._client.cookie_jar.add(entry["raw"], entry["url"])
+            except Exception as exc:
+                logger.debug(
+                    "Failed to take over cookie %s (%s)",
+                    entry.get("name", "?"),
+                    type(exc).__name__,
+                )
+
+    def _is_asked_for_proof(self, challenge, body: str | None, url: str) -> bool:
+        """Whether *body* is Akamai's check page, sent to the visitor it had let
+        a browser through as. It lets that visitor go on once a browser has run
+        the page as it."""
+        from wafer._challenge import ChallengeType, is_akamai_check_page
+
+        return (
+            challenge is ChallengeType.AKAMAI
+            and is_akamai_check_page(body)
+            and any(c["name"] == "_abck" for c in self._browser_seed_cookies(url))
+        )
+
+    def _proof_ends_the_request(
+        self,
+        log: list,
+        challenge,
+        url: str,
+        method,
+        kwargs: dict,
+        deadline: float,
+        start_time: float,
+    ) -> bool:
+        """Whether a request stops at the check page that still asks for its
+        visitor's proof (``_is_asked_for_proof``) after its browser's turn: the
+        browser had what time there was, or it got past the page and can read
+        it too (``_render_after_cleared``). Otherwise it goes on as somebody new
+        (``_leave_akamai_visitor``), whom some sites let in over HTTP;
+        homedepot.com and shoppersdrugmart.ca do not (docs/ref-akamai.md)."""
+        return deadline - time.monotonic() < 0.2 * (
+            deadline - start_time
+        ) or self._render_after_cleared_allowed(log, challenge, url, method, kwargs)
+
+    def _browser_seed_cookies(self, *urls: str | None, challenge=None) -> list[dict]:
         """The caller's cookies to seed a browser context navigating ``urls``.
 
         Every render and solve runs in a fresh context, so without this the
@@ -7440,10 +7794,26 @@ class BaseSession:
         never seeded, even the caller's (``is_waf_cookie``). Returns
         Playwright ``add_cookies`` entries; Domain cookies carry a leading
         dot, host-only cookies their exact host. Never raises.
+
+        The exception is a visitor Akamai let through in a browser before,
+        while the jar's cookies are still that visitor's: a browser without
+        them is a new one, which Akamai judges again and may refuse
+        (mouser.com). One that comes back as it (*challenge* None: a render, a
+        prime, a solve of the check page that asks for that visitor's proof)
+        gets them, and DataDome's where that stands behind Akamai. Any other
+        solve gets Akamai's alone, and only for a *challenge* of DataDome's:
+        the one it is for has just turned down the cookies that go with it.
         """
 
+        from wafer._challenge import ChallengeType
+
         caller_cookies = self._caller_cookies
-        if not caller_cookies:
+        visitors = (
+            self._akamai_visitors
+            if challenge in (None, ChallengeType.DATADOME)
+            else {}
+        )
+        if not caller_cookies and not visitors:
             return []
         registrables = set()
         for target in urls:
@@ -7465,6 +7835,16 @@ class BaseSession:
         except Exception:
             logger.debug("Cookie jar read failed for browser seeding", exc_info=True)
             return []
+        akamai_sites = set()
+        for cookie in cookies if visitors else ():
+            site = registrable_domain((cookie.domain or "").lstrip(".").lower())
+            if (
+                cookie.name == "_abck"
+                and site in visitors
+                and visitors[site][0]
+                and visitors[site][0] == akamai_visitor(cookie.value or "")
+            ):
+                akamai_sites.add(site)
         host_only_hosts: dict[tuple[str, str], list[str]] = {}
         for (name, domain, path), (host_only, _none) in caller_cookies.items():
             if host_only:
@@ -7481,7 +7861,14 @@ class BaseSession:
                 value = cookie.value
                 path = cookie.path or "/"
                 stored = (cookie.domain or "").lstrip(".").lower().rstrip(".")
-                if stored:
+                of_visitor = registrable_domain(stored) in akamai_sites and (
+                    is_akamai_cookie(name)
+                    or (challenge is None and name == "datadome")
+                )
+                if of_visitor:
+                    domain, browser_domain = stored, "." + stored
+                    record = (False, None)
+                elif stored:
                     # A Domain cookie: wreq reports the attribute's domain.
                     record = caller_cookies.get((name, stored, path))
                     if record is None or record[0]:
@@ -7506,7 +7893,7 @@ class BaseSession:
                     domain
                 ) not in registrables:
                     continue
-                if is_waf_cookie(name, domain):
+                if is_waf_cookie(name, domain) and not of_visitor:
                     logger.debug(
                         "Not seeding WAF cookie %s into the browser", name
                     )
@@ -7600,6 +7987,10 @@ class BaseSession:
         the site's answer and is kept, so it replaces the jar's copy as a
         transport Set-Cookie would. Chrome reports an unspecified SameSite as
         Lax.
+
+        Akamai's come back whole when anything was earned: they name one
+        visitor together, and another solve of the session's can have put its
+        own in the jar meanwhile.
         """
 
         cookies = list(cookies or [])
@@ -7629,7 +8020,13 @@ class BaseSession:
                 )
             )
 
-        return [cookie for cookie in cookies if not unchanged(cookie)]
+        if all(unchanged(cookie) for cookie in cookies):
+            return []
+        return [
+            cookie
+            for cookie in cookies
+            if not unchanged(cookie) or is_akamai_cookie(str(cookie.get("name")))
+        ]
 
     @staticmethod
     def _radware_fingerprint(entries: list[dict]) -> str:

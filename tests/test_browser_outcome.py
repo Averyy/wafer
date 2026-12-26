@@ -3,6 +3,7 @@ solve got past the challenge but the HTTP retry with what it earned was
 refused (case 2 of fetchaller's 2026-11-25 request)."""
 
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -19,6 +20,7 @@ from wafer.browser import SolveResult
 from wafer.browser._solver import CapturedResponse
 
 URL = "https://example.com/page"
+FIXTURES = Path(__file__).parent / "fixtures"
 PAGE_HTML = (
     "<html><head><title>Item</title></head><body>"
     + "The page the browser reached. " * 40
@@ -169,6 +171,68 @@ class TestOutcomeOnTheError:
         # A render of the URL is a different attempt; wafer does not make it.
         assert solver.render_calls == []
 
+    @pytest.mark.parametrize("sync", [True, False])
+    async def test_a_browser_that_went_on_to_the_url_speaks_for_it(self, sync):
+        # The other page showed no challenge, and the URL refused the browser.
+        make = make_sync_session if sync else make_async_session
+        session, _ = make(
+            [_cf()],
+            browser_solver=ReportingSolver(
+                [(None, {"navigated": True, "outcome": "refused", "at_url": True})]
+            ),
+            max_rotations=0,
+            use_cookie_jar=True,
+            solve_origin="https://example.com/",
+        )
+        resp = session.get(URL) if sync else await session.get(URL)
+        assert resp.browser_outcome == "refused"
+
+    @patch("time.sleep")
+    def test_a_solve_says_nothing_of_the_site_it_led_to(self, _sleep, caplog):
+        session, _ = make_sync_session(
+            [
+                _cf(),
+                MockResponse(302, {"location": "https://other.org/landing"}, ""),
+                MockResponse(
+                    403,
+                    {"content-type": "text/html", "server": "cloudflare"},
+                    (FIXTURES / "cloudflare_waf_block_1020.html").read_text(),
+                ),
+            ],
+            browser_solver=ReportingSolver([(_cleared(), {})]),
+            max_rotations=0,
+            use_cookie_jar=True,
+        )
+        with caplog.at_level("WARNING", logger="wafer"):
+            resp = session.get(URL)
+        assert resp.url == "https://other.org/landing"
+        assert resp.challenge_type == "cloudflare_block"
+        assert not [r for r in caplog.records if "Challenged again" in r.getMessage()]
+
+    @pytest.mark.parametrize("sync", [True, False])
+    async def test_a_solve_the_retry_was_refused_with_is_a_warning(self, sync, caplog):
+        make = make_sync_session if sync else make_async_session
+        session, _ = make(
+            [_cf()] * 2,
+            browser_solver=ReportingSolver([(_cleared(), {})] * 2),
+            max_rotations=0,
+            use_cookie_jar=True,
+            solve_origin="https://example.com/",
+        )
+        with (
+            patch("time.sleep"),
+            patch("asyncio.sleep"),
+            caplog.at_level("WARNING", logger="wafer"),
+        ):
+            for call in (session.browser_prime, session.get):
+                resp = call(URL) if sync else await call(URL)
+        assert resp.challenge_type == "cloudflare"
+        assert resp.browser_outcome == "other_page"
+        (warning,) = [record.getMessage() for record in caplog.records]
+        assert "example.com/page" in warning
+        assert "challenge_type=cloudflare" in warning
+        assert "which replaced browser cookies" in warning
+
     def test_defaults(self):
         assert ChallengeDetected("akamai", URL, 403).browser_outcome is None
         blocked = RequestBlocked("cloudflare_block", URL, 403)
@@ -280,6 +344,53 @@ class TestReadingThePageAfterARefusedRetry:
         assert session.get(URL).status_code == 200
         assert solver.render_calls == [URL]
 
+    @pytest.mark.parametrize("sync", [True, False])
+    @pytest.mark.parametrize(
+        ("solve", "options"),
+        [
+            (({"at_url": True}), {"solve_origin": "https://example.com/"}),
+            ({}, {"headers": {"X-Api-Key": "k"}}),
+            ({}, {"bearer_auth": "t"}),
+        ],
+        ids=["solve_origin", "api key", "login"],
+    )
+    async def test_not_for_a_request_a_page_load_does_not_make(
+        self, sync, solve, options
+    ):
+        # The API's 401 for a missing key, or its page for browsers, came back
+        # as the answer to a request that had the key (loopback, 2026-12-25).
+        options = dict(options)
+        session_options = {
+            k: options.pop(k) for k in ("solve_origin",) if k in options
+        }
+        solver = ReportingSolver([(_cleared(), solve)])
+        make = make_sync_session if sync else make_async_session
+        session, _ = make(
+            [_cf()] * 2,
+            browser_solver=solver,
+            max_rotations=0,
+            use_cookie_jar=True,
+            **session_options,
+        )
+        resp = session.get(URL, **options)
+        resp = resp if sync else await resp
+        assert resp.challenge_type == "cloudflare"
+        assert resp.browser_outcome == "cleared"
+        assert solver.render_calls == []
+
+    @pytest.mark.parametrize("sync", [True, False])
+    async def test_the_browser_is_asked_for_the_callers_query(self, sync):
+        # It got the URL without it, and that page came back.
+        solver = ReportingSolver([(_cleared(), {})], renders=[_rendered()])
+        make = make_sync_session if sync else make_async_session
+        session, _ = make(
+            [_cf()] * 2, browser_solver=solver, max_rotations=0, use_cookie_jar=True
+        )
+        resp = session.get(URL, query={"page": "2"})
+        assert (resp if sync else await resp).status_code == 200
+        assert solver.solve_kwargs[0]["url"] == URL + "?page=2"
+        assert solver.render_calls == [URL + "?page=2"]
+
     @patch("time.sleep")
     def test_once_per_request(self, _sleep):
         solver = ReportingSolver([(_cleared(), {})], renders=[None])
@@ -298,6 +409,34 @@ def _rendered_at(url, cookies=()):
 
 
 class TestTheBrowsersPageKeepsTheRequestsContract:
+    @pytest.mark.parametrize("sync", [True, False])
+    @pytest.mark.parametrize(
+        ("options", "solve_origin", "text"),
+        [
+            ({"headers": {"X-Api-Key": "k"}}, None, "[1]"),
+            ({"headers": {"X-Api-Key": "k"}}, URL, "[1]"),
+            ({"json": {"q": 1}}, None, "[1]"),
+            # Its own cookies replace the jar's: a retry has no clearance.
+            ({"cookies": {"lang": "fr"}}, None, PAGE_HTML),
+            ({"headers": {"X-Api-Key": "", "Accept-Charset": "a"}}, None, PAGE_HTML),
+        ],
+        ids=["key", "key-solve_origin", "body", "cookies", "no-key"],
+    )
+    async def test_the_solves_page_is_the_one_a_page_load_gets(
+        self, sync, options, solve_origin, text
+    ):
+        make = make_sync_session if sync else make_async_session
+        session, client = make(
+            [_cf(), MockResponse(200, {"content-type": "application/json"}, "[1]")],
+            browser_solver=ReportingSolver([(_rendered(), {})]),
+            max_rotations=0,
+            use_cookie_jar=True,
+            solve_origin=solve_origin,
+        )
+        resp = session.get(URL, **options)
+        assert (resp if sync else await resp).text == text
+        assert client.request_count == (2 if text == "[1]" else 1)
+
     @pytest.mark.parametrize(
         "landed",
         [

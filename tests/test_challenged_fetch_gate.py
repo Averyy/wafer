@@ -262,12 +262,13 @@ def _solver_with_page():
     page.url = GATE
     context.cookies.return_value = []
     listeners = []
-    page.on.side_effect = lambda event, handler: listeners.append(handler)
+    page.on.side_effect = lambda *listener: listeners.append(listener)
     seen = {}
 
     def during_the_solve(*args, **kwargs):
-        for handler in listeners:
-            handler(_response(ENDPOINT))
+        for event, handler in listeners:
+            if event == "response":
+                handler(_response(ENDPOINT))
         seen["target"] = _challenged_gate_request(page, [(GATE, 403, None)])
         seen["limit"] = page._wafer_max_size
         return False

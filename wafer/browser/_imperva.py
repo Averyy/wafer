@@ -267,7 +267,23 @@ def _snapshot_cookies(cookies):
     return snap
 
 
-def wait_for_imperva(solver, page, timeout_ms: int) -> bool:
+# How long the sensor on the site's own page has to earn its token.
+_SENSOR_SECONDS = 5.0
+
+
+def _is_the_sites(page, newest) -> bool:
+    """Whether *page*'s *newest* main document has come in and is no challenge.
+    Judged as it was sent: a check page's scripts can grow it past the size it
+    is known by. A file, which Chrome saves, has no text to read here."""
+    from wafer.browser._akamai import standing_challenge
+    from wafer.browser._solver import _document_arriving, _served_text
+
+    if _document_arriving(page):
+        return False
+    return standing_challenge([newest], _served_text(newest[2]) or "") is None
+
+
+def wait_for_imperva(solver, page, timeout_ms: int, documents=None) -> bool:
     """Wait for Imperva challenge to resolve.
 
     Polls for solve-signal cookies:
@@ -278,6 +294,11 @@ def wait_for_imperva(solver, page, timeout_ms: int) -> bool:
     Imperva may set ``reese84`` via Set-Cookie on the challenge
     response itself (before JS runs), so we track value *changes*
     rather than mere presence to avoid false-positive success.
+
+    A check can be over before the first look, its cookie already there, and
+    changes nothing after that. So the site's own answer ends the wait too
+    (*documents*: main-frame ``(url, status, response)`` of this solve), once
+    the token is there or its sensor has had the time to earn one.
     """
     state = solver._start_browse(
         page,
@@ -289,6 +310,7 @@ def wait_for_imperva(solver, page, timeout_ms: int) -> bool:
     # Capture initial cookie values (may already be set by the
     # challenge page's Set-Cookie header before JS executes)
     initial = _snapshot_cookies(page.context.cookies())
+    answer = None
 
     while time.monotonic() < deadline:
         cookies = page.context.cookies()
@@ -304,6 +326,16 @@ def wait_for_imperva(solver, page, timeout_ms: int) -> bool:
                 solver._replay_browse_chunk(page, state, 1)
                 return True
 
-        solver._replay_browse_chunk(page, state, 2)
+        newest = documents[-1] if documents else None
+        if newest is not answer:
+            # The check can also come after a page of the site's.
+            answer = newest if _is_the_sites(page, newest) else None
+            answered_at = time.monotonic()
+        if answer is not None and (
+            any(name in current for name in _SOLVE_COOKIES)
+            or time.monotonic() - answered_at >= _SENSOR_SECONDS
+        ):
+            return True
+        solver._replay_browse_chunk(page, state, 0.5)
 
     return False

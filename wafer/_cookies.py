@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -61,7 +62,9 @@ def cookie_domain_matches(cookie_domain: str, registrable: str) -> bool:
 # cookie's mere presence as a finished solve (cf_clearance, aws-waf-token,
 # _px3/_pxhd, reese84, the Brave tokens, Fastly's _fs_ch_cp_, Discourse's
 # __Host-cdck-clearance), so a seeded copy would fake one, or hand the browser
-# the very token the WAF just rejected.
+# the very token the WAF just rejected. The exception is a visitor a browser was
+# let through as before (browser_visitors): its Akamai cookies, and DataDome's
+# with them for a render.
 WAF_COOKIE_NAMES = frozenset(
     {
         # Discourse's hosting: the client challenge's clearance
@@ -115,10 +118,21 @@ _REDDIT_STATE_COOKIES = frozenset({"loid", "token_v2", "csv"})
 # What Akamai, and Radware beside it on eBay, set on a site's pages, and what
 # eBay sets for a right answer to its splash. By exact name: a cookie of the
 # site's own may begin like theirs ("bm_login").
-_EDGE_COOKIES = re.compile(
-    r"_abck|ak_bmsc|bm_(?:lso|mi|s|so|ss|sv|sz)|sbsd(?:_o)?|sec_cpt|__uzm[a-f]"
-    r"|chlgref"
+_AKAMAI_COOKIES = re.compile(
+    r"_abck|ak_bmsc|bm_(?:lso|mi|s|sc|so|ss|sv|sz)|sbsd(?:_o)?|sec_cpt"
 )
+_EDGE_COOKIES = re.compile(_AKAMAI_COOKIES.pattern + r"|__uzm[a-f]|chlgref")
+
+
+def is_akamai_cookie(name: str) -> bool:
+    """Whether *name* is a cookie Akamai knows a site's visitor by."""
+    return _AKAMAI_COOKIES.fullmatch(name) is not None
+
+
+def akamai_visitor(abck: str) -> str:
+    """The visitor an ``_abck`` value names: its start, the same through every
+    reissue and another for each cookie-less browser."""
+    return abck.split("~", 1)[0]
 
 
 def is_edge_cookie(name: str) -> bool:
@@ -265,6 +279,29 @@ def _cookie_identity(entry: dict) -> tuple[str, str, str]:
     return str(entry.get("name", "")), domain, path
 
 
+def _entry_visitor(entry: dict) -> str:
+    """The Akamai visitor a saved ``_abck`` names."""
+    raw = str(entry.get("raw", ""))
+    return akamai_visitor(raw.split(";", 1)[0].partition("=")[2])
+
+
+def browser_visitors(entries: list[dict]) -> dict[str, tuple[str, float]]:
+    """The Akamai visitor a browser was let through as, and when, by
+    registrable domain, from saved *entries*: the ``_abck`` with the browser's
+    latest mark (see :meth:`CookieCache.save`). A damaged entry names none."""
+    visitors = {}
+    for entry in entries:
+        let_through_at = _numeric_timestamp(entry, "browser")
+        if entry.get("name") == "_abck" and let_through_at > 0:
+            try:
+                site = registrable_domain(_cookie_identity(entry)[1])
+            except ValueError:
+                continue
+            if let_through_at > visitors.get(site, ("", 0.0))[1]:
+                visitors[site] = (_entry_visitor(entry), let_through_at)
+    return visitors
+
+
 def _numeric_timestamp(entry: dict, key: str) -> float:
     """Read a persisted timestamp without trusting cache-file JSON types."""
 
@@ -274,12 +311,28 @@ def _numeric_timestamp(entry: dict, key: str) -> float:
         return 0.0
 
 
+# (cache directory, site) -> its lock, held here only as long as a CookieCache
+# that has used it lives.
+_SITE_LOCKS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
+_SITE_LOCKS_LOCK = threading.Lock()
+
+# (cache directory, site, browser) -> the sessions that want that browser to
+# earn a pass there, in the order they came, each with the time it waits until
+# at most. The first is the one it works for (CookieCache.claim).
+_CLAIMS: dict[tuple[str, str, int], list[tuple[object, float]]] = {}
+# (cache directory, site) -> a request's list of the cookies its browser earned
+# and no answer has proven yet. It empties the list when it saves or drops them.
+_EARNED: dict[tuple[str, str], list] = {}
+_CLAIMS_LOCK = threading.Lock()
+
+
 class CookieCache:
     """JSON-file-per-domain cookie cache with TTL and LRU eviction.
 
     Each domain gets a JSON file: {cache_dir}/{domain}.json
-    Writes are atomic (temp file + rename) with per-domain threading
-    locks to prevent lost-update races on concurrent save().
+    Writes are atomic (temp file + rename), and every cache on a directory
+    takes the same threading lock for a site, to prevent lost-update races on
+    concurrent save(): one session's can clean another host's file.
     """
 
     def __init__(
@@ -291,8 +344,7 @@ class CookieCache:
         self._max_entries = max_entries
         self._sweep_counter = 0
         self._sweep_lock = threading.Lock()
-        self._domain_locks: dict[str, threading.Lock] = {}
-        self._lock_lock = threading.Lock()
+        self._site_locks: dict[str, threading.Lock] = {}
 
     def _domain_path(self, domain: str) -> Path:
         safe = (
@@ -352,14 +404,21 @@ class CookieCache:
         # Domains such as IPv6 literals contain ":" and aliases such as
         # "a/b" collide after _domain_path() sanitization; sharing the path
         # must also mean sharing the lock.
-        lock_key = self._domain_path(domain).name
-        with self._lock_lock:
-            if lock_key not in self._domain_locks:
-                self._domain_locks[lock_key] = threading.Lock()
-            return self._domain_locks[lock_key]
+        site = registrable_domain(self._domain_path(domain).stem)
+        with _SITE_LOCKS_LOCK:
+            if site not in self._site_locks:
+                self._site_locks[site] = _SITE_LOCKS.setdefault(
+                    (os.path.realpath(self._cache_dir), site), threading.Lock()
+                )
+            return self._site_locks[site]
 
     def save(self, domain: str, cookies: list[dict]) -> None:
-        """Save cookies with merge, TTL compaction, and LRU eviction."""
+        """Save cookies with merge, TTL compaction, and LRU eviction.
+
+        An entry of a visitor the site let a browser through as says when, in
+        ``"browser"``. An ``_abck`` keeps that when an HTTP answer reissues it,
+        as it names the same visitor (see :meth:`forget_browser_visitor`).
+        """
         if not cookies:
             return
 
@@ -376,6 +435,10 @@ class CookieCache:
             self._sweep_expired(now)
 
         with self._get_domain_lock(domain):
+            for c in cookies:
+                if c.get("name") == "_abck" and _numeric_timestamp(c, "expires") > now:
+                    self._keep_one_akamai_visitor(domain, _entry_visitor(c), cookies)
+                    break
             existing = self._load_raw(domain)
 
             by_identity: dict[tuple[str, str, str], dict] = {}
@@ -391,6 +454,15 @@ class CookieCache:
                 c.setdefault("last_used", now)
                 identity = _cookie_identity(c)
                 if identity[0]:
+                    held = by_identity.get(identity)
+                    if (
+                        identity[0] == "_abck"
+                        and held is not None
+                        and held.get("browser")
+                        and not c.get("browser")
+                        and _entry_visitor(held) == _entry_visitor(c)
+                    ):
+                        c["browser"] = held["browser"]
                     by_identity[identity] = c
 
             merged = list(by_identity.values())
@@ -427,9 +499,137 @@ class CookieCache:
                 "Cached %d cookies for %s", len(cookies), domain
             )
 
-    def clear(self, domain: str) -> None:
-        """Delete cookie cache for a domain."""
+    def forget_browser_visitor(self, site: str, visitor: str) -> None:
+        """No longer say that *site* lets a browser through as the Akamai
+        *visitor*. Its cookies stay: HTTP requests may still get through."""
+
+        def unmark(entries: list[dict]) -> bool:
+            marked = [
+                e
+                for e in entries
+                if e.get("name") == "_abck"
+                and e.get("browser")
+                and _entry_visitor(e) == visitor
+            ]
+            for e in marked:
+                e["browser"] = False
+            return bool(marked)
+
+        with _CLAIMS_LOCK:
+            for _, entries, _ in _EARNED.get(
+                (os.path.realpath(self._cache_dir), site), ()
+            ):
+                unmark(entries)
+        with self._get_domain_lock(site):
+            for domain in self.list_domains():
+                if registrable_domain(domain) != site:
+                    continue
+                saved = self._load_raw(domain)
+                if unmark(saved):
+                    self._write_atomic(domain, saved)
+
+    def later_pass(self, site: str, than: float) -> list[dict]:
+        """The Akamai and DataDome cookies of the visitor a browser was last
+        let through as at *site*, if that was after *than*: saved ones, or ones
+        a request here has yet to prove (:meth:`let_go`)."""
+        with _CLAIMS_LOCK:
+            earned = list(
+                _EARNED.get((os.path.realpath(self._cache_dir), site), ())
+            )
+        saved = [
+            entry
+            for domain in self.list_domains()
+            if registrable_domain(domain) == site
+            for entry in self.load(domain)
+        ]
+        newest = []
+        for entries in (saved, *(theirs for _, theirs, reg in earned if reg == site)):
+            _, let_through_at = browser_visitors(entries).get(site, ("", 0.0))
+            if let_through_at > than:
+                than, newest = let_through_at, entries
+        return [
+            entry
+            for entry in newest
+            if is_akamai_cookie(str(entry.get("name") or ""))
+            or entry.get("name") == "datadome"
+        ]
+
+    def claim(
+        self, site: str, browser: object, session: object, until: float
+    ) -> bool:
+        """Whether *session* may have *browser* earn a pass at *site* now: not
+        while another session on this directory does, as this one can go on
+        with that pass (:meth:`later_pass`), nor before one that has waited
+        longer. Its place lasts until :meth:`let_go`, and until *until*
+        (``time.monotonic()``) at most."""
+        key = (os.path.realpath(self._cache_dir), site, id(browser))
+        now = time.monotonic()
+        with _CLAIMS_LOCK:
+            line = [place for place in _CLAIMS.get(key, ()) if place[1] > now]
+            if not any(waiting is session for waiting, _ in line):
+                line.append((session, until))
+            _CLAIMS[key] = line
+            return line[0][0] is session
+
+    def let_go(
+        self, site: str, browser: object, session: object, earned: list
+    ) -> None:
+        """End *session*'s claim, or its wait for one, and let the others use
+        what its browser *earned* (as ``BaseSession._validated_browser_cookies``
+        holds it) at once: the request that proves it can take long to be
+        answered."""
+        folder = os.path.realpath(self._cache_dir)
+        key = (folder, site, id(browser))
+        with _CLAIMS_LOCK:
+            line = [place for place in _CLAIMS.pop(key, ()) if place[0] is not session]
+            if line:
+                _CLAIMS[key] = line
+            for settled in [k for k, held in _EARNED.items() if not held]:
+                del _EARNED[settled]
+            if earned:
+                _EARNED[folder, site] = earned
+
+    def _keep_one_akamai_visitor(
+        self, host: str, visitor: str, cookies: list[dict]
+    ) -> None:
+        """Drop the saved Akamai cookies *host* would be sent, unless they are
+        *visitor*'s, from the file of every host of its site. Akamai's cookies
+        name one visitor together, and a new session loads every file: it
+        would go on as two. When a browser has just earned *cookies*, what the
+        other hosts' files hold is an older copy, *visitor*'s too. So is
+        DataDome's cookie there, unless *cookies* bring none and no other
+        visitor is there. The caller holds the site's lock."""
+        new_pass = any(c.get("name") == "_abck" and c.get("browser") for c in cookies)
+        datadome = any(c.get("name") == "datadome" for c in cookies)
+        site = registrable_domain(host)
+        for domain in self.list_domains():
+            if registrable_domain(domain) != site:
+                continue
+            older = new_pass and domain != self._domain_path(host).stem
+            saved = self._load_raw(domain)
+            sent = [
+                e
+                for e in saved
+                if (
+                    is_akamai_cookie(str(e.get("name") or ""))
+                    or e.get("name") == "datadome"
+                )
+                and browser_cookie_matches_host("." + _cookie_identity(e)[1], host)
+            ]
+            visitors = {_entry_visitor(e) for e in sent if e["name"] == "_abck"}
+            if visitor in visitors and not older:
+                continue
+            if not older or (visitors <= {visitor} and not datadome):
+                sent = [e for e in sent if e["name"] != "datadome"]
+            if sent:
+                self._write_atomic(domain, [e for e in saved if e not in sent])
+
+    def clear(self, domain: str, *, keep=None) -> None:
+        """Delete cookie cache for a domain, unless its entries are some to
+        *keep* (a callable)."""
         with self._get_domain_lock(domain):
+            if keep is not None and keep(self._load_raw(domain)):
+                return
             path = self._domain_path(domain)
             try:
                 path.unlink(missing_ok=True)

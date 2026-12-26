@@ -4,8 +4,7 @@ Akamai answers a request it distrusts in several shapes. wafer detects each in
 `wafer/_challenge.py`. Its interstitials are `akamai`: one is answered inline
 over the transport, the rest go to the browser (`wafer/browser/_akamai.py`,
 `wait_for_akamai`). Mouser's explicit edge refusal is `akamai_denied`
-(`is_akamai_denial`); its one browser attempt is the generic wait, not
-`wait_for_akamai`.
+(`is_akamai_denial`), and `wait_for_akamai_denial` works on it in the browser.
 
 ## Status
 
@@ -14,7 +13,7 @@ over the transport, the rest go to the browser (`wafer/browser/_akamai.py`,
 | bm-verify interstitial: 200, about 2.2 KB, posts a token and a proof of work | www.amazon.co.uk | `is_akamai_interstitial` (body, any status; the arithmetic must be a running script's code) | **Inline**, no browser (`parse_akamai_interstitial`) |
 | Script refusal: small 403/429 "Error Page" that sets `bm_s`/`bm_so` and loads `/<random>?v=<uuid>` | www.ebay.ca, homedepot.com | Set-Cookie `bm_so`/`sbsd_o` on a 403/429 (header fast path) | Browser: one retried navigation after the script posts |
 | Behavioral challenge (`sec-if-cpt`, `behavioral-content`) | homedepot.com, chewy.com | The markers as element ids/classes in the page's tags (not text), with or without `_abck` | Browser |
-| Explicit 403 denial | www.mouser.com | AkamaiGHost, a nonempty `x-reference-error`, the English denial title, and no PerimeterX cookie or markup (its scripts' hosts or its `px-captcha` mount, not its copy; PerimeterX's block page has the same title) | A configured browser can return a subsequent real document. A persistent denial is reported to the caller. |
+| Explicit 403 denial | www.mouser.com | AkamaiGHost, a nonempty `x-reference-error`, the English denial title, and no PerimeterX cookie or markup (its scripts' hosts or its `px-captcha` mount, not its copy; PerimeterX's block page has the same title) | Browser: move the mouse until the page's sensor has reported, ask again once, then clear the DataDome or Akamai check behind it. Still denied, start over in a fresh context (four at most). A denial that stays is reported to the caller. |
 | Sensor global on a 403 without Akamai's cookies (`bazadebezolkohpepadr`) | no page recorded | The global in a script the page runs, not text | Browser |
 | Sensor challenge (`_abck` + `bmSz` / `sensor_data`) | various (no page recorded, see "Sensor challenge markers") | Set-Cookie + `bmSz`, `sensor_data` or `_BomA` in a script the page runs (its opening tag or its code; not text or another tag's attribute), on a non-200, 5xx included | Browser |
 | API refusal: 206 JSON, `Server: AkamaiGHost`, `data.GenericError` and `error` list | homedepot.com federation gateway | `is_akamai_api_refusal`, before accepting JSON | Browser on caller's page, then cookie replay; no rotations |
@@ -31,34 +30,337 @@ Akamai's sensor script. The Opera Mini and Dart identities get it on their
 first request. Sessions with those identities skip challenge detection, so
 for them it is not `akamai_denied`: Opera Mini returns the 403 at once, and
 Dart takes the ordinary 403 path, one more request per rotation up to
-`max_rotations`. A Chrome or Firefox identity gets it after
-about 40 requests. Before 2026-11-20 it read as `generic_js`. The browser's
-generic wait could still pass the next real page through, but a browser left
-on the 403 was reported as solved with the denial's cookies.
+`max_rotations`.
 
-Now `is_akamai_denial` makes it `akamai_denied`. With a browser, there is one
-solve: the generic wait, and a later 2xx page is passed through. A solve
-returns no result, so its cookies are not replayed, when its last main
-document is a 403 and either the solve was `akamai_denied` or that 403 is this
-denial page (any challenge type). After that, or with no browser, the session
-does not rotate. It raises `ChallengeDetected("akamai_denied")`, or returns the
-403 under `max_rotations=0`. `render()` does not solve the page in place; the
-session's `render()` raises `ChallengeDetected("akamai_denied")`.
+`is_akamai_denial` makes it `akamai_denied`. With a browser there is one solve
+(below). When it fails, or with no browser, the session does not rotate: it raises
+`ChallengeDetected("akamai_denied")`, or returns the 403 under `max_rotations=0`.
+`render()` runs the same handler in place. A solve whose last main document is a 403
+returns no result, so its cookies are never replayed, when it was for `akamai_denied`
+or that 403 is this page.
 
-Live, 2026-11-24, macOS, Chrome identity with a browser solver, product pages
-5 s apart:
-- The first request drew the behavioral page and was solved in the browser.
-  Requests 1-40 then answered 200 over plain HTTP in about 6 s each.
-- Request 41, at 269 s, got the denial. It was classified `akamai_denied`, and
-  the browser loaded the real product page and passed it through (192 KB,
-  4.6 s in the browser, 10.8 s for the request).
-- On 2026-11-20 the same denial read as `generic_js` took 59 s in the browser.
-  The wait is the same generic wait, so the difference is not this change's.
-- A browser that stays denied, seen in fetchaller's linux/amd64 image (Chrome for
-  Testing 158) the same day: its first, cold request got the denial outright.
-  The browser's main document stayed a 403, so the solve returned no result
-  and the request raised in 5.8 s, with no rotation.
-- The no-browser path has not been seen live; `tests/test_browser.py` covers it.
+Three pages come up in any order on Mouser, and the browser gets its own answer, which
+need not be the session's:
+
+| Page | What it is | What moves it |
+|---|---|---|
+| Check page | Akamai's behavioral page: 200, 2.7 KB, `sec-if-cpt` | Runs by itself. Sends its report and reloads after 2 to 12 s |
+| Denial | 403, 14 KB | Mouse movement, the sensor's report on it, then asking again |
+| DataDome's interstitial | 403, about 1 KB | Runs by itself (`ref-datadome.md`) |
+
+After the check page the product usually follows at once, after the denial either
+DataDome's interstitial or the product.
+
+**The sensor's report on mouse movement is what moves the denial (2026-12-24, macOS,
+`/en/ProductDetail/595-LM358P`).** Until then the browser waited about 3 s on the page
+and gave up, and fetchaller had every product page refused. One browser, one visit:
+
+| In the browser that was denied | Answer |
+|---|---|
+| 5 s without input, then the same address again | the denial |
+| 5 s of mouse movement, then again | DataDome's interstitial, cleared in 4 s, then the product (200, 272 KB) |
+
+Time alone is not enough: asking again when the sensor had posted only its opener (383
+bytes) drew the denial again, and after its reports (5131 and 5920 bytes) the same browser
+got through. So `wait_for_akamai_denial` replays recorded mouse paths until the sensor has
+posted a report and been quiet for 2 s (5 s at least, 10 s at most), and asks again. That
+request gets half of the time left, so one that is never answered still leaves a fresh
+context its own; with too little left for one, a late answer is waited for. It
+goes by what the browser shows, page after page, and hands the other two pages to their
+own handlers. An `akamai`, `datadome` or `generic_js` solve whose browser meets the denial
+ends up there too; an `akamai` one had polled it for 63 s.
+
+**One judgement per browser context.** Akamai decides on the context's report, once. A
+context still denied after its report stayed denied however often it asked again, with
+mouse movement in between: 0 of 12 got through. The check page counts as the report, and
+its denial is final too; behind it the denial's sensor often posts nothing. A fresh
+context in the same browser, seconds later, often gets through. Its `_abck`, `bm_sz`,
+`ak_bmsc` and `bm_s` are all new, so nothing of the refusal follows it. So a refused
+context is given up at once and the solve starts over, up to four times while 10 s are
+left (`_FRESH_CONTEXTS`, `_FRESH_CONTEXT_SECONDS`).
+
+**A visitor Akamai has accepted is kept.** `_abck` starts with an ID that stays the same
+through every reissue and is another in every fresh context. After a check page the
+browser holds no DataDome clearance, so the session's next request meets DataDome, and
+that request had got past Akamai with the browser's cookies 12 times of 12. The solve
+for it used to start with an empty context, which Akamai judged all over again: 8 to 39 s,
+and two of 12 failed. Now it starts with the jar's Akamai cookies while their ID is the
+browser's (`_browser_seed_cookies`): DataDome's interstitial came up at once and the page
+followed (6.5 s, macOS, one visit; the same in a Linux VM). A context that Akamai refuses
+anyway is followed by an empty one. After DataDome is cleared, further products take 0.4
+to 1.5 s over plain HTTP. The jar holds one visitor: a solve that brings an `_abck` first
+takes the site's other Akamai cookies off it (`_adopt_akamai_visitor`), as its browser need
+not have been given each of them (`bm_mi`). The same goes for the files of the site's hosts in
+`cache_dir`, which a new session loads together (`_keep_one_akamai_visitor`). What Akamai
+makes of two visitors' cookies at once was not measured.
+
+**Strangers are judged, not visitors who come back.** Until 0.8.6 every render was a
+stranger, and so was each DataDome solve of a new session, although its `cache_dir` held
+the cookies: which visitor a browser had been let through as was known only to the session
+it had solved for. Now `cache_dir` keeps that too (`"browser"` on the `_abck` entry, the time it
+was let through, which survives an HTTP answer that reissues the cookie for the same visitor), and
+a render or a prime starts with that visitor's Akamai cookies and DataDome's
+(`_browser_seed_cookies`). One visitor on macOS, let through at 14:42 on 2026-12-25, the machine at
+full load:
+
+| It came back as | Answer |
+|---|---|
+| `render()`, twice, Akamai's cookies only | past Akamai at once, then DataDome's interstitial: 11.2 and 7.0 s |
+| `render()`, DataDome's cookie too | the product at once, no check of either |
+| `get()` in a new process on the same `cache_dir` | the product in 0.7 s |
+| 46 `get()` over 5 minutes, a new session each, all on the same saved cookies | 46 of 46 in 0.6 to 1.1 s, no browser |
+
+A Linux VM as Chrome OS 158, another visitor, 15:25 to 15:33, the machine overloaded: `get()` as
+a stranger went through the check page in 22.9 s, the first `render()` met DataDome's
+interstitial only, the next seven no check, and a `get()` in a new session took 0.6 s. Six of
+those seven took 21 to 32 s, the page parsed 5 to 9 s after it was opened. The other, the first
+of them, took 47.5 s, which is not explained and did not happen again.
+
+Elsewhere, macOS, one visit each: homedepot.com and shoppersdrugmart.ca put up the check
+page for the first render and served the second at once; ebay.com's search has no `_abck`,
+and both renders went through its splash as before.
+
+**A pass lasts one hour, and then the check page asks for it again (2026-12-25).** The hour
+starts with the browser's visit, and no use of the pass makes it longer. One session per site,
+asked every few minutes over HTTP on macOS: mouser.com's pass ended at 60.0 min;
+homedepot.com's and shoppersdrugmart.ca's held at 56 min and were over at the next request, at
+63 min. A visitor with an old pass is not refused. It gets the check page, and a browser that comes
+back as it runs that page in a few seconds, stays the same visitor, and plain HTTP works again:
+
+| Site, saved cookies | HTTP | A browser as the same visitor | HTTP after it |
+|---|---|---|---|
+| mouser.com, Chrome OS 158 in a VM, 47 min | the product, 0.9 s | no check | 0.6 s |
+| mouser.com, macOS, 65 min | check page | cleared in 2.1 s, then the product with no DataDome check | 0.7 s |
+| mouser.com, macOS, 66 min, `get()` | check page | cleared in 1.5 s; the call took 6.1 s | 0.7 s |
+| mouser.com, Chrome OS 158 in a VM on an overloaded machine, 70 min, `get()` | check page | cleared; the call took 31.1 s | 3.1 s |
+| homedepot.com, macOS, 91 and 100 min | check page | cleared in 1.3 and 1.2 s | 0.2 and 0.8 s |
+| shoppersdrugmart.ca, macOS, 90 and 99 min | check page | cleared in 1.4 and 1.8 s | 0.8 and 0.7 s |
+| homedepot.com and shoppersdrugmart.ca, macOS at full load, 196 and 195 min, `get()` | check page | cleared in 4.1 and 2.1 s; the calls took 20.4 and 8.9 s | 0.3 and 0.4 s |
+| mouser.com, macOS at full load, 317, 355 and 485 min, `get()` | check page | cleared, the first and the last with no DataDome check (not looked at in the second); the calls took 12.8, 16.7 and 9.8 s | 0.9, 0.9 and 0.7 s |
+| homedepot.com, macOS at full load, 406 and 445 min, `get()` | check page | cleared; the calls took 10.2 and 7.0 s | 0.5 and 0.4 s |
+| shoppersdrugmart.ca, macOS at full load, 406 to 446 min, five times, `get()` | check page | cleared; the calls took 6.9 to 26.8 s, and 8.0 and 15.3 s since the page is judged as sent (`docs/ref-passthrough.md`) | 0.4 to 0.7 s |
+
+The age is in `bm_s`. With the cookies of homedepot.com's second browser visit and one of the first
+visit's among them, an old `_abck`, `bm_sz` or `bm_so` with `bm_lso` got the page, an old `bm_s`
+the check page; with everything old but `bm_s` the page came. HTTP answers do reissue `bm_s`, with
+the old age: a wafer that saved each reissue for the next session gained nothing by it. The number
+of requests does not count (75 in a row, one every 5.5 s, all answered).
+
+Who the visitor is stands in the cookies that live for a month or longer (`_abck`, `bm_s`,
+`bm_lso`). Without the ones that expire within a day (`ak_bmsc`, `bm_mi` and `bm_sv` after 2 h,
+`bm_sz` after 4 h, `bm_so` after 24 h), as a session finds them the next day, all three sites took
+the browser for the same visitor: `get()` in 4.9 s (homedepot.com), 4.4 s (shoppersdrugmart.ca)
+and 9.7 s (mouser.com), then 0.4 to 0.9 s over HTTP. Those passes were 73 to 116 min old. In the
+oldest ones of the table the cookies of 2 and 4 hours had really expired. None older than 485 min
+was tried.
+
+So the check page goes to the browser at once when the session comes as such a visitor
+(`_is_asked_for_proof`), and the browser comes as it. The session used to rotate first, as on any
+check page. That empties the jar and the site's file in `cache_dir`, so it went on as a stranger,
+was denied, and sent the browser as another: 30.0 s at mouser.com, against 6.1 s now. A visitor
+whom Akamai knows can be past the page within a second or two, before the handler looks at it. On a
+busy machine the handler then waited for the next cookie, 18 s at shoppersdrugmart.ca, and the solve
+failed. `note_check_page` notes that this browser was shown the check page, so a page of the site's in
+its place counts as cleared.
+
+No other identity gets further without a browser at homedepot.com and shoppersdrugmart.ca: five in a
+row (Chrome, Chrome with a new TLS session, Firefox, Safari, Edge), each a new visitor, got the
+check page or a refusal. Another site may let a stranger in over HTTP. So when the browser did not get
+to the page (busy, out of time, or a session that cannot send one), the request goes on as somebody new
+while a fifth of its time is left (`_proof_ends_the_request`). The session leaves its visitor there
+(`_leave_akamai_visitor`), and `cache_dir` keeps it for the others. If the site does answer the
+stranger, the visitor goes from `cache_dir` too (`_drop_left_visitor`): with it, every new session
+would be asked for its proof first.
+
+The visitor's pass is not tied to Chrome. Half an hour after a browser had earned it, plain HTTP as
+Firefox 152 and as Edge 148 got the page at mouser.com, homedepot.com and shoppersdrugmart.ca, and
+so did plain HTTP as Chrome before, between and after them (2026-12-25, one request each).
+DataDome's cookie behind it is. At mouser.com the browser had come back as three visitors without
+trouble. One request as Firefox, and its next visit as each of them met DataDome's blocked page and
+started over as somebody new: 19 to 35 s instead of 8 to 17. Requests as Chrome and as Edge did no
+such harm (one visitor each).
+
+wafer's own rotation hardly gets there: a session that has left the visitor does not load it, and
+one that finds a later pass goes on with it as Chrome. Only a pass that another session earns in
+the second before the rebuilt client loads its cookies is sent as Firefox. A caller's session with
+`emulation=` Firefox on a `cache_dir` it shares with Chrome's sends it every time. It is left so:
+without the pass each such session would need a browser visit of its own.
+
+**All sessions on one `cache_dir` share the pass.** A program may open a session per page, several
+at once, on one `cache_dir` and one browser. An hour after the last visit each of them meets the
+check page, and a stranger's first visit is the same. Before it rotates or uses the browser, a
+session looks for a visitor that was let through later than its own (`_later_pass`) and goes on
+over HTTP as that one (`_take_over_pass`). And only one session at a time has the same browser earn
+a pass for a site (`CookieCache.claim`): the others wait for that solve, no longer than they would
+for the browser itself, and then find the pass, or try themselves if it failed. A pass is saved
+once the retry it is for has been answered, which can take long, so until then the others are
+offered it from memory (`CookieCache.let_go`). They get the browser in the order they came.
+
+A pass can also be worth nothing over HTTP, on a site that lets only the browser itself in. There a
+session that took over one fresh pass after another never got to the browser, so a request goes on
+with one that was earned after it began, and with no second (`_pass_is_no_use_twice`). A request that
+is to go out once (`max_rotations=0`, no browser) takes none. A `SyncSession` called on a thread that
+runs an event loop does not wait for another session, which may be a task of that same loop.
+
+Three requests at once, each in a session of its own, the machine at full load:
+
+| | Browser visits | Answers |
+|---|---|---|
+| mouser.com, macOS, a run-out pass, before this | 3 | 9.3, 13.6 and 17.4 s |
+| mouser.com, macOS, a run-out pass | 1 | 8.9, 9.7 and 10.3 s |
+| mouser.com, Chrome OS 158 in a VM, a run-out pass | 1 | 29.6, 30.4 and 31.3 s, 11 s of them for starting the browser |
+| homedepot.com, macOS, no visitor known | 1 | 11.5, 11.8 and 11.8 s, all three one new visitor |
+
+**A returning visitor that is refused is dropped.** The browser works as that visitor on the check
+page, for 10 s when 20 s or more are left, and on what stands behind Akamai (DataDome, Kasada:
+`_BEHIND_AKAMAI`). Anything else in place of the page means that Akamai no longer lets it through:
+the denial, another 403 or 429, or one of these after the check page. Then the next context is a
+stranger, at once, while 10 s are left (`_may_come_as_a_new_visitor`); the same when the handler
+fails. Working on the refusal first used up the stranger's time: in a simulation of 13 refusals,
+with `timeout=30`, 7 ended without the page, and now one does, a DataDome check that never ends. A
+site that has not answered yet is slow, not refusing, and is waited for as the same visitor: a
+simulated one that took 15 s failed every other render while that counted as a refusal.
+
+The session forgets a visitor whose visit brought no page, in memory and in `cache_dir`
+(`_forget_akamai_visitor`); it had come back as that one in every later render. Not when the
+browser never asked for the page (a shared one that is busy), nor when it was too slow to read
+one the site had answered with (`report` in `BrowserSolver.render`). A `browser_prime()` goes as
+the known visitor too. It succeeds on any page that goes quiet, the check page and a captcha
+included, so it vouches for the visitor only if it ended on a page of the site's (`welcome` in the
+`report` of `BrowserSolver.solve`). And the page read in the browser after a refused retry is asked
+for by a stranger, since the retry was refused as the visitor the session has.
+
+`cache_dir` does not say which browser, machine or address earned a visitor. What Akamai makes of
+one that turns up elsewhere was not measured. If it is refused, it is dropped like any other.
+
+A render or solve that brings DataDome's cookie runs without WebGL on a Linux host with no GPU,
+as DataDome refuses SwiftShader. An `akamai` or `akamai_denied` solve for anything but the check
+page starts as a stranger: Akamai has just turned down the visitor the session's cookies name.
+
+**A render works on the denial at once.** Letting it settle first, like any other page, took
+4 to 5 s of every context's time and changed nothing: on Linux a context whose first full
+report went out before any mouse movement got through 5 times of 13, one whose report had
+some 6 of 16.
+
+**Linux: what the browser says it is decides, and an identity wears out.** One Chrome 159 in a
+container on the same Mac, behind the same address. Only the name it gave differed:
+
+| Browser contexts | Got past Akamai |
+|---|---|
+| Chrome OS, Chrome 159, 12-24 18:20 to 19:44 | 42 of 62 |
+| the same, 19:44 to 22:04 | 25 of 83 |
+| the same, 22:14 to 22:56 | 4 of 24 |
+| the same, 12-25 03:59 to 04:34 | 0 of 16 |
+| Chrome OS, Chrome 158, 12-25 04:26 to 13:18 | 34 of 36 |
+| Chrome OS, Chrome 157, 12-25 04:34 to 04:42 | 4 of 4 |
+| Linux, Chrome 159, both days | 0 of 14 |
+| Linux, Chrome 157, 12-25 | 1 of 3 |
+| Google Chrome with no automation, X11 mouse and keyboard (says Linux, 159) | 0 of 2 |
+| wafer on the Mac itself (macOS, Chrome 159), 12-24 | 17 of 17 |
+| the same, 12-25 04:48 to 14:41 | 6 of 10 |
+
+Visits naming 159 and 158 in turns, 40 s apart, gave 0 of 6 and 6 of 6. "Chrome OS, Chrome 159"
+had been used in about 180 contexts by then, and its rate had fallen all the way; five quiet
+hours did not bring it back. Chrome OS has neither a 157 nor a 159, and 157 passed, so what
+counts against 159 is its history, not only that no Chromebook has it.
+
+Up to 0.8.5 `platform="chromeos"` named the installed Chrome's version, 159. It now names the
+newest one Chrome OS has, 158 (`ref-headless.md`), which real Chromebooks send too. Not known:
+whether Akamai keeps that history per address or for everyone, how long it lasts, and whether
+158 wears out after as many visits. So keep one `cache_dir` between test runs, which come back
+as one visitor instead of adding new ones. If the refusals come back, take turns with another
+version Chrome OS has before looking for a fault elsewhere. Ordinary Chrome in the container
+says Linux and is refused anyway, so it is no control.
+
+Eight of the Mac's ten were four runs of a newly launched browser, 04:48 to 12:34, that each
+went the same way: the first context refused, the second let through. Two more runs, 13:04 and
+14:41, passed in their first, as the day before. On a local page the five contexts of one run
+gave the same values and headers; only the first one's work took a second longer, its browser
+being new. So a first lookup on a Mac took about 27 s, and 17.8 s without the refusal (30.4 s
+at 14:41, the machine at full load). Whether this is the start of the same wear is not known.
+
+Sessions of three products, `timeout=90`, 12-25 04:48 to 04:55:
+
+| Session | First product | Second | Third |
+|---|---|---|---|
+| `get()`, Chrome OS 158 | 24.1 s, on the first context | 0.7 s | 0.4 s |
+| `get()`, Chrome OS 158 | 27.4 s, on the first | 0.7 s | 0.8 s |
+| `render()`, Chrome OS 158 | 40.4 s, on the second | 26.4 s, on the first | 21.1 s, on the first |
+| `get()`, macOS | 25.8 s, on the second | 0.5 s | 0.5 s |
+
+The same later that morning, once a Linux browser without a GPU no longer painted its pages
+with SwiftShader (`--disable-gpu-compositing` in `ref-headless.md`):
+
+| Session | First product | Second | Third |
+|---|---|---|---|
+| `get()`, Chrome OS 158 | 21.8 s | 9.4 s, DataDome's check | 0.8 s |
+| `render()`, Chrome OS 158 | 28.1 s | 8.3 s | |
+| `get()`, Chrome OS 158, 12:28 | 16.6 s | 18.4 s, DataDome's check | |
+| `get()`, Chrome OS 158, fetchaller's image, 13:17 | 7.7 s | 4.3 s, a solve | 7.2 s, a solve |
+| `get()`, macOS | 28.0 s, on the second context | 0.6 s | 0.7 s |
+| `render()`, macOS | 50.2 s, on the second; 15 s of it launching on a busy machine | | |
+
+What serves the later products over HTTP is having passed DataDome's check. A browser that gets
+past Akamai's page without meeting that check brings cookies that DataDome still refuses from
+the session, so the next product takes another solve; in fetchaller's session, a new wafer
+session per product on one `cache_dir`, every product did.
+
+With the worn identity (12-24, 21:11 to 22:51) 6 of 7 `get()` sessions still read their products,
+the first in 12 to 36 s, on the third context as a rule, and `render()` one page of three. The
+seventh ran on a machine so busy that two contexts took 75 s.
+
+What changed nothing, all of it tried while naming 159:
+
+- the 129 decoded fields of the sensor's report (one browser with identical values was
+  refused on its first page and passed on the third and fifth), its size and its timing
+- the first request: ordinary Chrome's and wafer's are the same on the wire, but for the
+  platform they name
+- WebGL: none, SwiftShader, or Mesa's software renderer under a Chromebook chip's name
+  (3 of 7, `force_gl_vendor` and `force_gl_renderer`). The Mac passes without WebGL too
+- the time zone, the screen size (0 of 2 on others), the features Chrome has on Chrome OS
+  only (`ref-headless.md`)
+- the mouse recording, leaving out mouse events that do not move the pointer, and the X
+  pointer, which Xvfb leaves at the center of the screen, where every page gets a mouse
+  event of its own from it (2 of 4 with it parked outside the page)
+- a browser left running for 12 s first, and a rest of ten minutes between visits
+- Linux's own TCP handshake (a VM with its own network stack: 3 of 11) in place of Docker
+  Desktop's, which is macOS's. Both reach the same Akamai server over IPv4
+- a Chromebook's chip and processor, a camera and microphone, Chrome OS's own features and
+  a pointer at the edge of the screen, all at once (0 of 4; 0 of 2 without, in turns)
+
+Read ordinary Chrome's answer from the network log: a tab that is loading shows its address as
+the title, like the check page. And take the arms of a comparison in turns: two visits passing
+in a row meant nothing.
+
+Also seen:
+
+- Ordinary Chrome 159 on macOS was denied too: twice on a fresh profile 11 s apart, and
+  once more after the home page. After a real click on the home page it got through.
+- `/ProductDetail/Texas-Instruments/LM358P`, the address of the first reports, is no
+  product: past the checks Mouser answers it with a 404.
+- From a Canadian address `www.mouser.com` can redirect to `www.mouser.ca`, a new site to
+  Akamai: ordinary Chrome was denied there right after `.com` had let it through.
+- On 2026-11-24 (macOS) the first request drew the check page, requests 1 to 40 answered
+  200 over plain HTTP, and request 41, at 269 s, got the denial.
+- The path without a browser has not been seen live; `tests/test_browser.py` covers it.
+- On a Linux host without a GPU a `render()` of the product page came back empty after 85 s
+  until SwiftShader was kept to WebGL: Chrome had been painting the whole page with it
+  (`--disable-gpu-compositing` in `ref-headless.md`).
+
+## What comes behind the check page
+
+The behavioral page (`sec-if-cpt`) can hide another protection: DataDome on www.mouser.com,
+Kasada on www.chewy.com. `wait_for_akamai` looks at each 403 or 429 that follows it.
+DataDome's interstitial and Akamai's denial go to `wait_for_akamai_denial`. Kasada's check
+page loads the site by itself, so it is only waited on. Both vendors refuse SwiftShader
+there, so on a Linux host without a GPU the solve starts over in a browser without WebGL
+(`ref-kasada.md`, `ref-datadome.md`).
+
+What follows may also be the answer itself, and smaller than the check page: an API's JSON or
+a short error page. A document newer than the check page that has loaded, is no challenge and
+is not a 403 or 429 ends the solve, whatever its size (`_is_small_answer`). It was taken for
+the check page still running, waited on to the end and lost. A small page that is there at the
+first look ends it too, when a check page came before it or nothing in it can run.
 
 ## API refusal
 
@@ -401,6 +703,18 @@ API in the same session:
 
 So Chrome OS, which the API serves, does not settle the page: 1 of 3, as Linux. The 18:23 row is
 the first time the browser recovery of an "Access Denied" API call was seen to work on a real site.
+
+**The page as Chrome OS 158 (2026-12-25).** Those visits named Chrome 159. The same container and
+settings, one visit a minute, 158 and 159 in turns (05:32 to 05:48 EST):
+
+| Names | Page read | How |
+|---|---|---|
+| Chrome 158, wafer's since 0.8.6 | 8 of 8 | the browser solved it 7 times of 7, one plain request was answered at once |
+| Chrome 159 | 3 of 6 | the other three: sensor page, 403, and 403 on the retry |
+
+So the version named counts here too, as on Mouser ("an identity wears out", above). The older
+notes fit that: on 2026-12-12 Chrome 158 as Linux was refused while 159, new that week, got the
+sensor page, and some 30 requests later 159 was refused as well.
 
 ## A passthrough that answered another URL (www.bjs.com, 2026-12-10)
 

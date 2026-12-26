@@ -2,6 +2,7 @@
 
 import logging
 import random
+import re
 import time
 from urllib.parse import urlparse
 
@@ -16,7 +17,7 @@ logger = logging.getLogger("wafer")
 # platform itself is matched by loads_cf_challenge_platform, which leaves out
 # the JS-detections beacon Cloudflare injects into ordinary pages.
 _CF_CHALLENGE_MARKERS = ("cf_chl", "chl_page")
-
+_SENT_CLEARANCE = re.compile(r"(?:^|;\s*)cf_clearance=([^;]*)")
 
 # Statuses Cloudflare serves a challenge document under, for a document whose
 # headers cannot be read.
@@ -57,6 +58,26 @@ def _latest_document_is_challenge(documents) -> bool:
     return bool(entries) and _document_is_challenge(entries[-1])
 
 
+def clearance_values(context) -> list:
+    """The ``cf_clearance`` cookies a browser context holds, by value."""
+    return [
+        cookie.get("value")
+        for cookie in context.cookies()
+        if cookie["name"] == "cf_clearance"
+    ]
+
+
+def met_no_challenge(documents) -> bool:
+    """None of a solve's main-frame *documents* was a Cloudflare challenge.
+
+    A ``cf_clearance`` in the browser then passed nothing: Cloudflare's JS
+    detections, which run on ordinary pages, set one too. False when no
+    document was recorded.
+    """
+    entries = list(documents or ())
+    return bool(entries) and not any(map(_document_is_challenge, entries))
+
+
 def _origin(url) -> tuple:
     parsed = urlparse(str(url or ""))
     scheme = (parsed.scheme or "").lower()
@@ -79,13 +100,14 @@ def _next_stage_on_origin(documents, origin) -> bool:
     return origin is None or _origin(entries[-1][0]) == origin
 
 
-def _refused_after_clearance(documents) -> bool:
+def _refused_after_clearance(documents, held=()) -> bool:
     """Cloudflare set ``cf_clearance``, then challenged the reload that sent it.
 
     A next stage answers the challenge's form POST instead, and does pass
     (stackoverflow.com), as can a round after one that earned nothing. No round
     after a refusal has been seen to pass (www.digikey.com, 2026-12-22). See
-    docs/ref-cloudflare.md.
+    docs/ref-cloudflare.md. *held* are the values the browser had before the
+    challenge: sending one says nothing of a round.
 
     Call it once per document. Patchright never answers a second read of a
     request's raw headers after a failed one.
@@ -102,7 +124,9 @@ def _refused_after_clearance(documents) -> bool:
         sent = str(request.all_headers().get("cookie", ""))
     except Exception:
         return False
-    return "cf_clearance=" in sent and "cf_chl_rc_" in sent
+    return "cf_chl_rc_" in sent and any(
+        value not in held for value in _SENT_CLEARANCE.findall(sent)
+    )
 
 
 def _marked_challenge(entry) -> bool:
@@ -230,6 +254,7 @@ def wait_for_cloudflare(
     clicks = missed = 0
     cleared_after = None
     may_restart = getattr(page, "_wafer_may_restart", False) is True
+    held = getattr(page, "_wafer_held_clearances", ())
     refused = restarting = False
 
     rechallenge_logged = 0
@@ -246,14 +271,14 @@ def wait_for_cloudflare(
         # cf_clearance is the solve signal, unless the newest document is a
         # challenge served after it was set on this origin (see the
         # docstring and _next_stage_on_origin).
-        cookies = page.context.cookies()
-        clearance = any(c["name"] == "cf_clearance" for c in cookies)
+        clearances = clearance_values(page.context)
+        clearance = bool(clearances)
         on_challenge = documents is not None and _next_stage_on_origin(
             documents, origin
         )
         if clearance and not on_challenge:
             return True
-        if clearance:
+        if any(value not in held for value in clearances):
             if cleared_after is None:
                 cleared_after = time.monotonic() - (grace_deadline - 3.0)
             entries = list(documents)
@@ -266,7 +291,7 @@ def wait_for_cloudflare(
                     "(HTTP %s); solving the next stage",
                     entries[-1][1],
                 )
-                refused = may_restart and _refused_after_clearance(entries)
+                refused = may_restart and _refused_after_clearance(entries, held)
             if refused and deadline - time.monotonic() >= _FRESH_CONTEXT_SECONDS:
                 page._wafer_restart = restarting = True
                 break

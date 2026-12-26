@@ -4,6 +4,108 @@ All notable changes to wafer. Versions come from git tags (`hatch-vcs`); each
 release is on [PyPI](https://pypi.org/project/wafer-py/) and
 [GitHub Releases](https://github.com/Averyy/wafer/releases).
 
+## 0.8.6 - 2026-12-26
+
+### Fixed
+
+- A page Akamai answers with "Access to this page has been denied."
+  (`akamai_denied`, seen on www.mouser.com) is usually read now. The browser moves
+  the mouse until Akamai's script has reported it, asks again and clears the
+  DataDome or Akamai check behind it. When Akamai refuses that browser session, the
+  solve starts over in a fresh one, up to four times within its timeout. It used to
+  wait about 3 s on the page and give up.
+- `render()` does the same instead of raising `akamai_denied` at once.
+- `BrowserSolver(platform="chromeos")` and its sessions name a Chrome version that Chrome
+  OS has. They named the installed Chrome's, 159, and Chrome OS has only even versions
+  after 152. From one address www.mouser.com had come to refuse that identity every time
+  and www.shoppersdrugmart.ca about half the time. Both let the new one, 158, through.
+- DataDome's automatic check gets up to 30 s. It was taken for a captcha and given up
+  on after 5 s, too soon on a busy machine, even with the page already loading.
+- `render()` returns the page it read under that page's own status. A refusal page went
+  out as a 200 when the solve failed just as the server answered 200, or when the answer
+  was a file, which Chrome saves without showing it.
+- `render()` of a URL that is a file or a PDF raises `ConnectionFailed`. It returned
+  Chrome's blank page, or its PDF viewer's, as a 200. `get()` fetches such a URL. A 204 is
+  returned as one, with an empty body.
+- `render()` raises `ResponseTooLarge` when a page grows past `max_response_size` after a
+  challenge was solved. It returned the challenge page from before the solve.
+- A site whose Akamai has let a browser through is visited as that visitor again, by every
+  session that shares the `cache_dir`: a `render()` or `browser_prime()` brings its Akamai and
+  DataDome cookies, a DataDome solve behind Akamai the Akamai ones. Each browser used to
+  arrive as a new visitor, which Akamai judged again and sometimes refused (www.mouser.com, 7
+  to 50 s a page). One that Akamai refuses is forgotten, and the browser starts over as a new
+  visitor.
+- An hour after that visit, however much the session was used, Akamai asks the visitor for its
+  check page again. The browser goes there at once and clears it as the same visitor
+  (www.mouser.com, 6 s in all). The session used to rotate, which threw the visitor away: the
+  next one was denied, and the page took 30 s. If no browser gets to the page, the request goes
+  on as a new visitor, and the known one is kept for the next session.
+- Sessions that share a `cache_dir` share that pass. When several with one `browser_solver` meet
+  Akamai at the same moment, one has the browser clear the check, and the others wait and go on
+  over HTTP as the same visitor. Each used to send the browser as a visitor of its own, one
+  after the other, and the last ones ran out of time.
+- A solve's Akamai cookies replace all the ones the session and its `cache_dir` held for
+  that site. Those of an earlier solve that the new one did not bring stayed, and Akamai was
+  sent two visitors' at once.
+- An `akamai` or `datadome` solve whose browser meets that denial works on it too.
+  An `akamai` one used to wait on it until its time was up (63 s once).
+- On a Linux host without a GPU, a solve that meets DataDome behind Akamai's page
+  starts over in a browser without SwiftShader, which DataDome refuses. Later solves
+  and renders on that site start in one.
+- Kasada gets such a browser too, also behind Akamai's page, as on www.chewy.com. There
+  it kept every browser with SwiftShader's WebGL on its check page.
+- On such a host Chrome uses SwiftShader for WebGL only. It painted whole pages with it
+  as well, which took all the time of a `render()` on a heavy page, and none came back
+  (www.mouser.com, 85 s).
+- A small page behind Akamai's check page, an API's JSON for example, ends the solve. It
+  was waited on until the time was up and then lost.
+- A solve returns a page that grows large in the browser as the server sent it, at once. It read
+  the whole page out of Chrome first, 14 MB at www.shoppersdrugmart.ca for the 125 KB sent, up to
+  15 s on a busy machine. Past `max_response_size` it waited 5 s and did without the page.
+- An `imperva` solve sees that the site's own page has come. When the check was over before its
+  first look at the cookies, it waited for them to change until its time was up and raised
+  `ChallengeDetected` (support.lutron.com, 4 of 6 on a busy machine).
+- A page that comes in slowly after a solve no longer costs the solve its cookies and Chrome when
+  the time runs out first.
+- With `solve_origin`, a Cloudflare challenge that this page does not show is cleared at the
+  request's own URL. Cloudflare's background check gives any page's visitor a `cf_clearance`,
+  and the solve took it for a passed challenge, so the retry was challenged again (seen on
+  www.digikey.com's API). Without that cookie the solve just failed. `browser_outcome` now
+  tells how it went at the URL; `"other_page"` stays for a browser that never got there.
+- `browser_prime()` of a page that Cloudflare shows without a challenge ends a few seconds
+  after the page has its cookies and waits for nothing more from its site. When the page's
+  network never went idle it took half of the `timeout=` (www.digikey.com, 30 s).
+- `query=` reaches the browser. It loaded the URL without it, and that page came back as the
+  answer. `resp.url` and the history now show the query too.
+- A GET with a body, an `Authorization`, or another header that a page load does not send
+  (`X-Api-Key`) is no longer answered with the browser's page, which is the one for a visitor
+  without them. The browser's cookies go into another HTTP request with the caller's own
+  headers, and that page's size no longer counts against `max_response_size=`. Kasada's
+  signed calls now send `auth=`, `bearer_auth=` and `basic_auth=` too.
+- `render()` in a session with `profile=Profile.OPERA_MINI` returns a page that was behind a
+  challenge. It solved the challenge and then raised `AttributeError`.
+- Two sessions in one process no longer lose each other's cookies when both write to the same
+  `cache_dir` at the same moment.
+- When Chrome crashes or is quit in the middle of a solve or `render()`, or only its tab
+  crashes, the work goes on in a new Chrome, once, within the same timeout. The request used to
+  fail, and often late: some challenge handlers, and any call that was never answered, waited on
+  until the time was up.
+- `BrowserSolver.preflight()` raises `TimeoutError` when Chrome is not ready within two
+  minutes. With a Chrome that started but could not open a page it never returned.
+- On a Mac without a P3 display, a headless browser reports the display's own colours. Its
+  pages' CSS said 10-bit, P3 and HDR next to a `screen.colorDepth` of 24, unlike the same Mac's
+  visible Chrome.
+- Closing Chrome takes about 3 s at most. On a busy machine one that was slow to end held up
+  `BrowserSolver.close()`, and the first solve after `idle_timeout`, for up to 30 s.
+- On macOS, Chrome started by wafer takes no part in the system's saving of open windows.
+  Chrome 159 crashed three times while macOS asked it for that.
+- A browser solve that works, followed by a retry the site challenges again, logs one
+  warning. With `max_rotations=0` the challenge came back with nothing in the log above INFO.
+- Quieter logs: a browser session that Akamai refuses is logged at INFO while the solve
+  goes on in a fresh one, and a solve that fails logs one warning, not two. On Linux a
+  headless solver no longer warns that its fingerprint patches did not apply: they are for
+  macOS only.
+
 ## 0.8.5 - 2026-12-24
 
 ### Added

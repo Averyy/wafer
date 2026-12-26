@@ -406,10 +406,11 @@ def to_async_responses(responses):
 
 @contextlib.contextmanager
 def hard_bound(seconds: float):
-    """A hang guard, not a timing assert: raise inside the block once
-    *seconds* pass, so a super-linear regression fails instead of hanging the
-    suite (SIGALRM interrupts a regex match too). Give it a bound far above
-    any normal run. A no-op without SIGALRM (Windows) or off the main thread.
+    """A hang guard, not a timing assert: raise inside the block once it has
+    taken *seconds* of processor time, so a super-linear regression fails
+    instead of hanging the suite (SIGPROF interrupts a regex match too), and a
+    busy machine changes nothing. Give it a bound far above any normal run. A
+    no-op without setitimer (Windows) or off the main thread.
     """
     if (
         not hasattr(signal, "setitimer")
@@ -421,13 +422,13 @@ def hard_bound(seconds: float):
     def overrun(signum, frame):
         raise TimeoutError(f"over the {seconds} s bound")
 
-    previous = signal.signal(signal.SIGALRM, overrun)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+    previous = signal.signal(signal.SIGPROF, overrun)
+    signal.setitimer(signal.ITIMER_PROF, seconds)
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        signal.setitimer(signal.ITIMER_PROF, 0)
+        signal.signal(signal.SIGPROF, previous)
 
 
 # (method, redirect status, method of the next hop) as Fetch follows a
@@ -490,6 +491,9 @@ def make_sync_session(responses, **session_kwargs):
     session._cookie_cache = session_kwargs.get("cookie_cache", None)
     session._cookie_scopes = {}
     session._caller_cookies = {}
+    session._akamai_visitors = {}
+    session._emulation_family = "chrome"
+    session._browser_cookies_at = {}
     session._accept_ch = {}
     session._reddit_bootstrap_stats = _new_reddit_bootstrap_stats()
     # The Reddit app route is off unless a test opts in with reddit_app=True
@@ -621,6 +625,9 @@ def make_async_session(responses, **session_kwargs):
     session._cookie_cache = session_kwargs.get("cookie_cache", None)
     session._cookie_scopes = {}
     session._caller_cookies = {}
+    session._akamai_visitors = {}
+    session._emulation_family = "chrome"
+    session._browser_cookies_at = {}
     session._accept_ch = {}
     session._reddit_bootstrap_stats = _new_reddit_bootstrap_stats()
     # The Reddit app route is off unless a test opts in with reddit_app=True

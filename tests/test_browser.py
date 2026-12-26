@@ -13,6 +13,7 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, call, patch
@@ -46,7 +47,9 @@ from wafer.browser import (
     preflight_recaptcha_models,
     preload_recaptcha_models,
 )
+from wafer.browser._akamai import _DOCUMENT_HEAD
 from wafer.browser._solver import (
+    _FRESH_CONTEXTS,
     _angle_from_metadata,
     _parse_csv_rows,
     _parse_metadata,
@@ -1377,7 +1380,9 @@ class TestSyncBrowserSolveIntegration:
 
         assert not session.browser_prime("https://www.example.com/")
 
-    def test_browser_prime_survives_cookie_cache_write_failure(self):
+    def test_browser_prime_survives_cookie_cache_write_failure(self, tmp_path):
+        from wafer._cookies import CookieCache
+
         mock_solver = MockBrowserSolver(
             result=SolveResult(
                 cookies=[
@@ -1392,8 +1397,8 @@ class TestSyncBrowserSolveIntegration:
                 user_agent="Chrome/145.0.0.0",
             )
         )
-        cache = MagicMock()
-        cache.save.side_effect = OSError("disk flush failed")
+        cache = CookieCache(str(tmp_path))
+        cache.save = MagicMock(side_effect=OSError("disk flush failed"))
         session, _ = make_sync_session(
             [MockResponse(200)],
             browser_solver=mock_solver,
@@ -2868,7 +2873,9 @@ class TestAsyncBrowserSolveIntegration:
             == "lwrid"
         )
 
-    async def test_browser_prime_survives_cookie_cache_write_failure(self):
+    async def test_browser_prime_survives_cookie_cache_write_failure(self, tmp_path):
+        from wafer._cookies import CookieCache
+
         mock_solver = MockBrowserSolver(
             result=SolveResult(
                 cookies=[
@@ -2883,8 +2890,8 @@ class TestAsyncBrowserSolveIntegration:
                 user_agent="Chrome/145.0.0.0",
             )
         )
-        cache = MagicMock()
-        cache.save.side_effect = OSError("disk flush failed")
+        cache = CookieCache(str(tmp_path))
+        cache.save = MagicMock(side_effect=OSError("disk flush failed"))
         session, _ = make_async_session(
             [MockResponse(200)],
             browser_solver=mock_solver,
@@ -5662,6 +5669,36 @@ class TestBrowserSolverThreadOwnership:
         # explicit ownership operation; BrowserSolver must have no finalizer.
         assert "__del__" not in BrowserSolver.__dict__
 
+    def test_preflight_ends_when_chrome_opens_no_page(self, monkeypatch):
+        # A Chrome that could not start its own helper processes ran on, and
+        # preflight() never returned (2026-12-26).
+        from wafer.browser import _solver
+
+        monkeypatch.setattr(_solver, "_PREFLIGHT_SECONDS", 0.05, raising=False)
+        solver = BrowserSolver()
+        closed = threading.Event()
+
+        def opens_no_page(*_args):
+            if closed.wait(5):
+                raise RuntimeError("Target page, context or browser has been closed")
+
+        def close_chrome():
+            closed.set()
+            return True
+
+        with (
+            patch.object(solver, "_start_browser", side_effect=opens_no_page),
+            patch.object(
+                solver, "_interrupt_playwright_transport", side_effect=close_chrome
+            ),
+            patch.object(solver, "_solve_on_worker", return_value="solved"),
+            patch.object(solver, "_close_browser"),
+        ):
+            with pytest.raises(TimeoutError, match="not ready"):
+                solver.preflight()
+            assert solver.solve("https://example.com/") == "solved"
+            solver.close()
+
     @pytest.mark.asyncio
     async def test_preflight_sync_async_solve_and_close_share_one_worker(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -5713,23 +5750,20 @@ class TestBrowserSolverThreadOwnership:
 
         def block_worker():
             blocker_started.set()
-            release_blocker.wait(timeout=1)
+            release_blocker.wait(timeout=30)
 
         blocker = solver._submit_on_worker(block_worker)
-        assert blocker_started.wait(timeout=1)
+        assert blocker_started.wait(timeout=30)
         with patch.object(
             solver,
             "_ensure_browser",
             side_effect=AssertionError("expired solve must not launch"),
         ) as ensure:
-            started = time.monotonic()
-            result = solver.solve("https://example.com/", timeout=0.05)
-            elapsed = time.monotonic() - started
-            assert result is None
-            assert elapsed < 0.2
+            assert solver.solve("https://example.com/", timeout=0.05) is None
+            assert not blocker.done()
             release_blocker.set()
-            blocker.result(timeout=1)
-            solver._submit_on_worker(lambda: None).result(timeout=1)
+            blocker.result(timeout=30)
+            solver._submit_on_worker(lambda: None).result(timeout=30)
             ensure.assert_not_called()
         solver.close()
 
@@ -5741,17 +5775,14 @@ class TestBrowserSolverThreadOwnership:
 
         def block_worker():
             blocker_started.set()
-            release_blocker.wait(timeout=1)
+            release_blocker.wait(timeout=30)
 
         blocker = solver._submit_on_worker(block_worker)
-        assert blocker_started.wait(timeout=1)
-        started = time.monotonic()
-        result = await solver.asolve("https://example.com/", timeout=0.05)
-        elapsed = time.monotonic() - started
-        assert result is None
-        assert elapsed < 0.2
+        assert blocker_started.wait(timeout=30)
+        assert await solver.asolve("https://example.com/", timeout=0.05) is None
+        assert not blocker.done()
         release_blocker.set()
-        blocker.result(timeout=1)
+        blocker.result(timeout=30)
         solver.close()
 
     @pytest.mark.asyncio
@@ -5794,22 +5825,20 @@ class TestBrowserSolverThreadOwnership:
 
         def block_worker():
             blocker_started.set()
-            release_blocker.wait(timeout=1)
+            release_blocker.wait(timeout=30)
 
         blocker = solver._submit_on_worker(block_worker)
-        assert blocker_started.wait(timeout=1)
-        started = time.monotonic()
+        assert blocker_started.wait(timeout=30)
         result = solver.intercept_iframe(
             "https://example.com/",
             "example.com",
             timeout=0.05,
         )
-        elapsed = time.monotonic() - started
         assert result is None
-        assert elapsed < 0.2
+        assert not blocker.done()
         release_blocker.set()
-        blocker.result(timeout=1)
-        solver._submit_on_worker(lambda: None).result(timeout=1)
+        blocker.result(timeout=30)
+        solver._submit_on_worker(lambda: None).result(timeout=30)
         solver.close()
 
     def test_close_clears_worker_identity_and_rejects_future_work(self):
@@ -5918,9 +5947,30 @@ class TestGenericWaitOnAnotherOrigin:
     ).read_text()
     _PAGE = "<html><body>" + "Sign in to your account. " * 400 + "</body></html>"
 
-    def _wait(self, documents, url, html, moves=(), budget_ms=80_000):
+    def _wait(
+        self, documents, url, html, moves=(), budget_ms=80_000, cookies=(),
+        answered_at=None,
+    ):
+        """*cookies*: (name, second it is set). *answered_at*: when a request
+        the page sent to its site at second 1000 is answered."""
         clock = [1000.0]
         page = _NeverIdlePage(clock, documents, url, html, moves)
+        page.context = SimpleNamespace(
+            cookies=lambda url: [{"name": n} for n, at in cookies if clock[0] >= at]
+        )
+        heard = {}
+        page.on = heard.__setitem__
+        request = MagicMock(resource_type="fetch", url=url + "token")
+        idle_wait = page.wait_for_load_state
+
+        def wait_for_load_state(state, timeout=None):
+            try:
+                idle_wait(state, timeout)
+            finally:
+                if answered_at is not None and clock[0] >= answered_at:
+                    heard["requestfinished"](request)
+
+        page.wait_for_load_state = wait_for_load_state
 
         def tick(seconds=0):
             clock[0] += max(seconds, 0)
@@ -5934,6 +5984,11 @@ class TestGenericWaitOnAnotherOrigin:
                     side_effect=lambda: clock[0],
                 ),
             ):
+                if answered_at is not None:
+                    from wafer.browser._solver import _SiteRequests
+
+                    _SiteRequests(page)
+                    heard["request"](request)
                 result = solver._wait_for_generic(page, budget_ms, documents=documents)
         finally:
             solver.close()
@@ -6018,6 +6073,32 @@ class TestGenericWaitOnAnotherOrigin:
         assert page.url == self._RESULTS
         # The idle slice in which the page arrived, and the one before it.
         assert elapsed <= 2.0
+
+    @pytest.mark.parametrize(
+        ("cookies", "answered_at", "earliest", "latest"),
+        [
+            ([("cf_clearance", 0)], None, 5, 9),
+            ([("sid", 0)], None, 40, 50),
+            # The page's own cookie is still to come (loopback, 2026-12-25).
+            ([("cf_clearance", 0), ("sid", 1011)], 1011, 16, 20),
+            ([("cf_clearance", 0), ("sid", 1004)], None, 9, 13),
+            # A long poll is not waited for.
+            ([("cf_clearance", 0)], 1200, 15, 24),
+        ],
+        ids=["open", "no-clearance", "late-answer", "late-cookie", "long-poll"],
+    )
+    def test_a_page_cloudflare_shows_unchallenged_ends_the_wait(
+        self, cookies, answered_at, earliest, latest
+    ):
+        # www.digikey.com's home page was open for hours and never went idle:
+        # ten browser_prime() calls in a row took 30 s of their 60 (2026-12-24).
+        home = "https://www.digikey.com/"
+        documents = [(home, 200, _fake_document_response(home, 200))]
+        result, _, elapsed = self._wait(
+            documents, home, self._PAGE, cookies=cookies, answered_at=answered_at
+        )
+        assert result is True
+        assert earliest <= elapsed <= latest
 
     def test_another_page_on_the_splashs_origin_gets_the_whole_wait(self):
         splash = _fake_document_response(self._RU_SPLASH_URL, 200)
@@ -6887,6 +6968,30 @@ class TestBrowserSolverFailClosed:
         assert result is None
         response.body.assert_not_called()
 
+    def test_a_page_that_is_not_the_answer_is_not_too_large(self):
+        """An API call's max_response_size= was held against the page that the
+        browser, without the call's key, got at the URL."""
+        cookie = {"name": "sid", "value": "1", "domain": "apollomapping.com"}
+        solver, context, _page, response = self._cloudflare_navigation(
+            cookies=[cookie]
+        )
+        try:
+            with (
+                patch.object(solver, "_create_context", return_value=context),
+                patch.object(solver, "_setup_headless_patches"),
+                patch.object(solver, "_dispatch_challenge", return_value=None),
+            ):
+                result = solver._solve_on_worker(
+                    "https://apollomapping.com/",
+                    "cloudflare",
+                    timeout=1,
+                    max_size=len(response.body.return_value) - 1,
+                    replay={"method": "GET", "page_load": False},
+                )
+        finally:
+            solver.close()
+        assert result.cookies == [cookie]
+
     def test_cloudflare_absent_accepts_small_valid_html(self):
         body = b"<html><title>Ready</title><body>ok</body></html>"
         solver, context, _page, _response = self._cloudflare_navigation(
@@ -7256,8 +7361,10 @@ class TestPostSolvePassthroughLanding:
 
     def _solve(
         self, requested, page_url, documents=(), challenge_type="cloudflare",
-        goto_status=200, replay=None, report=None, dispatch=True,
+        goto_status=200, replay=None, report=None, dispatch=True, timeout=5,
+        cookies=None, seeds=None,
     ):
+        """*seeds* takes the cookies each browser context began with."""
         solver, context, page, response = (
             TestBrowserSolverFailClosed._cloudflare_navigation(
                 response_url=requested,
@@ -7306,16 +7413,26 @@ class TestPostSolvePassthroughLanding:
                     handler(doc)
             return response if goto_status is not None else None
 
+        def create(*_args, cookies=None, **_kwargs):
+            if seeds is not None:
+                seeds.append([c["name"] for c in cookies or ()])
+            return context
+
         page.goto.side_effect = goto
         try:
             with (
-                patch.object(solver, "_create_context", return_value=context),
+                patch.object(solver, "_create_context", side_effect=create),
                 patch.object(solver, "_setup_headless_patches"),
-                patch.object(solver, "_dispatch_challenge", return_value=dispatch),
+                patch.object(
+                    solver, "_dispatch_challenge",
+                    side_effect=(
+                        dispatch if callable(dispatch) else lambda *a, **k: dispatch
+                    ),
+                ),
             ):
                 return solver._solve_on_worker(
-                    requested, challenge_type, timeout=5, replay=replay,
-                    report=report,
+                    requested, challenge_type, timeout=timeout, replay=replay,
+                    report=report, cookies=cookies,
                 )
         finally:
             solver.close()
@@ -7326,7 +7443,12 @@ class TestPostSolvePassthroughLanding:
         assert self._solve(
             url, url, documents=[(url, 403)], report=report, dispatch=False
         ) is None
-        assert report == {"navigated": True, "outcome": "refused"}
+        assert report == {
+            "navigated": True,
+            "outcome": "refused",
+            "at_url": True,
+            "unchallenged": False,
+        }
 
     def test_report_a_denial_that_survived_as_refused(self):
         url = "https://www.mouser.com/"
@@ -7339,6 +7461,180 @@ class TestPostSolvePassthroughLanding:
         assert result is None
         assert report["navigated"] is True
         assert report["outcome"] == "refused"
+
+    def test_a_datadome_solve_that_lands_on_mousers_denial_works_on_that(self):
+        # The browser gets its own answer: DataDome's handler waited 8 s for a
+        # frame the denial never shows (2026-12-24).
+        url = "https://www.mouser.com/"
+        self._HTML = _MOUSER_DENIAL.read_text()
+        handled = []
+        with patch(
+            "wafer.browser._akamai._document_head",
+            return_value=(len(self._HTML), self._HTML),
+        ):
+            self._solve(
+                url, url, [(url, 403, self._HTML.encode(), _MOUSER_DENIAL_HEADERS)],
+                challenge_type="datadome", goto_status=403,
+                dispatch=lambda page, kind, *a, **k: handled.append(kind) or False,
+            )
+        assert handled == ["akamai_denied"]
+
+    @pytest.mark.parametrize("datadome", [False, True])
+    def test_a_solve_that_came_back_as_a_refused_visitor_starts_over(self, datadome):
+        """A new session's DataDome solve used to begin as a stranger. As the
+        saved visitor it failed for good where only that one is turned away."""
+        url = "https://www.mouser.com/"
+        headers = (
+            {"content-type": "text/html", "set-cookie": "datadome=x; Path=/"}
+            if datadome else _MOUSER_DENIAL_HEADERS
+        )
+        self._HTML = (
+            "<html><script src='https://ct.captcha-delivery.com/c.js'></script></html>"
+            if datadome else _MOUSER_DENIAL.read_text()
+        )
+        seeds, handled = [], []
+        with patch(
+            "wafer.browser._akamai._document_head",
+            return_value=(len(self._HTML), self._HTML),
+        ):
+            self._solve(
+                url, url, [(url, 403, self._HTML.encode(), headers)],
+                challenge_type="datadome", goto_status=403, timeout=30, seeds=seeds,
+                cookies=[{"name": "_abck", "value": "x", "url": url}],
+                dispatch=lambda page, kind, *a, **k: handled.append(kind) or False,
+            )
+        assert seeds == [["_abck"], []]
+        # Behind Akamai's judgement stands DataDome's check, for anyone.
+        assert handled == (["datadome"] * 2 if datadome else ["akamai_denied"])
+
+    def test_a_site_that_showed_datadome_is_opened_without_swiftshader(self):
+        # DataDome refuses SwiftShader's WebGL, and can follow another check.
+        solver = BrowserSolver(solve_timeout=5)
+        launches = []
+        try:
+            with (
+                patch.object(
+                    solver, "_ensure_browser",
+                    side_effect=lambda _deadline, *, webgl: launches.append(webgl),
+                ),
+                patch.object(solver, "_probe_screenxy_patch"),
+                patch.object(solver, "_create_context", side_effect=RuntimeError),
+            ):
+                for url, challenge in (
+                    ("https://www.mouser.com/a", "akamai"),
+                    ("https://www.mouser.com/b", "datadome"),
+                    ("https://www.mouser.com/c", "akamai"),
+                    ("https://www.homedepot.com/", "akamai"),
+                ):
+                    solver._solve_on_worker(url, challenge, timeout=5)
+        finally:
+            solver.close()
+        assert launches == [True, False, False, True]
+
+    def test_akamais_solve_starts_over_without_webgl_a_bounded_number_of_times(self):
+        url = "https://www.mouser.com/"
+        launches = []
+
+        def ensure(_self, _deadline=None, *, webgl=None):
+            launches.append(webgl)
+
+        def dispatch(page, *_a, **_k):
+            page._wafer_restart = page._wafer_may_restart
+            page._wafer_restart_without_webgl = True
+            return False
+
+        with patch.object(BrowserSolver, "_ensure_browser", ensure):
+            self._solve(
+                url, url, [(url, 403)], challenge_type="akamai", dispatch=dispatch
+            )
+        assert launches == [True] + [False] * _FRESH_CONTEXTS["akamai"]
+
+    def test_a_refused_akamai_visitor_is_not_taken_into_the_next_context(self):
+        url = "https://www.mouser.com/"
+        started = []
+
+        def once(*_a, cookies=None, restart=None, **_k):
+            started.append(sorted(c["name"] for c in cookies))
+            restart["wanted"] = restart["used"] < 1
+
+        solver = BrowserSolver(solve_timeout=5)
+        try:
+            with patch.object(solver, "_solve_once", side_effect=once):
+                solver._solve_on_worker(url, "datadome", timeout=5, cookies=[
+                    {"name": name, "value": "x", "domain": ".mouser.com", "path": "/"}
+                    for name in ("_abck", "bm_sz", "currency")
+                ])
+        finally:
+            solver.close()
+        assert started == [["_abck", "bm_sz", "currency"], ["currency"]]
+
+    def test_a_cancelled_solve_does_not_start_over(self):
+        solver = BrowserSolver(solve_timeout=5)
+
+        def once(*_a, restart=None, **_k):
+            restart["wanted"] = solver._browser_interrupted = True
+
+        try:
+            with patch.object(solver, "_solve_once", side_effect=once) as solve:
+                solver._solve_on_worker(
+                    "https://www.mouser.com/", "akamai_denied", timeout=5
+                )
+        finally:
+            solver.close()
+        assert solve.call_count == 1
+
+    @pytest.mark.parametrize("html,status,on_a_page", [
+        ("<html><body>" + "content " * 300 + "</body></html>", 200, True),
+        ("<html><body><script src='https://ct.captcha-delivery.com/c.js'>"
+         "</script></body></html>", 403, False),
+        ('<html><body><div id="sec-if-cpt-container"></div>'
+         '<div class="behavioral-content"></div></body></html>', 200, False),
+    ])
+    def test_a_quiet_wait_says_whether_it_ended_on_a_page_of_the_site(
+        self, html, status, on_a_page
+    ):
+        """A prime vouched for the visitor that a captcha was standing before."""
+        url, report = "https://www.mouser.com/", {}
+        self._HTML = html
+        headers = {"content-type": "text/html", "set-cookie": "datadome=x; Path=/"}
+        with patch(
+            "wafer.browser._akamai._document_head", return_value=(len(html), html)
+        ):
+            assert self._solve(
+                url, url, [(url, status, html.encode(), headers)],
+                challenge_type="generic_js", goto_status=status, report=report,
+            )
+        assert report["welcome"] is on_a_page
+
+    def test_a_check_page_gone_before_the_handler_looks_has_cleared(self):
+        """A visitor Akamai knows is past it in a second or two. On a busy
+        machine the handler came later and waited 18 s for the next cookie."""
+        from wafer.browser import _akamai
+
+        url = "https://www.shoppersdrugmart.ca/p/1"
+        check = '<html><body><div id="sec-if-cpt-container"></div></body></html>'
+        self._HTML = "<html><body>" + "candy " * 3000 + "</body></html>"
+        shown = [check]
+
+        def handler(page, *_args, documents=None, **_kwargs):
+            shown[0] = self._HTML
+            answer = _fake_document_response(url, 200, raw_body=self._HTML.encode())
+            answer.request.frame = page.main_frame
+            for event, listener in [on.args for on in page.on.call_args_list]:
+                if event == "response":
+                    listener(answer)
+            with patch.object(_akamai, "_abck", return_value="unchanged"):
+                return _akamai.wait_for_akamai(
+                    MagicMock(), page, 500, documents=documents
+                )
+
+        with patch.object(
+            _akamai, "_document_head", side_effect=lambda _: (len(shown[0]), shown[0])
+        ):
+            result = self._solve(
+                url, url, [(url, 200)], challenge_type="akamai", dispatch=handler
+            )
+        assert result.response.body == self._HTML.encode()
 
     def test_a_solve_reports_nothing_on_success(self):
         url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
@@ -7846,6 +8142,27 @@ class TestPostSolvePassthroughLanding:
         assert result.response.body == server_body
         assert result.response.body != self._HTML.encode("utf-8")
 
+    def test_a_solves_cookies_outlast_its_chrome(self):
+        """Chrome went away while the page was waited for: the cookies earned
+        were lost with it, and the solve began again."""
+        url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
+        self._HTML = "<html><body>a moment</body></html>"
+        with patch(
+            "wafer.browser._solver.idle", side_effect=RuntimeError("It went away")
+        ):
+            result = self._solve(url, url, documents=[(url, 200)])
+        assert result.cookies == self._CLEARANCE
+        assert result.response is None
+
+    def test_a_page_too_large_on_screen_is_returned_as_the_server_sent_it(self):
+        """www.shoppersdrugmart.ca sends 125 KB, and its scripts make 14 MB of
+        it. Over max_response_size, that lost the page and 5 s."""
+        url = "https://fcc.report/FCC-ID/2AC7Z-ESPWROOM32"
+        with patch.object(BrowserSolver, "_bounded_page_content", return_value=""):
+            result = self._solve(url, url, documents=[(url, 200, self._PAGE)])
+        assert result.response is not None
+        assert result.response.body == self._PAGE
+
     def test_challenge_cleared_in_place_passes_the_page_not_the_challenge(self):
         # nordstrom.com, 2026-12-09: Shape's interstitial cleared without a
         # new document, so the only one recorded is the interstitial itself.
@@ -7876,13 +8193,26 @@ class TestPostSolvePassthroughLanding:
         local = Path(__file__).parent / "px_captcha_local.html"
         assert _is_passthrough_challenge_html(local.read_text())
 
-    def test_a_challenge_still_on_screen_is_not_passed_through(self):
+    @pytest.mark.parametrize("challenge_type,url,marker,statements", [
+        (
+            "shape", "https://www.nordstrom.com/",
+            "<script>window['istlWasHere'] = true;</script>", 2000,
+        ),
+        # Mouser's edge puts Akamai's other page (2.7 KB) up behind its denial.
+        (
+            "akamai_denied", "https://www.mouser.com/",
+            '<div id="sec-if-cpt-container"></div>'
+            '<div class="behavioral-content"></div>', 270,
+        ),
+    ], ids=["shape", "mouser"])
+    def test_a_challenge_still_on_screen_is_not_passed_through(
+        self, challenge_type, url, marker, statements
+    ):
         # The network document is the interstitial and so is the page: the
         # solve has not cleared it yet, so neither is content.
-        url = "https://www.nordstrom.com/"
         interstitial = (
             "<!doctype html><html><head><title></title></head><body>"
-            "<script>window['istlWasHere'] = true;" + "var a={};" * 2000
+            + marker + "<script>" + "var a={};" * statements
             + "</script></body></html>"
         )
         self._HTML, saved = interstitial, self._HTML
@@ -7904,7 +8234,7 @@ class TestPostSolvePassthroughLanding:
                     url,
                     url,
                     documents=[(url, 200, interstitial.encode())],
-                    challenge_type="shape",
+                    challenge_type=challenge_type,
                 )
         finally:
             self._HTML = saved
@@ -7970,6 +8300,23 @@ class TestPostSolvePassthroughLanding:
                 "https://metacpan.org/pod/Moose",
                 "superseded",
             ),
+            # The document takes 12 s to come in, or never ends. Its body can be
+            # read once it is complete: asked for sooner, Playwright waits for
+            # that past any deadline.
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/pod/Moose",
+                "slow-document",
+            ),
+            (
+                "fastly",
+                "fastly_client_challenge_2026-12-11.html",
+                "_fs_ch_cp_79UUvfpJ5mWYtLQv",
+                "https://metacpan.org/pod/Moose",
+                "endless-document",
+            ),
         ],
         ids=[
             "fastly-document",
@@ -7979,6 +8326,8 @@ class TestPostSolvePassthroughLanding:
             "reload-failed",
             "document-offering-a-download",
             "reload-superseded",
+            "slow-document",
+            "endless-document",
         ],
     )
     def test_a_solve_waits_for_the_reload_unless_it_became_a_download(
@@ -8032,7 +8381,7 @@ class TestPostSolvePassthroughLanding:
                 sent.frame = frame
             return sent
 
-        def answered(body, sent=None):
+        def answered(body, sent=None, comes_in=True):
             doc = MagicMock()
             doc.request = state["reload"] if sent is None else sent
             doc.url = doc.request.url
@@ -8045,12 +8394,21 @@ class TestPostSolvePassthroughLanding:
                 content_type = "text/html; charset=utf-8"
             doc.all_headers.return_value = {"content-type": content_type}
             doc.headers_array.return_value = []
+            if not comes_in:
+                doc.body.side_effect = AssertionError("waits for the end of it")
+                state["coming in"] = doc
             fire("response", doc)
             if sent is None:
                 state["reload"] = None
+            if comes_in:
+                fire("requestfinished" if body else "requestfailed", doc.request)
 
         def tick(seconds=0):
             clock[0] += max(seconds, 0.25)
+            doc = state.get("coming in")
+            if doc and answer == "slow-document" and clock[0] - start >= 12:
+                doc.body.side_effect = state["coming in"] = None
+                fire("requestfinished", doc.request)
             if state["reload"] is None or clock[0] - start < 1:
                 return
             if answer in ("document", "document-offering-a-download"):
@@ -8062,6 +8420,9 @@ class TestPostSolvePassthroughLanding:
                         "download",
                         MagicMock(url="https://metacpan.org/release/Moose.tar.gz"),
                     )
+            elif answer in ("slow-document", "endless-document"):
+                answered(document.encode(), comes_in=False)
+                state["shown"] = document[:2000]
             elif answer == "download":
                 answered(None)
                 fire("download", MagicMock(url=reported))
@@ -8115,15 +8476,21 @@ class TestPostSolvePassthroughLanding:
                 reported,
                 documents=[(reported, 200, interstitial.encode())],
                 challenge_type=challenge_type,
+                timeout=40 if answer in ("slow-document", "endless-document") else 5,
             )
         assert result.cookies == self._CLEARANCE
-        if answer in ("document", "document-offering-a-download"):
+        if answer == "slow-document":
+            assert clock[0] - start < 13
+        if answer in ("document", "document-offering-a-download", "slow-document"):
             assert result.response is not None
             assert result.response.status == 200
             assert result.response.body == document.encode()
             return
         assert result.response is None
-        if answer in (None, "superseded"):
+        if answer == "endless-document":
+            # Time is left for the replay.
+            assert clock[0] - start < 26
+        elif answer in (None, "superseded"):
             assert clock[0] - start < 6
         else:
             # Not the whole 5 s window.
@@ -8539,6 +8906,62 @@ class TestWaitForDataDome:
 
         assert wait_for_datadome(solver, page, 10000) is False
 
+    @pytest.mark.parametrize(
+        ("kind", "gone_after", "status", "solved", "seconds"),
+        [
+            ("interstitial", 9, 200, True, 14),
+            ("interstitial", 9, 404, True, 14),
+            # Another gate's page behind it, for its own handler.
+            ("interstitial", 9, 403, True, 14),
+            # DataDome's own next page.
+            ("interstitial", 9, "403 captcha-delivery", False, 121),
+            ("interstitial", 999, 403, False, 35),
+            ("captcha", 999, 403, False, 7),
+        ],
+    )
+    def test_datadomes_own_check_is_given_its_time_and_a_captcha_is_not(
+        self, kind, gone_after, status, solved, seconds
+    ):
+        # mouser.com, 2026-12-24, on a busy machine: DataDome's automatic
+        # check took more than 5 s and was taken for a captcha, once with the
+        # product page already loading behind it.
+        from wafer.browser._datadome import wait_for_datadome
+
+        now = [100.0]
+        frame = MagicMock(url=f"https://geo.captcha-delivery.com/{kind}/?cid=x")
+
+        class Page(MagicMock):
+            frames = property(
+                lambda self: [frame] if now[0] < 100 + gone_after else []
+            )
+
+        def navigating(_page):
+            # The page it reloads into goes on by script, answered 2 s later.
+            return 100 + gone_after <= now[0] < 102 + gone_after
+
+        code, _, script = str(status).partition(" ")
+
+        def read(expression):
+            if navigating(None):
+                pytest.fail("the page was read under an unanswered navigation")
+            if expression == _DOCUMENT_HEAD:
+                return json.dumps([300, f"<title>Refused</title>{script}"])
+            return "complete" if "readyState" in expression else int(code)
+
+        page = Page(url="https://www.mouser.com/")
+        page.context.cookies.return_value = [self._DD_COOKIE]
+        page.evaluate.side_effect = read
+        solver = MagicMock()
+        solver._replay_browse_chunk.side_effect = lambda page, state, chunk: (
+            now.__setitem__(0, now[0] + chunk)
+        )
+        with (
+            patch("time.monotonic", side_effect=lambda: now[0]),
+            patch("wafer.browser._solver._navigation_pending", navigating),
+        ):
+            assert wait_for_datadome(solver, page, 120000) is solved
+        assert now[0] - 100 <= seconds
+
     @staticmethod
     def _met_no_challenge(cookies, displayed_status):
         """Run the handler on a page that never shows DataDome's iframe."""
@@ -8686,6 +9109,56 @@ class TestWaitForImperva:
         mock_mono.side_effect = [0.0, 5.0, 15.0]
 
         assert wait_for_imperva(solver, page, 10000) is False
+
+    @pytest.mark.parametrize("answers,token_at,ends", [
+        # support.lutron.com's check took half a second, the first mouse
+        # movement longer: its cookie was there at the first look and stayed as
+        # it was, so the solve waited out its time on the page asked for
+        # (2026-12-25). The same with a file, which Chrome saves unread.
+        (["page"], 0, (0, 1)),
+        (["file"], 0, (0, 1)),
+        # A page without a check has the sensor too, and the cookie it earns
+        # is what later requests need.
+        (["page"], 2, (2, 4)),
+        (["page"], None, (5, 6)),
+        # It can go on to the check by itself, 2 s later.
+        (["page", "check"], 8, (8, 10)),
+        (["check"], 0, None),
+    ])
+    def test_the_sites_own_answer_ends_it(self, answers, token_at, ends):
+        from wafer.browser._imperva import wait_for_imperva
+
+        check = Path(__file__).parent / "fixtures"
+        bodies = {
+            "page": b"<html><body>" + b"Diva smart dimmer " * 200 + b"</body></html>",
+            "check": (
+                check / "lutron_imperva_interstitial_2026-12-09.html"
+            ).read_bytes(),
+            "file": RuntimeError("No resource with given identifier found"),
+        }
+        clock, documents, page, solver = [0.0], [], MagicMock(), MagicMock()
+
+        def moves(_page=None, _state=None, seconds=0.0):
+            clock[0] += seconds
+            if len(documents) < len(answers) and clock[0] >= 2 * len(documents):
+                document = MagicMock()
+                document.body.side_effect = [bodies[answers[len(documents)]]] * 99
+                document.all_headers.return_value = {"content-type": "text/html"}
+                document.headers_array.return_value = []
+                documents.append(("https://support.lutron.com/us/en", 200, document))
+
+        moves()
+        solver._replay_browse_chunk.side_effect = moves
+        page.context.cookies.side_effect = lambda: [
+            {"name": "reese84", "value": "3:mI5J"}
+        ] * (token_at is not None and clock[0] >= token_at)
+        with patch(
+            "wafer.browser._imperva.time.monotonic", side_effect=lambda: clock[0]
+        ):
+            seen = wait_for_imperva(solver, page, 10000, documents=documents)
+        assert seen is (ends is not None)
+        if ends:
+            assert ends[0] <= clock[0] < ends[1]
 
 
 class TestSolveImpervaEmbedder:
@@ -10748,14 +11221,14 @@ class TestTmdClearanceEvidence:
             "height": 10,
         }
         state = MagicMock(current_x=1, current_y=2)
-        deadline = time.monotonic() + 0.05
+        deadline = time.monotonic() + 2
 
         assert _click_element(
             solver, page, state, frame, ".recaptcha-checkbox-border", deadline
         )
         assert solver._replay_path.call_args.kwargs["deadline"] == deadline
         timeout = frame.locator.return_value.bounding_box.call_args.kwargs["timeout"]
-        assert 1 <= timeout <= 50
+        assert 1 <= timeout <= 2_000
 
     @patch("wafer.browser._recaptcha.time.sleep")
     def test_checkbox_click_stops_when_path_replay_exhausts_deadline(self, mock_sleep):
@@ -12715,10 +13188,12 @@ class TestBrowserSolveTimeout:
         holder.start()
         assert held.wait(2), "holder thread failed to take the lock"
 
-        result = {}
+        result, report = {}, {}
 
         def _run():
-            result["value"] = solver.render("https://example.com/", timeout=0.3)
+            result["value"] = solver.render(
+                "https://example.com/", timeout=0.3, report=report
+            )
 
         worker = threading.Thread(target=_run, daemon=True)
         t0 = time.monotonic()
@@ -12734,6 +13209,7 @@ class TestBrowserSolveTimeout:
             "render() hung on a busy lock (regression: unbounded acquire)"
         )
         assert result["value"] is None
+        assert report == {"navigated": False}
         assert elapsed < 3.0
 
     def test_render_timeout_is_bounded_by_the_request_budget(self):
@@ -12827,10 +13303,11 @@ class TestHeadlessPatchVerification:
         finally:
             solver.close(timeout=5)
 
-    def test_silent_when_patches_took_effect(self, caplog):
+    @pytest.mark.parametrize("depth", [30, 24])
+    def test_silent_when_patches_took_effect(self, caplog, depth):
         solver = BrowserSolver(headless=True)
         try:
-            page = self._page(1368, 1366, 30)
+            page = self._page(1368, 1366, depth)
             with caplog.at_level(logging.WARNING, logger="wafer"):
                 solver._verify_headless_patches(page)
             assert "did not apply" not in caplog.text
@@ -12860,13 +13337,17 @@ class TestHeadlessPatchVerification:
         finally:
             solver.close(timeout=5)
 
-    @pytest.mark.parametrize("challenge_type", ["akamai", "kasada"])
+    @pytest.mark.parametrize("challenge_type,platform", [
+        ("akamai", "darwin"), ("kasada", "darwin"), ("datadome", "linux"),
+    ])
     def test_a_page_left_unpatched_on_purpose_is_not_reported(
-        self, caplog, challenge_type
+        self, caplog, challenge_type, platform
     ):
         # Kasada and Akamai pages get no window patch (their challenge JS
         # detects its toString wrapper); the warning claimed an init script
         # "registered but never ran" on a chewy.com Akamai solve (2026-10-06).
+        # The script fixes a Mac's window: every headless Linux page was
+        # reported (2026-12-25).
         solver = BrowserSolver(headless=True)
         solver._browser_ua = "Mozilla/5.0 Chrome/154.0.0.0"
         solver._browser = MagicMock()
@@ -12874,7 +13355,8 @@ class TestHeadlessPatchVerification:
         page._wafer_headless_patched = False
         page.viewport_size = {"width": 1536, "height": 864}
         try:
-            solver._setup_headless_patches(page, challenge_type=challenge_type)
+            with patch("wafer.browser._solver.sys.platform", platform):
+                solver._setup_headless_patches(page, challenge_type=challenge_type)
             assert page._wafer_window_patch is False
             with caplog.at_level(logging.WARNING, logger="wafer"):
                 solver._verify_headless_patches(page)
@@ -12891,7 +13373,8 @@ class TestHeadlessPatchVerification:
         page._wafer_headless_patched = False
         page.viewport_size = {"width": 1366, "height": 768}
         try:
-            solver._setup_headless_patches(page, challenge_type="datadome")
+            with patch("wafer.browser._solver.sys.platform", "darwin"):
+                solver._setup_headless_patches(page, challenge_type="datadome")
             assert page._wafer_window_patch is True
         finally:
             solver._browser = None
@@ -13811,7 +14294,7 @@ class TestRenderChallengeBudget:
 
         def worker(
             url, timeout=None, max_size=None, *, _deadline=None, _budget=None,
-            cookies=None,
+            cookies=None, report=None,
         ):
             if extend:
                 _budget["deadline"] = _budget["challenge_deadline"]
@@ -13835,6 +14318,26 @@ class TestRenderChallengeBudget:
             assert solver.render("https://x.test/", 0.3, challenge_budget=5) is None
         finally:
             solver.close(timeout=5)
+
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    def test_a_render_out_of_time_gives_the_refusal_it_had(self, asynchronous):
+        solver = BrowserSolver(solve_timeout=300)
+
+        def worker(*_args, _budget=None, **_kwargs):
+            _budget.update(refused="refused", deadline=0.0)
+
+        def submit(callback, *args, **kwargs):
+            callback(*args, **kwargs)
+            return Future()  # still at work when the time is up
+
+        solver._render_on_worker = worker
+        with patch.object(solver, "_submit_on_worker", side_effect=submit):
+            if asynchronous:
+                result = asyncio.run(solver.arender("https://x.test/", 30))
+            else:
+                result = solver.render("https://x.test/", 30)
+        solver.close()
+        assert result == "refused"
 
     def test_arender_waits_for_an_extended_worker(self):
         solver = self._solver_whose_worker_extends(True, 0.6)
@@ -14026,9 +14529,18 @@ class TestRenderOnWorker:
         return solver, context, page
 
     @staticmethod
-    def _run(solver, context, *, asked="https://spa.example.com/", **kwargs):
+    def _run(
+        solver, context, *, asked="https://spa.example.com/", seeds=None, **kwargs
+    ):
+        """*seeds* takes the cookies each browser context began with."""
+
+        def create(*_args, cookies=None, **_kwargs):
+            if seeds is not None:
+                seeds.append(cookies)
+            return context
+
         with (
-            patch.object(solver, "_create_context", return_value=context),
+            patch.object(solver, "_create_context", side_effect=create),
             patch.object(solver, "_setup_headless_patches"),
             patch.object(solver, "_verify_headless_patches"),
             patch("wafer.browser._solver._RENDER_POLL_INTERVAL", 0.0),
@@ -14200,6 +14712,34 @@ class TestRenderOnWorker:
         assert result.response.status == 404
         assert result.response.body == b""
 
+    @pytest.mark.parametrize("answer", ["file", "pdf", "nothing"])
+    def test_a_url_that_is_no_page_is_not_answered_with_chromes_own(self, answer):
+        # Chrome saves a file and shows nothing for a 204, which leaves the
+        # blank page the context began with, and shows a PDF in a viewer page
+        # of its own. Each came back as a 200 page (loopback, 2026-12-25).
+        solver, context, page = self._setup(
+            nav_status=204 if answer == "nothing" else 200,
+            page_url=None if answer == "pdf" else "about:blank",
+            dom="<html><head></head><body></body></html>",
+            content_type="application/pdf" if answer == "pdf" else "text/html",
+            raw_body=b"<!DOCTYPE html><embed name='viewer'>",
+        )
+        if answer == "file":
+            handlers = {}
+            page.on.side_effect = lambda event, fn: handlers.__setitem__(event, fn)
+
+            def goto(url, **_kwargs):
+                handlers["response"](_fake_document_response(url, 200))
+                handlers["download"](MagicMock(url=url))
+                raise RuntimeError("Download is starting")
+
+            page.goto.side_effect = goto
+        result = self._run(solver, context, timeout=5)
+        if answer == "nothing":
+            assert (result.response.status, result.response.body) == (204, b"")
+        else:
+            assert result is None
+
     def test_a_failed_navigation_away_from_an_http_error_is_not_its_answer(self):
         # The 404 page had a body, so Chrome showed it; its script then went on
         # to a page that failed at the network, whose error page this is.
@@ -14261,6 +14801,7 @@ class TestRenderOnWorker:
             "Just a moment...</body></html>"
         )
         solver, context, page = self._setup(dom=interstitial, nav_status=403)
+        page.evaluate.side_effect = lambda *_: len(page.content.return_value)
         handlers = {}
         page.on.side_effect = lambda event, fn: handlers.__setitem__(event, fn)
         replayed = "<html><body>" + "replayed page " * 1000 + "</body></html>"
@@ -14317,6 +14858,15 @@ class TestRenderOnWorker:
             self._solve_landing_on(
                 "https://spa.example.com/", 200, results,
                 guard=guard, max_size=10 * 1024 * 1024,
+            )
+
+    def test_a_page_its_script_grew_past_the_size_cap_raises(self):
+        # Nothing over the cap was transferred, so the guard saw nothing, and
+        # the challenge from before the solve went out in the page's place.
+        results = "<html><body>" + "search results " * 1000 + "</body></html>"
+        with pytest.raises(ResponseTooLarge):
+            self._solve_landing_on(
+                "https://spa.example.com/", 200, results, max_size=5_000
             )
 
     def test_a_small_page_left_in_place_is_replayed(self):
@@ -14544,6 +15094,109 @@ class TestRenderOnWorker:
         # challenge; never a file.
         assert result.response.body == interstitial.encode()
 
+    @pytest.mark.parametrize("redirected", [False, True])
+    def test_a_file_behind_a_refusal_leaves_the_refusals_own_status(
+        self, redirected
+    ):
+        """Chrome saved the file and went on showing Mouser's denial, which
+        render paired with the file's 200: the session took the denial for the
+        page (loopback, Chrome 159, 2026-12-25)."""
+        url = "https://www.mouser.com/datasheet/lm358.zip"
+        saved_from = "https://files.mouser.com/lm358.zip" if redirected else url
+        denial = _MOUSER_DENIAL.read_text()
+        solver, context, page = self._setup(dom=denial, url=url, nav_status=403)
+        listeners = []
+        page.on.side_effect = lambda event, fn: listeners.append((event, fn))
+        clock = [1000.0]
+
+        def fire(event, payload):
+            for name, fn in list(listeners):
+                if name == event:
+                    fn(payload)
+
+        def download():
+            saved = _fake_document_response(
+                saved_from, 200, content_type="application/zip"
+            )
+            if redirected:
+                hop = _fake_document_response(url, 302)
+                saved.request.redirected_from = hop.request
+                fire("response", hop)
+            fire("response", saved)
+            fire("download", MagicMock(url=saved_from))
+
+        def goto(*_args, **_kwargs):
+            if page.goto.call_count > 1:
+                download()
+                raise RuntimeError("Download is starting")
+            refusal = _fake_document_response(url, 403)
+            refusal.all_headers.return_value = dict(_MOUSER_DENIAL_HEADERS)
+            fire("response", refusal)
+            with patch.object(_MAIN_FRAME, "url", url):
+                fire("framenavigated", page.main_frame)
+            return refusal
+
+        page.goto.side_effect = goto
+        with (
+            patch.object(
+                solver, "_dispatch_challenge",
+                side_effect=lambda *_a, **_k: download() or True,
+            ),
+            patch(
+                "wafer.browser._solver.idle",
+                side_effect=lambda seconds=0: clock.__setitem__(
+                    0, clock[0] + max(seconds, 0.25)
+                ),
+            ),
+            patch(
+                "wafer.browser._solver.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+        ):
+            result = self._run(solver, context, asked=url, timeout=60)
+        assert result.response.body == denial.encode()
+        assert result.response.status == 403
+        # Not the 30 s post-solve window.
+        assert clock[0] - 1000.0 < 5
+
+    @pytest.mark.parametrize(
+        ("answered", "then_at", "status"),
+        [
+            # A page that changes its own address replaces no document.
+            (204, "https://spa.example.com/item?view=2", 200),
+            # An empty error answer does: Chrome shows a page of its own.
+            (404, "chrome-error://chromewebdata/", 404),
+        ],
+    )
+    def test_the_status_is_the_shown_documents(self, answered, then_at, status):
+        url = "https://spa.example.com/item"
+        solver, context, page = self._setup(url=url)
+        listeners = []
+        page.on.side_effect = lambda event, fn: listeners.append((event, fn))
+
+        def fire(event, payload):
+            for name, fn in list(listeners):
+                if name == event:
+                    fn(payload)
+
+        def goto(*_args, **_kwargs):
+            shown = _fake_document_response(url, 200)
+            for response, address in (
+                (shown, url),
+                (
+                    _fake_document_response("https://spa.example.com/x", answered),
+                    then_at,
+                ),
+            ):
+                fire("response", response)
+                with patch.object(_MAIN_FRAME, "url", address):
+                    fire("framenavigated", _MAIN_FRAME)
+            return shown
+
+        page.goto.side_effect = goto
+        result = self._run(solver, context, asked=url, timeout=5)
+        assert result.response.status == status
+
     @pytest.mark.parametrize("when", ["before-the-first-read", "after-the-token"])
     def test_the_dom_is_not_read_while_the_page_navigates(self, when):
         """Fastly's runner reloads the page 0.3 s after its interstitial loads,
@@ -14595,7 +15248,7 @@ class TestRenderOnWorker:
                 state["shown"] = document
                 fire("response", answer)
 
-        def content():
+        def content(*_args):
             if state["reload"] is not None:
                 # Playwright waits for the navigation to commit.
                 reads_under_navigation.append(clock[0])
@@ -14623,7 +15276,7 @@ class TestRenderOnWorker:
 
         page.goto.side_effect = goto
         page.content.side_effect = content
-        page.evaluate.side_effect = lambda *_args: len(state["shown"])
+        page.evaluate.side_effect = lambda *_args: len(content())
         with (
             patch.object(solver, "_dispatch_challenge", side_effect=solve),
             patch("wafer.browser._solver.idle", side_effect=tick),
@@ -14866,7 +15519,7 @@ class TestRenderOnWorker:
             solver.close()
 
 
-_MAIN_FRAME = object()
+_MAIN_FRAME = SimpleNamespace(url=None)
 
 
 def _fake_document_response(
@@ -15283,21 +15936,47 @@ class TestInPlaceChallengeClassification:
         assert without_headers == "generic_js"
         assert d.call_args[0][1] == "akamai"
 
-    def test_render_preserves_explicit_mouser_denial(self):
+    @pytest.mark.parametrize("cleared", [True, False])
+    def test_render_solves_mouser_denial_in_place(self, cleared):
         url = "https://www.mouser.com/"
         body = _MOUSER_DENIAL.read_text()
         response = self._document_setting(url, 403, [])
         response.all_headers.return_value.update(_MOUSER_DENIAL_HEADERS)
         solver = self._solver()
         try:
-            with patch.object(solver, "_dispatch_challenge") as dispatch:
-                assert not solver._solve_challenge_in_place(
+            with patch.object(
+                solver, "_dispatch_challenge", return_value=cleared
+            ) as dispatch:
+                assert solver._solve_challenge_in_place(
                     MagicMock(), url, body, time.monotonic() + 30, 403,
                     response=response,
-                )
-                dispatch.assert_not_called()
+                ) is cleared
+                assert dispatch.call_args[0][1] == "akamai_denied"
         finally:
             solver.close()
+
+    def test_render_works_on_mouser_denial_without_letting_it_settle(self):
+        # It never changes by itself, and settling took 4 to 5 s of every
+        # browser context's time (2026-12-24).
+        url, dom = "https://www.mouser.com/", _MOUSER_DENIAL.read_text()
+        solver, context, page = TestRenderOnWorker._setup(
+            dom=dom, nav_status=403, url=url
+        )
+        page.goto().all_headers.return_value = dict(_MOUSER_DENIAL_HEADERS)
+        page.evaluate.side_effect = lambda expression, *_: (
+            json.dumps([len(dom), dom[:10000]])
+            if expression == _DOCUMENT_HEAD
+            else len(dom)
+        )
+        settled = []
+
+        def handler(_page, challenge, *_args, **_kwargs):
+            settled.append((challenge, page.wait_for_load_state.called))
+            return False
+
+        with patch.object(solver, "_dispatch_challenge", side_effect=handler):
+            TestRenderOnWorker._run(solver, context, asked=url, timeout=5)
+        assert settled == [("akamai_denied", False)]
 
     def test_a_200_pages_cookies_stay_out_of_the_blocking_status_fallback(self):
         # Akamai sets _abck on every page; at a 403 the server never sent,
@@ -15341,43 +16020,420 @@ class TestRenderMeetsDataDomeOnSwiftShader:
         "<html><body><script src='https://ct.captcha-delivery.com/c.js'>"
         "</script></body></html>"
     )
+    _KASADA = (
+        "<html><head></head><body><script>window.KPSDK={};</script>"
+        "<script src='/149e/2d20/ips.js?KP_UIDz=redacted'></script></body></html>"
+    )
+    _BEHAVIORAL = (
+        '<html><body><div id="sec-if-cpt-container"></div>'
+        '<div class="behavioral-content"></div></body></html>'
+    )
 
-    def _render(self, *, platform, gpu):
-        solver, context, page = TestRenderOnWorker._setup(
-            dom=self._DOM, nav_status=403
-        )
+    def _render(
+        self, *, platform, gpu, dom=_DOM, status=403, starts_over=0, timeout=30,
+        cancelled=False, late_answer=None, then_lost=False, refused_first=False,
+        late=False, **render
+    ):
+        solver, context, page = TestRenderOnWorker._setup(dom=dom, nav_status=status)
         # DataDome's 403 sets its own cookie, which is what names it.
         refusal = page.goto()
         refusal.headers_array.return_value = [
             {"name": "set-cookie", "value": "datadome=refused; Path=/"}
-        ]
+        ] if status == 403 else []
+
+        asked = []
+
+        def handler(*_args, **_kwargs):
+            page._wafer_restart = len(asked) < starts_over and page._wafer_may_restart
+            page._wafer_restart_without_webgl = page._wafer_restart
+            asked.append(page._wafer_restart)
+            solver._browser_interrupted = cancelled
+            if late_answer is not None:
+                answer = _fake_document_response(page.url, late_answer)
+                for event, listener in [call.args for call in page.on.call_args_list]:
+                    if event == "response":
+                        listener(answer)
+            return False
+
         solver._linux_gpu = gpu
         modes = []
+        answered = page.goto.side_effect
+
+        def emit(event, value):
+            for name, listener in [on.args for on in page.on.call_args_list]:
+                if name == event:
+                    listener(value)
+
+        def refused(*_args, **_kwargs):
+            answer = _fake_document_response(page.url, 429)
+            emit("response", answer)
+            return answer
+
+        def not_answered_yet(*_args, **_kwargs):
+            emit("request", refusal.request)
+            raise TimeoutError
 
         def ensure(_deadline=None, *, webgl=None):
             modes.append(webgl)
             solver._browser_webgl = webgl
+            if refused_first:
+                first = len(modes) == 1
+                page.goto.side_effect = refused if first else answered
+                page.content.return_value = "<html>no</html>" if first else dom
+            if late:
+                page.goto.side_effect = not_answered_yet
+            if then_lost and len(modes) > 1:
+                page.goto.side_effect = RuntimeError("net::ERR_CONNECTION_RESET")
+                page.url = "chrome-error://chromewebdata/"
 
         with (
             patch("wafer.browser._solver.sys.platform", platform),
             patch.object(solver, "_ensure_browser", side_effect=ensure),
-            patch.object(solver, "_dispatch_challenge", return_value=False) as solve,
+            patch.object(solver, "_dispatch_challenge", side_effect=handler) as solve,
+            patch.object(
+                solver, "_wait_for_hydration",
+                side_effect=lambda *_a, **_k: late and emit("response", refusal),
+            ),
         ):
-            result = TestRenderOnWorker._run(solver, context, timeout=5)
+            result = TestRenderOnWorker._run(
+                solver, context, timeout=timeout, **render
+            )
         return modes, solve.call_count, result
 
-    def test_starts_over_without_webgl(self):
-        modes, solves, result = self._render(platform="linux", gpu=False)
+    @pytest.mark.parametrize("timeout,launches", [(30, [True, False]), (5, [True])])
+    @pytest.mark.parametrize("kasada", [False, True])
+    def test_starts_over_without_webgl_while_there_is_time(
+        self, kasada, timeout, launches
+    ):
+        status = 429 if kasada else 403
+        modes, solves, result = self._render(
+            platform="linux", gpu=False, timeout=timeout, status=status,
+            **({"dom": self._KASADA} if kasada else {}),
+        )
+        assert modes == launches
+        # DataDome's handler only ever sees the browser it will accept. Some
+        # sites' Kasada takes SwiftShader (www.hyatt.com), so with no time for
+        # another browser it is worked on in this one.
+        assert solves == (1 if kasada else len(launches) - 1)
+        assert result.response.status == status
+
+    def test_a_cancelled_render_does_not_start_over(self):
+        modes, _, result = self._render(
+            platform="linux", gpu=False, status=200, dom=self._BEHAVIORAL,
+            starts_over=9, cancelled=True,
+        )
+        assert modes == [True]
+        assert result is None
+
+    def test_a_failed_solve_keeps_the_page_with_its_own_status(self):
+        # The page is read before the handler runs. One that asked again and
+        # was answered 200 with no time left sent the refusal out as a 200.
+        _, _, result = self._render(platform="darwin", gpu=None, late_answer=200)
+        assert result.response.status == 403
+        assert b"captcha-delivery" in result.response.body
+
+    @pytest.mark.parametrize("starts_over", [1, 0])
+    def test_the_fresh_context_is_another_visitor(self, starts_over):
+        """Also when the handler just fails: the refused visitor's cookies can
+        be why. A context that started without any gets no second one for it."""
+        seeds = []
+        self._render(
+            platform="darwin", gpu=None, starts_over=starts_over, seeds=seeds,
+            cookies=[
+                {"name": name, "value": "x", "url": "https://spa.example.com/"}
+                for name in ("_abck", "datadome", "currency")
+            ],
+        )
+        assert [[c["name"] for c in seed] for seed in seeds] == [
+            ["_abck", "datadome", "currency"], ["currency"]
+        ]
+
+    @pytest.mark.parametrize("dom,status,worked_on", [
+        # The check page only asks for the visitor's proof again.
+        (_BEHAVIORAL, 200, 2),
+        ("<html><p>no</p></html>", 429, 0),
+    ])
+    def test_a_visitor_that_is_not_welcome_starts_over_at_once(
+        self, dom, status, worked_on
+    ):
+        """No time was left for the stranger that the render used to begin with.
+        That one gets the browser a stranger gets."""
+        seeds = []
+        modes, solves, _ = self._render(
+            platform="linux", gpu=False, dom=dom, status=status, seeds=seeds,
+            cookies=[{"name": "_abck", "value": "x", "url": "https://spa.example.com/"}],
+        )
+        assert [[c["name"] for c in seed] for seed in seeds] == [["_abck"], []]
+        assert modes == [True, True]
+        assert solves == worked_on
+
+    def test_a_site_that_answers_late_has_not_refused_its_visitor(self):
+        """The render started over as a stranger when half of its time was up, and
+        ran out of time as that one: every other render of a slow site failed."""
+        seeds = []
+        _, _, result = self._render(
+            platform="darwin", gpu=None, dom="<html><p>page</p></html>", status=200,
+            late=True, seeds=seeds,
+            cookies=[{"name": "_abck", "value": "x", "url": "https://spa.example.com/"}],
+        )
+        assert result.response.status == 200
+        assert [[c["name"] for c in seed] for seed in seeds] == [["_abck"]]
+
+    @pytest.mark.parametrize("status,refused_first,timeout,welcome", [
+        (200, False, 30, True),
+        (403, False, 5, False),
+        # The page was the stranger's, after that visitor's refusal.
+        (200, True, 30, False),
+    ])
+    def test_says_whether_the_visitor_it_came_back_as_was_welcome(
+        self, status, refused_first, timeout, welcome
+    ):
+        report = {}
+        self._render(
+            platform="darwin", gpu=None, dom="<html><p>page</p></html>",
+            status=status, refused_first=refused_first, timeout=timeout,
+            report=report,
+            cookies=[{"name": "_abck", "value": "x", "url": "https://spa.example.com/"}],
+        )
+        assert report == {"navigated": True, "welcome": welcome}
+
+    def test_datadomes_cookie_comes_back_in_a_browser_it_accepts(self):
+        modes, _, _ = self._render(
+            platform="linux", gpu=False, status=200, dom="<html><p>page</p></html>",
+            cookies=[
+                {"name": "datadome", "value": "x", "url": "https://spa.example.com/"}
+            ],
+        )
+        assert modes == [False]
+
+    def test_a_refusal_is_kept_when_the_fresh_context_gets_nothing(self):
+        # The site had answered, and the caller was told the connection failed.
+        modes, _, result = self._render(
+            platform="linux", gpu=False, starts_over=1, then_lost=True
+        )
         assert modes == [True, False]
-        # The handler only ever sees the browser DataDome will accept.
-        assert solves == 1
-        assert result is not None
+        assert result.response.status == 403
+        assert b"captcha-delivery" in result.response.body
+
+    @pytest.mark.parametrize("starts_over,launches", [
+        (1, [True, False]),
+        (9, [True] + [False] * _FRESH_CONTEXTS["akamai_denied"]),
+    ])
+    def test_starts_over_when_akamais_handler_asks(self, starts_over, launches):
+        modes, solves, _ = self._render(
+            platform="linux", gpu=False, dom=self._BEHAVIORAL, status=200,
+            starts_over=starts_over,
+        )
+        assert modes == launches
+        assert solves == len(launches)
 
     @pytest.mark.parametrize("platform,gpu", [("linux", True), ("darwin", None)])
     def test_solves_in_place_elsewhere(self, platform, gpu):
         modes, solves, _ = self._render(platform=platform, gpu=gpu)
         assert modes == [True]
         assert solves == 1
+
+
+class TestChromeWentAway:
+    """Chrome crashed, or macOS quit it, or its tab crashed, in the middle of the
+    work: the request failed for good, though the next one got a new Chrome
+    (2026-12-25)."""
+
+    _URL = "https://www.homedepot.com/c/Return_Policy"
+    _CHECK = (
+        '<html><body><div id="sec-if-cpt-container"></div>'
+        '<div class="behavioral-content"></div></body></html>'
+    )
+
+    def _work(
+        self, what, goes, *, at="new_page", timeout=30, given_up=False,
+        told_to_quit=False, tab_only=False, challenge="generic_js", **kwargs
+    ):
+        """Solve or render in a Chrome that goes away *at* that call, in each
+        launch in *goes*: at once, or *told_to_quit*, when its pages go first.
+        *tab_only*: the tab crashes and Chrome runs on. *at* "solving": the page
+        is a challenge until then."""
+        solver, context, page = TestRenderOnWorker._setup(
+            url=self._URL,
+            cookies=[{"name": "_abck", "value": "y", "domain": ".homedepot.com"}],
+        )
+        its_own, answer = page.content.return_value, page.goto()
+        launches, seeds, report = [], [], {}
+        alive = [False]
+        solver._browser.is_connected.side_effect = lambda: alive[0]
+
+        def ensure(_deadline=None, **_kwargs):
+            if not alive[0] or solver._tab_crashed:
+                launches.append(len(launches) + 1)
+                alive[0] = True
+                solver._tab_crashed = False
+                context.pages = [page]
+                context.cookies.side_effect = None
+                challenged = at == "solving" and launches[-1] in goes
+                page.content.return_value = self._CHECK if challenged else its_own
+                answer.status = 403 if challenged else 200
+
+        def create(cookies=None):
+            seeds.append([cookie["name"] for cookie in cookies or ()])
+            return context
+
+        def goes_away():
+            alive[0] = False
+            return []
+
+        def call(name, answer):
+            def made(*_args, **_kwargs):
+                if name == at and launches[-1] in goes:
+                    if tab_only:
+                        # One that crashes while it opens reports nothing.
+                        solver._tab_crashed = name != "new_page"
+                        raise RuntimeError(f"{name}: Target crashed")
+                    context.pages = []
+                    if told_to_quit:
+                        context.cookies.side_effect = goes_away
+                    else:
+                        goes_away()
+                    solver._browser_interrupted = given_up
+                    raise RuntimeError("Target page or browser has been closed")
+                return answer
+
+            return made
+
+        context.new_page.side_effect = call("new_page", page)
+        signed = {"status": 200, "headers": {}, "body": b"{}", "url": self._URL}
+        with (
+            patch.object(solver, "_ensure_browser", side_effect=ensure),
+            patch.object(solver, "_create_context", side_effect=create),
+            patch.object(solver, "_setup_headless_patches"),
+            patch.object(solver, "_verify_headless_patches"),
+            patch.object(
+                solver, "_dispatch_challenge", side_effect=call("solving", True)
+            ),
+            patch("wafer.browser._solver._RENDER_POLL_INTERVAL", 0.0),
+            patch("wafer.browser._kasada.wait_for_kasada_sdk", return_value=True),
+            patch(
+                "wafer.browser._kasada.kasada_api_replay",
+                side_effect=call("replay", signed),
+            ),
+        ):
+            work, asked = solver._render_on_worker, (self._URL,)
+            if what == "solve":
+                work, asked = solver._solve_on_worker, (self._URL, challenge)
+            try:
+                result = work(
+                    *asked, timeout=timeout, report=report,
+                    cookies=[{"name": "_abck", "value": "x", "url": self._URL}],
+                    **kwargs,
+                )
+            finally:
+                solver.close()
+        return result, launches, seeds, report
+
+    @pytest.mark.parametrize("way", [
+        {}, {"told_to_quit": True}, {"tab_only": True},
+        # A render took the challenge its tab had shown for the site's answer.
+        {"tab_only": True, "at": "solving"},
+    ])
+    @pytest.mark.parametrize("what", ["solve", "render"])
+    def test_the_work_goes_on_in_a_new_one(self, what, way):
+        result, launches, seeds, report = self._work(what, goes=[1], **way)
+        assert result is not None
+        assert launches == [1, 2]
+        if what == "render":
+            assert b"rendered content" in result.response.body
+        # The site has turned nobody away: its visitor comes back once more.
+        assert seeds == [["_abck"], ["_abck"]]
+        assert report["navigated"] is True
+
+    @pytest.mark.parametrize("what", ["solve", "render"])
+    @pytest.mark.parametrize("goes,given_up,timeout,launches", [
+        ([1, 2, 3], False, 30, [1, 2]),
+        ([1], False, 3, [1]),
+        # The caller's time was up, so wafer itself had Chrome closed.
+        ([1], True, 30, [1]),
+    ])
+    def test_but_only_once_and_while_there_is_time(
+        self, what, goes, given_up, timeout, launches
+    ):
+        result, launched, _, report = self._work(
+            what, goes, timeout=timeout, given_up=given_up
+        )
+        assert result is None
+        assert launched == launches
+        # No answer of the site's, so its visitor is not taken for refused.
+        assert not report.get("navigated")
+        assert "welcome" not in report
+
+    @pytest.mark.parametrize("timeout,came_as", [(3, [["V"]]), (30, [["V"], []])])
+    @pytest.mark.parametrize("what", ["solve", "render"])
+    def test_a_refusal_before_it_went_away_counts(self, what, timeout, came_as):
+        """The visitor the site had turned away was kept, or sent once more, and
+        a render lost the refusal it returns when nothing better comes."""
+        from wafer.browser._solver import _RenderStartsOver
+
+        solver = BrowserSolver()
+        solver._browser = MagicMock()
+        came, report = [], {}
+
+        def once(*_args, cookies=None, report=None, restart=None, **_kwargs):
+            came.append([cookie["value"] for cookie in cookies])
+            solver._browser.is_connected.return_value = False
+            if len(came) > 1:
+                return None
+            report["navigated"] = True
+            if what == "render":
+                over = _RenderStartsOver(webgl=True)
+                over.refused = "the refusal"
+                raise over
+            restart["wanted"] = True
+            solver._browser.is_connected.return_value = True
+            return None
+
+        with patch.object(solver, f"_{what}_once", side_effect=once):
+            result = getattr(solver, f"_{what}_on_worker")(
+                self._URL, timeout=timeout, report=report,
+                cookies=[{"name": "_abck", "value": "V"}],
+            )
+        assert report["navigated"] is True
+        if what == "render":
+            assert result == "the refusal"
+            assert came == came_as
+
+    @pytest.mark.parametrize("closing,launches", [(False, 2), (True, 1)])
+    @pytest.mark.parametrize("dies_in,tab_only", [
+        ("_ensure_browser", False),
+        ("_probe_screenxy_patch", False),
+        ("_probe_screenxy_patch", True),
+    ])
+    def test_a_start_is_tried_again(self, dies_in, tab_only, closing, launches):
+        errors = pytest.importorskip("patchright._impl._errors")
+        solver = BrowserSolver()
+        died = errors.Error("Target crashed") if tab_only else (
+            errors.TargetClosedError()
+        )
+        with (
+            patch.object(solver, "_ensure_browser") as ensure,
+            patch.object(solver, "_probe_screenxy_patch"),
+            patch.object(solver, "_capture_preflight_identity"),
+        ):
+            getattr(solver, dies_in).side_effect = [died, None]
+            if closing:
+                solver.close()
+                with pytest.raises(type(died)):
+                    solver._preflight_on_worker()
+            else:
+                solver.preflight()
+                solver.close()
+        assert ensure.call_count == launches
+
+    @pytest.mark.parametrize("method,launches", [("GET", [1, 2]), ("POST", [1])])
+    def test_a_request_that_may_have_gone_out_is_not_sent_again(self, method, launches):
+        """The signed call of a Kasada API is the caller's own request."""
+        _, launched, _, _ = self._work(
+            "solve", [1], at="replay", challenge="kasada",
+            embedder="https://www.costco.com/", replay={"method": method},
+        )
+        assert launched == launches
 
 
 class TestRenderWarmsAmazon:

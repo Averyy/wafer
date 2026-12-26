@@ -1312,14 +1312,22 @@ def is_akamai_script_refusal(
     )
 
 
+def is_akamai_check_page(body: str | None) -> bool:
+    """Whether *body* is Akamai's behavioral page, which any browser gets and
+    clears by running it."""
+    return any(
+        marker in (body or "")[:10_000]
+        for marker in ("sec-if-cpt", "behavioral-content")
+    )
+
+
 def akamai_turned_away(
     status_code: int, headers: dict[str, str], body: str | None
 ) -> bool:
     """Whether Akamai's edge refused the identity the request came with.
 
     A 403 or 429 with Bot Manager's script-detection cookies. Its behavioral
-    page can carry the same status and is not one: any browser gets that, and
-    clears it by running it.
+    page can carry the same status and is not one.
     """
     set_cookie = headers.get("set-cookie", "")
     return (
@@ -1331,10 +1339,7 @@ def akamai_turned_away(
                 and headers.get("server", "").lower() == "akamaighost"
             )
         )
-        and not any(
-            marker in (body or "")[:10_000]
-            for marker in ("sec-if-cpt", "behavioral-content")
-        )
+        and not is_akamai_check_page(body)
     )
 
 

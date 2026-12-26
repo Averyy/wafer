@@ -10,21 +10,39 @@ wreq reports host-only cookies (no domain).
 import ast
 import asyncio
 import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from wafer import AsyncSession, SyncSession
+from tests.conftest import MockResponse, make_async_session, make_sync_session
+from wafer import AsyncSession, ChallengeDetected, SyncSession, WaferError
 from wafer._brave import BRAVE_COOKIES
-from wafer._cookies import WAF_COOKIE_PREFIXES, is_waf_cookie
+from wafer._cookies import WAF_COOKIE_PREFIXES, CookieCache, is_waf_cookie
 from wafer._solvers import POW_COOKIE_NAME
 from wafer.browser import BrowserSolver, CapturedResponse, SolveResult
 from wafer.browser._solver import _seed_context_cookies
 
 URL = "https://www.shop.test/w/cables.html"
 PIN = "cur=GBP; Domain=.shop.test; Path=/"
+
+
+_PAGE = MockResponse(200, {"content-type": "text/html"}, "<p>page</p>" * 200)
+_CHECK_PAGE = MockResponse(
+    200, {"content-type": "text/html"},
+    '<html><body><div id="sec-if-cpt-container"></div>'
+    '<div class="behavioral-content"></div></body></html>',
+)
+_DENIAL = MockResponse(
+    403,
+    {"content-type": "text/html", "server": "AkamaiGHost", "x-reference-error": "x"},
+    (
+        Path(__file__).parent / "fixtures" / "mouser_akamai_denial_2026-11-20.html"
+    ).read_text(),
+)
 
 
 def _page(url=URL, body=b"<html><body>priced</body></html>"):
@@ -39,6 +57,8 @@ class _RenderSolver:
     def __init__(self, cookies_back=(), response=True):
         self.cookies_back = list(cookies_back)
         self.response = response
+        # Whether a wait for quiet ended on a page of the site's.
+        self.on_a_page = True
         self.render_cookies = []
         self.solve_cookies = []
 
@@ -55,8 +75,10 @@ class _RenderSolver:
         return self._result()
 
     def solve(self, url, challenge_type=None, timeout=None, embedder=None,
-              replay=None, max_size=None, *, cookies=None):
+              replay=None, max_size=None, *, cookies=None, report=None):
         self.solve_cookies.append(cookies)
+        if report is not None:
+            report.update(navigated=True, welcome=self.on_a_page)
         return self._result()
 
     def close(self, timeout=None):
@@ -68,6 +90,20 @@ class _AsyncRenderSolver(_RenderSolver):
         return self.render(url, timeout, max_size, cookies=cookies)
 
 
+class _Wrapper:
+    """Counts what goes to a solver, and hands it on."""
+
+    def __init__(self, solver):
+        self.solver, self.renders = solver, 0
+
+    def render(self, url, *args, **kwargs):
+        self.renders += 1
+        return self.solver.render(url, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.solver, name)
+
+
 class _LegacyRenderSolver(_RenderSolver):
     """A custom solver written before cookies= existed."""
 
@@ -76,9 +112,29 @@ class _LegacyRenderSolver(_RenderSolver):
         return self._result()
 
 
+class _SolverWithoutReport(_RenderSolver):
+    def solve(self, url, challenge_type=None, timeout=None, embedder=None,
+              replay=None, max_size=None, *, cookies=None):
+        return super().solve(url, challenge_type, cookies=cookies)
+
+
 def _session(**kwargs):
     kwargs.setdefault("cache_dir", None)
     return SyncSession(**kwargs)
+
+
+def _abck(visitor, site="shop.test"):
+    return {"name": "_abck", "value": f"{visitor}~0~x", "domain": f".{site}",
+            "path": "/", "expires": time.time() + 3600}
+
+
+def _saved(visitor, rest="x"):
+    """The entry in cache_dir of a visitor a browser has just been let through as."""
+    return {
+        "name": "_abck", "url": URL, "domain": ".shop.test", "path": "/",
+        "raw": f"_abck={visitor}~0~{rest}; Domain=.shop.test; Path=/; Max-Age=3600",
+        "expires": time.time() + 3600, "browser": time.time(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +373,674 @@ class TestSessionSolve:
         assert await s.browser_solve_challenge(URL, "tmd", timeout=5)
         [seed] = solver.solve_cookies
         assert [c["value"] for c in seed] == ["GBP"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [SyncSession, AsyncSession])
+    async def test_a_datadome_solve_goes_on_as_the_browsers_akamai_visitor(self, cls):
+        """mouser.com, 2026-12-24: Akamai let the session through with the
+        cookies its browser had earned, and DataDome answered. A browser without
+        them is a new visitor, which Akamai judges again first."""
+
+        def cookie(name, value):
+            return {"name": name, "value": value, "domain": ".shop.test",
+                    "path": "/", "expires": -1}
+
+        solver = _RenderSolver(
+            cookies_back=[
+                cookie("_abck", "VISITOR~-1~x"), cookie("bm_sz", "s"),
+                cookie("datadome", "d"), cookie("sid", "server"),
+            ]
+        )
+        s = cls(cache_dir=None, browser_solver=solver)
+
+        async def seeds(challenge):
+            answer = s.browser_solve_challenge(URL, challenge, timeout=5)
+            if asyncio.iscoroutine(answer):
+                await answer
+            return sorted(c["name"] for c in solver.solve_cookies[-1] or ())
+
+        assert await seeds("akamai_denied") == []
+        assert await seeds("datadome") == ["_abck", "bm_sz"]
+        # Akamai's own challenge refuses that visitor: a new one.
+        assert await seeds("akamai_denied") == []
+        # A rotated session is another visitor, one the browser never was.
+        s.add_cookie("_abck=OTHER~-1~x; Domain=.shop.test; Path=/", URL)
+        assert await seeds("datadome") == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cls,solver_cls",
+        [(SyncSession, _RenderSolver), (AsyncSession, _AsyncRenderSolver)],
+    )
+    async def test_a_render_comes_back_as_the_visitor_akamai_let_through(
+        self, cls, solver_cls, tmp_path
+    ):
+        """mouser.com, 2026-12-25: every render was a stranger, judged anew and
+        often refused. The visitor let through before met no check at all."""
+        solver = solver_cls(
+            cookies_back=[
+                {"name": name, "value": value, "domain": ".shop.test", "path": "/",
+                 "expires": time.time() + 3600}
+                for name, value in (
+                    ("_abck", "VISITOR~-1~x"), ("bm_sz", "s"),
+                    ("datadome", "d"), ("sid", "server"),
+                )
+            ]
+        )
+
+        def session():
+            return cls(cache_dir=str(tmp_path), browser_solver=solver)
+
+        async def seeds(session):
+            answer = session.render(URL, timeout=5)
+            if asyncio.iscoroutine(answer):
+                await answer
+            return sorted(c["name"] for c in solver.render_cookies[-1] or ())
+
+        def answered(value):
+            CookieCache(str(tmp_path)).save_from_headers(
+                "www.shop.test",
+                [f"_abck={value}; Domain=.shop.test; Path=/; Max-Age=3600"],
+                URL,
+            )
+
+        first = session()
+        assert await seeds(first) == []
+        assert await seeds(first) == ["_abck", "bm_sz", "datadome"]
+        # Another session's, after an HTTP answer reissued the visitor's cookie.
+        answered("VISITOR~0~y")
+        assert await seeds(session()) == ["_abck", "bm_sz", "datadome"]
+        # A visitor no browser was.
+        answered("OTHER~-1~x")
+        assert await seeds(session()) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cls,solver_cls",
+        [(SyncSession, _RenderSolver), (AsyncSession, _AsyncRenderSolver)],
+    )
+    @pytest.mark.parametrize("ending", ["challenge", "refusal", "nothing"])
+    async def test_a_refused_visitor_is_not_sent_again(
+        self, cls, solver_cls, ending, tmp_path
+    ):
+        """It stayed remembered: every later render of the site, in every session
+        on that cache_dir, came back as it and was refused too."""
+
+        class Site(solver_cls):
+            turns_away = None
+
+            def render(self, url, timeout=None, max_size=None, *, cookies=None):
+                result = super().render(url, timeout, max_size, cookies=cookies)
+                held = {c["name"]: c["value"] for c in cookies or ()}
+                if self.turns_away is None or held.get("_abck") != self.turns_away:
+                    return result
+                if ending == "nothing":
+                    return None
+                headers = {"content-type": "text/html"}
+                if ending == "challenge":
+                    headers["cf-mitigated"] = "challenge"
+                result.response = CapturedResponse(
+                    url=url, status=403, headers=headers, body=b"<html>no</html>"
+                )
+                return result
+
+        solver = Site(cookies_back=[_abck("ONE")])
+
+        def session():
+            return cls(cache_dir=str(tmp_path), browser_solver=solver)
+
+        async def came_back_as(session):
+            try:
+                answer = session.render(URL, timeout=5)
+                if asyncio.iscoroutine(answer):
+                    await answer
+            except WaferError:
+                pass
+            return [c["value"] for c in solver.render_cookies[-1] or ()]
+
+        first = session()
+        assert await came_back_as(first) == []
+        solver.turns_away = _abck("ONE")["value"]
+        assert await came_back_as(first) == [solver.turns_away]
+        later = session()
+        solver.cookies_back = [_abck("TWO")]
+        assert await came_back_as(first) == []
+        # What the one session's new browser was let through as is every one's.
+        assert await came_back_as(later) == [_abck("TWO")["value"]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_visitor_asked_for_its_proof_gives_it_in_the_browser(self, make):
+        """mouser.com, 2026-12-25: the session rotated, which threw the visitor
+        away, was denied as a new one and sent the browser as another."""
+        solver = _RenderSolver(cookies_back=[
+            _abck("ONE"), {**_abck("ONE"), "name": "datadome", "value": "d"},
+        ])
+        s, client = make(
+            [_CHECK_PAGE, _PAGE, _CHECK_PAGE], browser_solver=solver,
+            max_rotations=1, use_cookie_jar=True,
+        )
+
+        async def done(answer):
+            return await answer if asyncio.iscoroutine(answer) else answer
+
+        with patch("time.sleep"), patch("asyncio.sleep"):
+            # A visitor no browser was: another one may do without.
+            assert (await done(s.get(URL))).status_code == 200
+            assert (client.request_count, solver.solve_cookies) == (2, [])
+            await done(s.render(URL))
+            answer = await done(s.get(URL))
+        assert answer.content == _page().body
+        assert client.request_count == 3
+        assert [[c["name"] for c in seeds] for seeds in solver.solve_cookies] == [
+            ["_abck", "datadome"]
+        ]
+
+    @staticmethod
+    def _ask(session):
+        if isinstance(session, AsyncSession):
+            return session.get(URL)
+        return asyncio.to_thread(session.get, URL)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    @pytest.mark.parametrize("met,max_rotations", [(_DENIAL, 1), (_CHECK_PAGE, 0)])
+    @pytest.mark.parametrize("first_fails", [False, True])
+    async def test_sessions_on_one_cache_dir_earn_one_pass(
+        self, make, met, max_rotations, first_fails, tmp_path
+    ):
+        """Each sent the shared browser as a visitor of its own, one after the
+        other, and the last ones ran out of time."""
+        sessions = []
+
+        class Browser(_RenderSolver):
+            def solve(self, *args, **kwargs):
+                give_up = time.monotonic() + 5
+                while time.monotonic() < give_up and not all(
+                    client.request_count for _, client in sessions
+                ):
+                    time.sleep(0.01)
+                result = super().solve(*args, **kwargs)
+                return None if first_fails and len(self.solve_cookies) == 1 else result
+
+        solver = Browser(cookies_back=[_abck("ONE")])
+        sessions += [
+            make(
+                [met, _PAGE], browser_solver=solver, max_rotations=max_rotations,
+                cookie_cache=CookieCache(str(tmp_path)), use_cookie_jar=True,
+            )
+            for _ in range(2)
+        ]
+        answers = await asyncio.gather(
+            *(self._ask(session) for session, _ in sessions), return_exceptions=True
+        )
+        read = [a for a in answers if getattr(a, "challenge_type", "none") is None]
+        # A browser that failed lets the next one try.
+        assert len(solver.solve_cookies) == (2 if first_fails else 1)
+        assert len(read) == (1 if first_fails else 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_pass_is_shared_before_its_own_request_is_answered(
+        self, make, tmp_path
+    ):
+        """The others waited for the whole of that request, which was answered
+        late, and ran out of time next to an idle browser."""
+
+        class HandsBackCookies(_RenderSolver):
+            def solve(self, *args, **kwargs):
+                result = super().solve(*args, **kwargs)
+                result.response = None
+                return result
+
+        solver = HandsBackCookies(cookies_back=[_abck("ONE")])
+        (first, client), (second, _) = [
+            make(
+                [_CHECK_PAGE, _PAGE], browser_solver=solver, max_rotations=0,
+                cookie_cache=CookieCache(str(tmp_path)), use_cookie_jar=True,
+            )
+            for _ in range(2)
+        ]
+        send, answers = client.request, []
+
+        if make is make_async_session:
+            async def request(*args, **kwargs):
+                if client.request_count == 1:
+                    answers.append(await second.get(URL, timeout=3))
+                return await send(*args, **kwargs)
+        else:
+            def request(*args, **kwargs):
+                if client.request_count == 1:
+                    answers.append(second.get(URL, timeout=3))
+                return send(*args, **kwargs)
+
+        client.request = request
+        answers.append(await self._ask(first))
+        assert [a.challenge_type for a in answers] == [None, None]
+        assert len(solver.solve_cookies) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_challenged_session_goes_on_with_a_later_pass(self, make, tmp_path):
+        """One that another session's browser earned, so without one of its own."""
+        cache = CookieCache(str(tmp_path))
+        s, client = make(
+            [_CHECK_PAGE, _PAGE], cookie_cache=cache, use_cookie_jar=True
+        )
+        cache.save("www.shop.test", [
+            {
+                "name": name, "raw": f"{name}=ONE~0~x; Path=/; Max-Age=3600",
+                "url": URL, "domain": "www.shop.test", "path": "/",
+                "expires": time.time() + 3600, "browser": time.time(),
+            }
+            for name in ("_abck", "bm_s")
+        ])
+        answer = await self._ask(s)
+        assert answer.challenge_type is None
+        assert (client.request_count, answer.rotations) == (2, 0)
+        assert s.get_cookie("bm_s", URL) == "ONE~0~x"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [SyncSession, AsyncSession])
+    @pytest.mark.parametrize("has_browser", [False, True])
+    @pytest.mark.parametrize("lets_strangers_in", [False, True])
+    async def test_a_visitor_whose_browser_was_not_to_be_had_is_kept(
+        self, lets_strangers_in, has_browser, cls, tmp_path
+    ):
+        """The request goes on as somebody new, and cache_dir keeps the visitor
+        for the sessions with a browser: unless the site needs none of that."""
+
+        class Busy(_RenderSolver):
+            def solve(self, *args, report=None, **kwargs):
+                report.update(navigated=False, outcome="failed")
+
+        came = []
+
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self):
+                came.append("ONE" in (self.headers["Cookie"] or ""))
+                known = came[-1] or not lets_strangers_in
+                body = (_CHECK_PAGE if known else _PAGE).text().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        cache = CookieCache(str(tmp_path))
+        cache.save("www.shop.test", [_saved("ONE")])
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        s = cls(
+            cache_dir=str(tmp_path), browser_solver=Busy() if has_browser else None,
+            max_rotations=2, resolve={"www.shop.test": ["127.0.0.1"]},
+        )
+        s._rotation_delay = lambda: 0
+        try:
+            answer = s.get(f"http://www.shop.test:{site.server_port}/")
+            if asyncio.iscoroutine(answer):
+                answer = await answer
+            assert answer.challenge_type is None and lets_strangers_in
+        except ChallengeDetected:
+            assert not lets_strangers_in
+        finally:
+            site.shutdown()
+        assert came == ([True, False] if lets_strangers_in else [True, False, False])
+        kept = cache.later_pass("shop.test", 0.0)
+        assert [c["name"] for c in kept] == ([] if lets_strangers_in else ["_abck"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_pass_that_is_no_use_over_http_is_taken_once(self, make, tmp_path):
+        """Other sessions keep earning later ones, and none was ever the last."""
+        cache = CookieCache(str(tmp_path))
+        solver = _RenderSolver(cookies_back=[_abck("OWN")])
+        s, client = make(
+            [_CHECK_PAGE], browser_solver=solver, cookie_cache=cache,
+            use_cookie_jar=True,
+        )
+        send = client.request
+
+        def request(*args, **kwargs):
+            cache.save("www.shop.test", [_saved("ONE")])
+            return send(*args, **kwargs)
+
+        client.request = request
+        assert (await self._ask(s)).challenge_type is None
+        assert client.request_count == 2
+        assert len(solver.solve_cookies) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_request_to_send_once_takes_no_pass(self, make, tmp_path):
+        cache = CookieCache(str(tmp_path))
+        s, client = make(
+            [_CHECK_PAGE, _PAGE], cookie_cache=cache, use_cookie_jar=True,
+            max_retries=0, max_rotations=0,
+        )
+        cache.save("www.shop.test", [_saved("ONE")])
+        assert (await self._ask(s)).challenge_type == "akamai"
+        assert client.request_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_an_earned_pass_is_never_out_of_sight(self, make, tmp_path):
+        """Between the answer that proves it and its file, others saw none."""
+        seen = []
+
+        class Watched(CookieCache):
+            def save(self, domain, cookies):
+                seen.append(bool(self.later_pass("shop.test", 0.0)))
+                super().save(domain, cookies)
+
+        class HandsBackCookies(_RenderSolver):
+            def solve(self, *args, **kwargs):
+                result = super().solve(*args, **kwargs)
+                result.response, result.challenge_absent = None, False
+                return result
+
+        s, client = make(
+            [_CHECK_PAGE, _PAGE], cookie_cache=Watched(str(tmp_path)),
+            browser_solver=HandsBackCookies(cookies_back=[_abck("ONE")]),
+            use_cookie_jar=True, max_rotations=0,
+        )
+        assert (await self._ask(s)).challenge_type is None
+        assert seen and all(seen)
+
+    @pytest.mark.asyncio
+    async def test_a_sync_session_on_an_event_loop_waits_for_nobody(self, tmp_path):
+        """Whom it waits for may need that loop."""
+        cache, waits = CookieCache(str(tmp_path)), []
+        solver = _RenderSolver(cookies_back=[_abck("ONE")])
+        s, _ = make_sync_session(
+            [_CHECK_PAGE], browser_solver=solver, cookie_cache=cache,
+            use_cookie_jar=True,
+        )
+        assert cache.claim("shop.test", solver, object(), time.monotonic() + 60)
+        with patch("wafer._sync._CLAIM_POLL_SECONDS", 0.0), patch(
+            "wafer._sync.time.sleep", side_effect=lambda s: waits.append(s)
+        ):
+            assert s.get(URL, timeout=3).challenge_type is None
+        assert 0.0 not in waits
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [SyncSession, AsyncSession])
+    async def test_a_wrapped_render_that_knows_no_report_still_works(self, cls):
+
+        class Before(_RenderSolver):
+            def render(self, url, timeout=None, max_size=None, challenge_budget=None,
+                       *, cookies=None):
+                return super().render(url, timeout, max_size, cookies=cookies)
+
+        solver = Before(cookies_back=[_abck("ONE")])
+        s = cls(cache_dir=None, browser_solver=_Wrapper(solver))
+        for _ in range(2):
+            answer = s.render(URL)
+            if asyncio.iscoroutine(answer):
+                answer = await answer
+            assert answer.status_code == 200
+        assert [len(seeds or ()) for seeds in solver.render_cookies] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("make", [make_sync_session, make_async_session])
+    async def test_a_new_visitor_reads_the_page_after_a_refused_retry(self, make):
+        """The retry had just been refused as the visitor the solve earned."""
+
+        class HandsBackCookies(_RenderSolver):
+            def solve(self, *args, **kwargs):
+                result = super().solve(*args, **kwargs)
+                result.response = None
+                return result
+
+        solver = HandsBackCookies(cookies_back=[_abck("ONE")])
+        refusal = MockResponse(
+            403, {"content-type": "text/html", "set-cookie": "datadome=x; Path=/"},
+            "<html>",
+        )
+        s, client = make(
+            [refusal, refusal], browser_solver=solver, max_rotations=0,
+            use_cookie_jar=True,
+        )
+        answer = s.get(URL)
+        if asyncio.iscoroutine(answer):
+            answer = await answer
+        assert answer.status_code == 200
+        assert client.request_count == 2
+        assert solver.render_cookies == [None]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [SyncSession, AsyncSession])
+    @pytest.mark.parametrize("told", [
+        {"navigated": False}, {"navigated": True, "welcome": True},
+    ])
+    @pytest.mark.parametrize("wrap", [lambda solver: solver, _Wrapper])
+    async def test_a_render_that_says_nothing_of_its_visitor_keeps_it(
+        self, wrap, cls, told, tmp_path
+    ):
+        """A shared browser that is busy, or a machine too slow for the page."""
+
+        class Site(_RenderSolver):
+            def render(self, url, timeout=None, max_size=None, *, cookies=None,
+                       report=None):
+                result = super().render(url, timeout, max_size, cookies=cookies)
+                if len(self.render_cookies) != 2:
+                    return result
+                if report is not None:
+                    report.update(told)
+                return None
+
+        solver = Site(cookies_back=[_abck("ONE")])
+        s = cls(cache_dir=str(tmp_path), browser_solver=wrap(solver))
+        for _ in range(3):
+            try:
+                answer = s.render(URL, timeout=5)
+                if asyncio.iscoroutine(answer):
+                    await answer
+            except WaferError:
+                pass
+        first, *later = [
+            [c["value"] for c in seeds or ()] for seeds in solver.render_cookies
+        ]
+        assert first == []
+        assert later == [[_abck("ONE")["value"]]] * 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [SyncSession, AsyncSession])
+    @pytest.mark.parametrize("known", [False, True])
+    async def test_a_prime_that_ended_on_a_challenge_vouches_for_no_visitor(
+        self, cls, known, tmp_path
+    ):
+        """It succeeds on any page that goes quiet: Akamai's check page, or the
+        captcha that DataDome put before a visitor Akamai let through."""
+        solver = _RenderSolver(cookies_back=[_abck("ONE")])
+
+        async def visit(name):
+            s = cls(cache_dir=str(tmp_path), browser_solver=solver)
+            answer = getattr(s, name)(URL, timeout=5)
+            return await answer if asyncio.iscoroutine(answer) else answer
+
+        if known:
+            await visit("render")
+            solver.cookies_back = [{**_abck("ONE"), "value": "ONE~0~reissued"}]
+        solver.response, solver.on_a_page = False, False
+        assert await visit("browser_prime")
+        solver.response = True
+        await visit("render")
+        assert solver.render_cookies[-1] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [SyncSession, AsyncSession])
+    @pytest.mark.parametrize("solver_cls", [_RenderSolver, _SolverWithoutReport])
+    async def test_a_prime_goes_as_the_known_visitor_and_keeps_it(
+        self, solver_cls, cls, tmp_path
+    ):
+        """It went as a stranger, which took that visitor's place in every
+        session on the cache_dir, vouched for by nothing if it read no page."""
+        solver = solver_cls(cookies_back=[_abck("ONE")])
+
+        async def visit(name):
+            s = cls(cache_dir=str(tmp_path), browser_solver=solver)
+            answer = getattr(s, name)(URL, timeout=5)
+            return await answer if asyncio.iscoroutine(answer) else answer
+
+        await visit("render")
+        solver.response = False
+        solver.cookies_back = [{**_abck("ONE"), "value": "ONE~0~reissued"}]
+        await visit("browser_prime")
+        solver.response = True
+        await visit("render")
+        values = [c["value"] for c in solver.solve_cookies[0] or ()]
+        assert values == [_abck("ONE")["value"]]
+        assert [c["value"] for c in solver.render_cookies[1]] == ["ONE~0~reissued"]
+
+    def test_one_damaged_entry_keeps_no_other_site_from_loading(self, tmp_path):
+        for host in ("a.test", "b.test", "c.test", "d.test"):
+            entry = {**_abck("ONE", host), "raw": "_abck=ONE", "browser": True}
+            entry["url"] = "http://[" if host == "b.test" else f"https://{host}/"
+            (tmp_path / f"{host}.json").write_text(json.dumps([entry]))
+        s = _session(cache_dir=str(tmp_path))
+        assert sum(c.name == "_abck" for c in s._client.cookie_jar.get_all()) == 3
+
+    def test_a_datadome_solve_leaves_one_akamai_visitor_in_the_jar(self):
+        """An async session's other solve can end first, with a visitor of its
+        own: this one's reissued _abck joined the other's bm_sz. A solve that
+        only hands the visitor back has earned nothing."""
+
+        def cookie(name, value):
+            return {"name": name, "value": value, "domain": ".shop.test",
+                    "path": "/", "expires": -1}
+
+        class Overtaken(_RenderSolver):
+            overtaken = False
+
+            def solve(self, url, challenge_type=None, **kwargs):
+                if self.overtaken:
+                    for other in ("_abck=OTHER~-1~x", "bm_sz=other", "bm_mi=other"):
+                        s.add_cookie(f"{other}; Domain=.shop.test; Path=/", URL)
+                    self.cookies_back = [
+                        cookie("_abck", "VISITOR~0~y"), cookie("bm_sz", "s"),
+                        cookie("datadome", "d"),
+                    ]
+                return super().solve(url, challenge_type, **kwargs)
+
+        solver = Overtaken(
+            cookies_back=[cookie("_abck", "VISITOR~-1~x"), cookie("bm_sz", "s")],
+            response=False,
+        )
+        s = _session(browser_solver=solver)
+        s.add_cookie("bm_mi=kept; Path=/", "https://img.shop.test/")
+        assert s.browser_solve_challenge(URL, "akamai_denied", timeout=5)
+        assert not s.browser_solve_challenge(URL, "datadome", timeout=5)
+        solver.overtaken = True
+        assert s.browser_solve_challenge(URL, "datadome", timeout=5)
+        assert s.get_cookie("_abck", URL) == "VISITOR~0~y"
+        assert s.get_cookie("bm_sz", URL) == "s"
+        # One this solve's browser never had, and a sibling host's own.
+        assert s.get_cookie("bm_mi", URL) is None
+        assert s.get_cookie("bm_mi", "https://img.shop.test/") == "kept"
+
+    def test_cache_dir_keeps_one_akamai_visitor(self, tmp_path):
+        """A new session loads every saved cookie, and was two visitors at once
+        when a solve did not bring each one the solve before it had."""
+
+        def back(visitor, name):
+            return [
+                {"name": key, "value": value, "domain": ".shop.test", "path": "/",
+                 "expires": time.time() + 3600}
+                for key, value in (("_abck", f"{visitor}~0~x"), (name, visitor))
+            ]
+
+        solver = _RenderSolver(cookies_back=back("ONE", "bm_sv"), response=False)
+        s = _session(cache_dir=str(tmp_path), browser_solver=solver)
+        assert s.browser_solve_challenge("https://m.shop.test/", "akamai", timeout=5)
+        assert s.browser_solve_challenge(URL, "akamai", timeout=5)
+        solver.cookies_back = back("TWO", "ak_bmsc")
+        assert s.browser_solve_challenge(URL, "akamai", timeout=5)
+        later = _session(cache_dir=str(tmp_path))
+        assert later.get_cookie("_abck", URL) == "TWO~0~x"
+        assert later.get_cookie("ak_bmsc", URL) == "TWO"
+        assert later.get_cookie("bm_sv", URL) is None
+
+    @pytest.mark.parametrize("hosts", [("m", "www"), ("www", "m")])
+    def test_cache_dir_keeps_the_latest_pass_of_its_visitor(self, hosts, tmp_path):
+        """Two hosts of a site had a file each, and new sessions loaded one of
+        them last, by its name."""
+        cache = CookieCache(str(tmp_path))
+        for host, value in zip(hosts, ("old", "new"), strict=True):
+            cache.save(f"{host}.shop.test", [_saved("ONE", value)])
+        later = _session(cache_dir=str(tmp_path))
+        assert later.get_cookie("_abck", URL) == "ONE~0~new"
+
+    @pytest.mark.parametrize("visitor,brings,kept", [
+        # A host with no DataDome of its own renews the pass.
+        ("ONE", None, ["old"]),
+        ("ONE", "new", []),
+        ("TWO", None, []),
+    ])
+    def test_a_later_pass_takes_the_other_hosts_older_cookies(
+        self, visitor, brings, kept, tmp_path
+    ):
+        def cookies(visitor, datadome):
+            entry = _saved(visitor)
+            return [entry] + [
+                {**entry, "name": "datadome", "raw": f"datadome={datadome}; Path=/"}
+            ] * bool(datadome)
+
+        cache = CookieCache(str(tmp_path))
+        cache.save("www.shop.test", cookies("ONE", "old"))
+        for _ in range(2):
+            cache.save("m.shop.test", cookies(visitor, brings))
+        left = [e["raw"] for e in cache.load("www.shop.test")]
+        assert left == [f"datadome={value}; Path=/" for value in kept]
+
+    def test_sessions_get_the_browser_in_the_order_they_came(self, tmp_path):
+        """It went to whoever asked first once it was free, so that one could
+        wait until its time was up."""
+        cache, browser = CookieCache(str(tmp_path)), object()
+        until = time.monotonic() + 60
+        ask = [
+            lambda s=s: cache.claim("shop.test", browser, s, until) for s in "abc"
+        ]
+        assert [a() for a in ask] == [True, False, False]
+        cache.let_go("shop.test", browser, "a", [])
+        assert [a() for a in reversed(ask[1:])] == [False, True]
+        cache.let_go("shop.test", browser, "b", [])
+        assert ask[2]()
+
+    def test_a_refused_visitor_is_offered_no_more(self, tmp_path):
+        """Another session's request had yet to prove the same visitor's pass."""
+        cache = CookieCache(str(tmp_path))
+        earned = [("www.shop.test", [_saved("ONE")], "shop.test")]
+        cache.let_go("shop.test", object(), object(), earned)
+        assert cache.later_pass("shop.test", 0.0)
+        cache.forget_browser_visitor("shop.test", "ONE")
+        assert cache.later_pass("shop.test", 0.0) == []
+
+    def test_cache_dir_keeps_its_akamai_visitor_when_the_new_one_is_refused(
+        self, tmp_path
+    ):
+        """The solve worked and the retry was refused: its cookies are not
+        saved, and the visitor other sessions go on as was gone too."""
+
+        def abck(visitor):
+            raw = f"_abck={visitor}~0~x; Domain=.shop.test; Path=/"
+            return {"name": "_abck", "value": f"{visitor}~0~x", "raw": raw,
+                    "url": URL, "domain": ".shop.test", "path": "/",
+                    "expires": time.time() + 3600}
+
+        cache = CookieCache(str(tmp_path))
+        cache.save("www.shop.test", [abck("ONE")])
+        refusal = {"cf-mitigated": "challenge", "content-type": "text/html"}
+        session, _ = make_sync_session(
+            [MockResponse(403, refusal, "Just a moment...")] * 2,
+            browser_solver=_RenderSolver(cookies_back=[abck("TWO")], response=False),
+            cookie_cache=cache, max_rotations=0, use_cookie_jar=True,
+        )
+        assert session.get(URL).challenge_type == "cloudflare"
+        assert [e["value"] for e in cache.load("www.shop.test")] == ["ONE~0~x"]
 
     def test_prime_that_only_returns_the_seed_earned_nothing(self):
         """browser_prime's True means state was earned, not echoed back."""

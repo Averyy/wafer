@@ -484,6 +484,34 @@ class TestOperaMiniSetCookie:
         assert resp.cookies == {"a": "1", "b": "2"}
         assert resp.get_all("set-cookie") == ["a=1; Path=/", "b=2; Path=/"]
 
+    @pytest.mark.parametrize("cls", ["SyncSession", "AsyncSession"])
+    def test_a_render_that_solved_a_challenge_returns_its_page(self, cls):
+        """It rebuilt a client the profile does not have, and raised."""
+        import asyncio
+
+        import wafer
+        from wafer.browser import CapturedResponse, SolveResult
+
+        class Solver:
+            solve = None
+
+            def render(self, url, timeout=None, max_size=None):
+                return SolveResult(
+                    cookies=[], user_agent="Chrome/158", challenge_absent=False,
+                    response=CapturedResponse(
+                        url=url, status=200, headers={"content-type": "text/html"},
+                        body=b"<html>page</html>",
+                    ),
+                )
+
+        session = getattr(wafer, cls)(
+            profile=Profile.OPERA_MINI, browser_solver=Solver()
+        )
+        answer = session.render("https://example.com/", timeout=5)
+        if asyncio.iscoroutine(answer):
+            answer = asyncio.run(answer)
+        assert answer.text == "<html>page</html>"
+
     def test_sync_session_legacy_charset_decoded(self):
         from wafer import SyncSession
 

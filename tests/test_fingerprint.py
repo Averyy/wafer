@@ -16,6 +16,7 @@ from wafer._fingerprint import (
     chrome_full_version,
     chrome_navigation_accept,
     chrome_version,
+    chrome_version_from_ua,
     emulation_family,
     emulation_is_mobile,
     emulation_major_version,
@@ -331,6 +332,11 @@ class TestChromeOSIdentity:
         assert len(seen) == 3
         assert all("(X11; CrOS x86_64 14541.0.0)" in agent for agent, _ in seen)
         assert {platform for _, platform in seen} == {'"Chrome OS"'}
+        # Chrome OS has no Chrome 159 or 153, which the host's Chrome would say.
+        assert [chrome_version_from_ua(agent) for agent, _ in seen] == [158, 158, 152]
+        assert session.fingerprint_envelope()["user_agent"] == seen[-1][0]
+        versions = session.fingerprint_envelope()["user_agent_data"]["fullVersionList"]
+        assert {"brand": "Google Chrome", "version": "152.0.7977.132"} in versions
 
 
 class TestChromeVersion:

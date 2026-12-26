@@ -129,10 +129,19 @@ class TestSyncAttemptTimeout:
         session, _ = make_sync_session([ok()])
         client = BudgetEatingClient()
         session._client = client
-        with pytest.raises(WaferTimeout) as exc_info:
-            session.get(URL, timeout=0.06, attempt_timeout=0.02)
+        clock = [time.monotonic()]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        mock_sleep.side_effect = sleep
+        with (
+            patch("wafer._sync.time.monotonic", side_effect=lambda: clock[0]),
+            pytest.raises(WaferTimeout) as exc_info,
+        ):
+            session.get(URL, timeout=6, attempt_timeout=2)
         # The total budget is what's reported, and >1 attempt fired
-        assert exc_info.value.timeout_secs == pytest.approx(0.06)
+        assert exc_info.value.timeout_secs == pytest.approx(6)
         assert client.request_count >= 2
 
     def test_per_request_override_beats_session_default(self, mock_sleep):

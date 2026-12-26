@@ -23,7 +23,8 @@ document it serves, **its own block page included**:
 var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=...'
 ```
 
-It is telemetry; it runs no challenge and clears nothing. Before 2026-11-24 any
+It runs no challenge and clears nothing, though it does set a cookie that looks like a
+clearance ("A `cf_clearance` that passed no challenge" below). Before 2026-11-24 any
 `challenge-platform` string counted as "loads a challenge", so a block page carrying the
 beacon fell through to `generic_js`, and callers were told a retry might help (a zone's
 `/api/*`, wafer 0.7.15). The same string test made the browser
@@ -49,6 +50,70 @@ scan cannot read as an element, still counts. A `<script>` in a comment or a raw
 (a `<textarea>` holding an embed code to copy) is text, and a data block
 (`type="application/json"`) never runs, so neither counts. Fixture:
 `tests/fixtures/cloudflare_origin_403_2026-11-24.html`.
+
+### A `cf_clearance` that passed no challenge
+
+JS detections set a `cf_clearance` of their own on an ordinary page. Cloudflare
+[keeps their outcome in that cookie](https://developers.cloudflare.com/cloudflare-challenges/concepts/clearance/),
+beside whatever challenge clearance it holds. www.canadacomputers.com, 2026-12-25: the home
+page answered 200 with no `cf-mitigated`, and Chrome held a `cf_clearance` within a second of
+the page's load.
+
+With `solve_origin`, a solve goes to a page that may be open while the request is challenged.
+`wait_for_cloudflare` then took that cookie for a pass, and the retry was challenged again.
+This is the likely cause of a www.digikey.com lookup refused in production on 2026-12-24 at
+19:18 UTC. From 16:27 to 18:51 ten renewals in a row (`browser_prime()` on the home page) took
+29.4 to 30.5 s, against 8 to 19 s before that and after 19:20: the generic wait's length on a
+page with no challenge. So the home page was open, and each renewal still brought a new
+`cf_clearance`. When the API then challenged, the solve reported success and the retry was
+refused.
+
+When none of a solve's main-frame documents was a challenge (`met_no_challenge`), the browser
+now opens the request's own URL in a second tab and clears the challenge there
+(`_clear_at_the_url`). The tab goes by the answer's headers and does not wait for the body,
+which an API can take long to send. The `cf_clearance` it arrives with does not count as
+earned there: a round that earns nothing would read as a refusal of it. Live on
+www.digikey.com, 2026-12-25, with `solve_origin` set to `/robots.txt`, which is not
+challenged, and a request to `/products/api/v5/*`, which is:
+
+| | Before | After |
+|---|---|---|
+| macOS | no solve, challenge returned after 5.4 s | cleared in 7.0 s, the site answered the retry |
+| Linux container, as Chrome OS 158 | not run | cleared in 6.3 s, the same |
+| macOS, a worthless `cf_clearance` planted in the browser | "solved" at once, with the planted cookie | cleared in 8.5 s, with a new cookie |
+
+If the URL shows the browser no challenge either, a `cf_clearance` goes back as before and the
+retry decides. That can be enough: a site's rule may ask only for a passed JS detection
+(`cf.bot_management.js_detection.passed`). With no such cookie the solve has nothing to give,
+and the challenge comes back as `cleared`, or as `refused` when the URL answered the browser
+403, 429 or 503. After `cleared`, `session.render()` can still read the URL. wafer does not do
+that by itself after `solve_origin`: a page load has none of the API call's headers, and the
+API's 401 for that, or its page for browsers, is not the answer (loopback, 2026-12-25).
+
+A retry that is challenged again all the same logs one warning:
+
+```
+Challenged again at www.example.com/api/1 0.4s after a browser solve that met no challenge,
+which replaced browser cookies 668s old (challenge_type=cloudflare status=403
+browser_outcome=cleared)
+```
+
+"That met no challenge" is there when the browser opened the request's URL and saw none: the
+site challenges wafer's request and not Chrome's. Without it Cloudflare refused a clearance it
+had just given or, with `browser_outcome=other_page`, the browser got no answer from the URL
+itself.
+
+A generic solve of such a page, `browser_prime()` for one, ends once the page has stayed 5 s
+with that cookie set (`_shown_past_cloudflare`). It waited for the network to go idle, up to
+half its budget, and DigiKey's home page never does: the ten renewals above. A new cookie
+starts the 5 s again, and so does a request to the page's own site that takes over 1 s, for up
+to 15 s (`_SiteRequests`): the first version ended 8.4 s into a page whose own cookie came with
+an answer 11 s in. What a script sets later than that, with no such request, is not waited
+for. A local page that fetches something every 0.1 s, `timeout=40`, Linux container: 25.0 and
+24.9 s before, 17.6 and 17.1 s after, both times with the cookie its script sets at 4 s.
+DigiKey's own open home page has not been primed since; challenged, as on 2026-12-25, it took
+17.8 s and 15.0 s and brought 21 and 25 cookies. www.canadacomputers.com (9.5 s),
+www.discogs.com (6.8 s) and www.crunchbase.com (5.3 s) go quiet by themselves.
 
 ### A generic solve can land on a challenge
 
@@ -209,9 +274,9 @@ Why macOS fails is not known: that claim contradicts `navigator.platform`, and s
 which passed.
 
 `BrowserSolver(platform="chromeos")` is the way through. It stays opt-in. DataDome
-from servers takes it better than Linux too (`ref-datadome.md`, 2026-12-24). Chrome OS ships only
-even Chrome versions (158 was its stable that day, with no 159), so an even one is the pairing that
-exists; 159 passed too.
+from servers takes it better than Linux too (`ref-datadome.md`, 2026-12-24). Chrome OS has only
+even Chrome versions after 152 (158 was its stable that day; there is no 159), and since 0.8.6
+wafer names one it has. The 159 it named before passed here too.
 
 After the clearance, F5 on the same site answers an API call that has no `Referer` with
 `"Invalid Request."` (400, 18 bytes) every time, and the same call with `Referer:
@@ -302,10 +367,11 @@ www.digikey.com/, title 'Just a moment...'; challenge documents 2, widget seen, 
 missed 0, cf_clearance first set after 10.3s, refused: trying a fresh context
 ```
 
-To count refusals in a log, count the lines with that ending. Each is followed by `Browser solve did
-not reach authoritative success`, whatever the second try does, so ignore those. The second try
-failed if any other `Browser solve` warning follows within the call's `timeout=`; otherwise it
-passed, which logs no warning.
+To count refusals in a log, count the lines with that ending. The second try failed if another
+`Browser solve` warning follows within the call's `timeout=`; otherwise it passed, which logs no
+warning. Releases up to 0.8.5 also log `Browser solve did not reach authoritative success` after
+every refusal, whatever the second try does: ignore those. An Akamai solve logs a refused context
+at INFO, since it expects some, and a warning only when the whole solve fails.
 
 ## Renewing a clearance before it expires
 
@@ -325,7 +391,10 @@ browser and then solves again, since a prime is not counted as that request's so
 Without renewal a clearance lasted 30 minutes: 28 of the 28 that the service's 12-22 log lets one
 time. With it, 2 of about 56 were challenged again after about 11 minutes (12-23, 14:46 and about
 05:49; the second is inferred from a renewal that came 11 minutes late). A new solve replaced both,
-passing on the first try. The cause is not known. wafer has no timer of that length. Both fell in
+passing on the first try. The cause is not known. wafer has no timer of that length. Cloudflare
+says it can cut a clearance short, before the cookie expires, when its Precursor finds a session
+suspicious ([clearance](https://developers.cloudflare.com/cloudflare-challenges/concepts/clearance/));
+whether DigiKey runs it is not known. Both fell in
 hours with many requests queued, but two other such hours had none. So renewing early makes a
 challenge during a request rare, not impossible: keep a solver on the session.
 

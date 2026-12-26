@@ -70,9 +70,16 @@ var __inputs = [];
     if (e.isTrusted) __inputs.push(t + (e.key ? ':' + e.key : ''));
   }, true);
 });
+function __css() {
+  return Object.entries({color: [8, 10], 'color-gamut': ['srgb', 'p3', 'rec2020'],
+                         'dynamic-range': ['standard', 'high']})
+    .map(([name, values]) => name + ': ' + values.filter(
+      v => matchMedia('(' + name + ': ' + v + ')').matches)).join('; ');
+}
 function __frame() {
   return {dpr: devicePixelRatio, screen: screen.width + 'x' + screen.height,
-          colorDepth: screen.colorDepth, outer: outerWidth + 'x' + outerHeight,
+          colorDepth: screen.colorDepth, css: __css(),
+          outer: outerWidth + 'x' + outerHeight,
           avail: screen.availWidth + 'x' + screen.availHeight + '@' +
                  screen.availLeft + ',' + screen.availTop,
           delta: (outerWidth - innerWidth) + 'x' + (outerHeight - innerHeight),
@@ -329,18 +336,19 @@ def _assert_indistinguishable(observed, truth, *, native=True):
             f"{field} differs from headed Chrome ({expected!r}) in {wrong}"
         )
 
-    for field in ("dpr", "screen", "colorDepth", "outer", "avail"):
+    for field in ("dpr", "screen", "colorDepth", "css", "outer", "avail"):
         values = {name: reports[name][field] for name in _FRAMES}
         assert len(set(values.values())) == 1, (field, values)
-    assert reports["top"]["dpr"] == truth["reports"]["top"]["dpr"]
+    # The window size is the browser's own; the rest is the display's.
+    of_the_display = ["dpr", "colorDepth", "css"]
     if native:
-        # The window size is the browser's own; the rest is the display's.
-        for field in ("screen", "colorDepth", "avail", "delta"):
-            assert reports["top"][field] == truth["reports"]["top"][field], (
-                field,
-                reports["top"][field],
-                truth["reports"]["top"][field],
-            )
+        of_the_display += ["screen", "avail", "delta"]
+    for field in of_the_display:
+        assert reports["top"][field] == truth["reports"]["top"][field], (
+            field,
+            reports["top"][field],
+            truth["reports"]["top"][field],
+        )
     active = [name for name in _FRAMES if reports[name]["active"]]
     inputs = {name: reports[name].get("inputs") for name in _FRAMES}
     assert not active, (
@@ -358,7 +366,7 @@ def _assert_indistinguishable(observed, truth, *, native=True):
                 )
 
 
-def _harden_headless(record, url, *, emulate=False):
+def _harden_headless(record, url, *, emulate=None):
     from patchright.sync_api import sync_playwright
 
     from wafer.browser import harden_page, hardened_driver_env, scrub_headless_ua
@@ -371,7 +379,8 @@ def _harden_headless(record, url, *, emulate=False):
         try:
             if emulate:
                 context = browser.new_context(
-                    viewport={"width": 1440, "height": 900}, device_scale_factor=2
+                    viewport={"width": 1440, "height": 900},
+                    device_scale_factor=emulate,
                 )
             else:
                 context = browser.new_context(no_viewport=True)
@@ -389,7 +398,7 @@ def test_harden_page_headless(site, truth):
 def test_harden_page_with_viewport_emulation(site, truth):
     # A caller who emulates a viewport gets the window script's geometry:
     # consistent across frames, but its own screen rather than the display's.
-    observed = _harden_headless(*site, emulate=True)
+    observed = _harden_headless(*site, emulate=truth["reports"]["top"]["dpr"])
     _assert_indistinguishable(observed, truth, native=False)
 
 
@@ -612,7 +621,8 @@ def test_popups_are_hardened(site, truth):
     for name in ("popup-first", "popup-later", "popup-next"):
         assert name in reports, f"{name} never reported"
         for field in (
-            "ua", "brands", "full", "arch", "pv", "colorDepth", "dpr", "screen", "avail"
+            "ua", "brands", "full", "arch", "pv", "colorDepth", "css", "dpr", "screen",
+            "avail",
         ):
             got = reports[name][field]
             assert got == top[field], (name, field, got)

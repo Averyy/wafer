@@ -33,6 +33,20 @@ def _find_dd_frame(page):
     return None
 
 
+# How long DataDome's automatic check gets. It answers and reloads the page by
+# itself, 2 to 13 s in on mouser.com by how busy the machine is.
+_CHECK_SECONDS = 30.0
+
+
+def _runs_by_itself(dd_frame) -> bool:
+    """Whether the frame is DataDome's automatic check (``/interstitial/``).
+
+    The other page it can hold, ``/captcha/``, waits for a person or says the
+    visitor is blocked.
+    """
+    return "/interstitial/" in dd_frame.url
+
+
 def _is_hard_block(dd_frame) -> bool:
     """Check if the DD iframe shows a hard block (unsolvable).
 
@@ -141,19 +155,12 @@ def _click_element(solver, page, state, locator):
     return True
 
 
-def _let_through(page) -> bool:
-    """Whether DataDome let the browser through on its first request.
+def _answered_status(page) -> int:
+    """The displayed document's own status (its navigation timing entry), not
+    the newest response seen: one still on its way in is not what the page
+    shows. 0 when DataDome's cookie is not set for the page's host.
 
-    DataDome answers a request it trusts with the page itself and sets its
-    ``datadome`` cookie on that response, with no challenge to watch for a
-    cookie change. On mouser.com the browser was served the 200 page and the
-    cookie from its first navigation while the plain client drew the 403
-    (1 of 16 solves, 2026-11-04); treated as a failed solve, it threw both
-    away and the request failed with the challenge.
-
-    The status is the displayed document's own (its navigation timing entry),
-    not the newest response seen: a 200 still on its way in is not what the
-    page shows.
+    Not to be asked under an unanswered navigation: the read waits for it.
     """
     from wafer.browser._solver import _quiet_read
 
@@ -165,15 +172,50 @@ def _let_through(page) -> bool:
         )
         cookies = page.context.cookies()
     except Exception:
-        return False
-    if not host or not isinstance(status, int) or not 200 <= status < 300:
-        return False
-    return any(
+        return 0
+    if not host or not isinstance(status, int):
+        return 0
+    held = any(
         c.get("name") == "datadome"
         and c.get("value")
         and browser_cookie_matches_host(c.get("domain", ""), host)
         for c in cookies
     )
+    return status if held else 0
+
+
+def _check_is_over(page) -> bool:
+    """Whether the page showing answers for the site, DataDome's iframe having
+    gone. A 403 or 429 may be DataDome's next page, its iframe still to come.
+    One that has loaded without DataDome's script in it is not: the site's own,
+    or that of another gate in front of it (Akamai's denial on mouser.com).
+    """
+    from wafer.browser._akamai import _document_head
+    from wafer.browser._solver import _quiet_read
+
+    status = _answered_status(page)
+    if status not in (403, 429):
+        return status != 0
+    try:
+        if _quiet_read(page, "document.readyState") == "loading":
+            return False
+    except Exception:
+        return False
+    length, head = _document_head(page)
+    return length > 0 and "captcha-delivery" not in head
+
+
+def _let_through(page) -> bool:
+    """Whether DataDome let the browser through on its first request.
+
+    DataDome answers a request it trusts with the page itself and sets its
+    ``datadome`` cookie on that response, with no challenge to watch for a
+    cookie change. On mouser.com the browser was served the 200 page and the
+    cookie from its first navigation while the plain client drew the 403
+    (1 of 16 solves, 2026-11-04); treated as a failed solve, it threw both
+    away and the request failed with the challenge.
+    """
+    return 200 <= _answered_status(page) < 300
 
 
 def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
@@ -186,7 +228,12 @@ def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
     seconds, the browser met no challenge. That is a pass when DataDome let it
     through (the displayed document is a 2xx and a ``datadome`` cookie is set
     for the page's host), and a failure otherwise.
+
+    An iframe that was there and is gone is a pass when the page showing is not
+    DataDome's (``_check_is_over``) and that cookie is set, changed or not.
     """
+    from wafer.browser._solver import _navigation_pending
+
     # t=bv = blocked visitor, unsolvable
     try:
         if "t=bv" in page.url:
@@ -211,7 +258,8 @@ def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
             break
 
     iframe_seen = False
-    iframe_first_seen = None
+    check_first_seen = None
+    captcha_first_seen = None
     hard_block_checked = False
     confirmed = False
 
@@ -258,9 +306,11 @@ def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
         # Find the DD captcha-delivery iframe
         dd_frame = _find_dd_frame(page)
         if dd_frame:
-            if not iframe_seen:
-                iframe_first_seen = time.monotonic()
             iframe_seen = True
+            if check_first_seen is None:
+                check_first_seen = time.monotonic()
+            if captcha_first_seen is None and not _runs_by_itself(dd_frame):
+                captcha_first_seen = time.monotonic()
 
             # Phase 1: click confirm button (if present)
             if not confirmed:
@@ -275,7 +325,10 @@ def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
             # interactive challenges - even correct answers are
             # rejected.  Only PoW auto-resolve and confirm button
             # work reliably.  See docs/ref-datadome.md.
-            if iframe_first_seen and time.monotonic() - iframe_first_seen > 5.0:
+            if (
+                captcha_first_seen is not None
+                and time.monotonic() - captcha_first_seen > 5.0
+            ):
                 if not hard_block_checked:
                     hard_block_checked = True
                     if _is_hard_block(dd_frame):
@@ -289,9 +342,25 @@ def wait_for_datadome(solver, page, timeout_ms: int) -> bool:
                             "challenge (unsolvable), bailing out"
                         )
                     return False
+            elif (
+                time.monotonic() - check_first_seen > _CHECK_SECONDS
+                and not _navigation_pending(page)
+            ):
+                logger.warning(
+                    "DataDome's own check did not finish in %.0fs", _CHECK_SECONDS
+                )
+                return False
+        elif (
+            iframe_seen and not _navigation_pending(page) and _check_is_over(page)
+        ):
+            return True
 
         # Early bail-out: no DD iframe after grace period
-        if not iframe_seen and time.monotonic() > grace_deadline:
+        if (
+            not iframe_seen
+            and time.monotonic() > grace_deadline
+            and not _navigation_pending(page)
+        ):
             if _let_through(page):
                 logger.info(
                     "No DataDome challenge after 8s: the browser was let "

@@ -14,3 +14,6 @@ reaches the generic path (old vs new), within per-site budgets.
 
 Idea to measure: end the wait once the main frame's document is the requested URL, `readyState` complete,
 no navigation pending, `detect_challenge` clean on the DOM, and nothing new for a few seconds.
+
+Done for one case on 2026-12-25: a page Cloudflare shows without a challenge, once it has a `cf_clearance`
+(`docs/ref-cloudflare.md`, "A `cf_clearance` that passed no challenge").

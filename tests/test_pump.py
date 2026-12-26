@@ -8,6 +8,8 @@ the sleep (1.7s of 2s, measured on Chrome 154).
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from wafer.browser import _pump
 
 
@@ -50,6 +52,28 @@ def test_a_page_closing_mid_wait_sleeps_out_the_remainder():
         _pump.idle(0.25)
     (remaining,), _ = sleep.call_args
     assert 0 < remaining <= 0.25
+
+
+@pytest.mark.parametrize("closed,connected,said", [
+    (False, False, RuntimeError("Target closed")),
+    (True, False, None),
+    (False, True, RuntimeError("Page crashed")),
+    # Patchright 1.59 waits on a crashed page as on any other.
+    (False, True, None),
+])
+def test_a_browser_or_tab_that_went_away_ends_the_wait(closed, connected, said):
+    """Kasada's, PerimeterX's and TMD's handlers waited on a crashed Chrome's
+    page to their deadline (24 to 26 s of 30, 2026-12-25). Chrome runs on when
+    only the tab crashes."""
+    page = _open_page()
+    page.is_closed.return_value = closed
+    page.wait_for_timeout.side_effect = said
+    page.context.browser.is_connected.return_value = connected
+    page._wafer_crashed = connected
+    _pump.bind_page(page)
+    with patch("time.sleep") as sleep, pytest.raises(RuntimeError):
+        _pump.idle(0.25)
+    sleep.assert_not_called()
 
 
 def test_negative_durations_never_reach_playwright_negative():

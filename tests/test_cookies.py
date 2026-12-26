@@ -1086,6 +1086,47 @@ class TestCookieCacheConcurrency:
         names = {c["name"] for c in loaded}
         assert len(names) == per_thread * 2
 
+    def test_two_caches_on_a_directory_lose_nothing(self, tmp_path):
+        """Two sessions in two threads share a cache_dir: one read the file,
+        the other wrote its cookie, and the first wrote it away."""
+        first, second = CookieCache(str(tmp_path)), CookieCache(str(tmp_path))
+        reading, go_on = threading.Event(), threading.Event()
+        write = first._write_atomic
+
+        def slow_write(domain, entries):
+            reading.set()
+            assert go_on.wait(timeout=10)
+            write(domain, entries)
+
+        first._write_atomic = slow_write
+        expires = time.time() + 3600
+        threads = [
+            threading.Thread(
+                target=cache.save, args=("e.com", [{"name": name, "expires": expires}])
+            )
+            for cache, name in ((first, "a"), (second, "b"))
+        ]
+        threads[0].start()
+        assert reading.wait(timeout=10)
+        threads[1].start()
+        threads[1].join(timeout=0.3)
+        go_on.set()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert {c["name"] for c in first.load("e.com")} == {"a", "b"}
+
+    def test_an_akamai_cookie_that_is_not_kept_removes_nothing(self, tmp_path):
+        cache = CookieCache(str(tmp_path))
+        raw = "_abck=%s~0~x; Domain=.shop.test; Path=/"
+        for host, visitor, expires in (
+            ("www.shop.test", "ONE", time.time() + 3600),
+            ("api.shop.test", "TWO", 0),
+        ):
+            cache.save(
+                host, [{"name": "_abck", "raw": raw % visitor, "expires": expires}]
+            )
+        assert [c["raw"] for c in cache.load("www.shop.test")] == [raw % "ONE"]
+
     def test_clear_serializes_with_domain_writer(self, tmp_path):
         cache = CookieCache(cache_dir=str(tmp_path))
         domain_lock = cache._get_domain_lock("e.com")

@@ -147,7 +147,8 @@ over session and embed headers and win. Names match case-insensitively.
 - `headers`; `timeout`, `attempt_timeout`, `max_response_size` (override the
   session's); `proxy` ("Proxies and DNS"). `params: dict[str, str]` appends to
   the query; wreq's `query=` instead replaces the URL's own query unless empty
-  (`query={}` keeps it)
+  (`query={}` keeps it). Both are part of the URL from then on (`resp.url`,
+  `history`, errors), and neither is added to a redirect's target
 - `json` (sets Content-Type), `form`, `body: bytes | str`, `multipart`. NaN
   and infinity in `json=` go as `null`. Send ints outside -2**63..2**63-1 as
   strings: transports differ (wreq writes a float, `2**64` as
@@ -254,10 +255,21 @@ session.cookie_scope_summary(url: str) -> list[dict]
   the site navigated (its registrable domain, plus `solve_origin`'s), so
   display preferences (currency, region, language) hold. Not carried: cookies
   from responses or earlier solves, and WAF clearance and sensor cookies
-  (cf_clearance, __cf_bm, datadome, _abck, bm_*, aws-waf-token, _px*,
-  reese84, incap_ses_*, x5sec, __uzm*, KP_UID*, _fs_ch_*, Reddit's
-  loid/token_v2/csv, ...), which still go on HTTP requests. The page's own
-  value for a carried cookie wins.
+  (cf_clearance, __cf_bm, datadome, _abck, bm_*, aws-waf-token, _px*, reese84,
+  incap_ses_*, x5sec, __uzm*, KP_UID*, _fs_ch_*, Reddit's loid/token_v2/csv,
+  ...), which still go on HTTP requests. Except on a site whose Akamai let a
+  browser of this session, or of one it shares `cache_dir` with, through: there
+  a `render()` or `browser_prime()` comes back as that visitor, with its Akamai
+  and DataDome cookies, and a solve of DataDome behind Akamai with its Akamai
+  ones (a custom solver gets them in `cookies=` too). About an hour after the
+  browser's visit, however much the session is used, Akamai shows that visitor
+  its check page, and the browser clears it as the same visitor. Sessions on one
+  `cache_dir` share that: one that meets Akamai goes on with a pass another has
+  earned since, and of several with the same `browser_solver` that meet it at
+  once, one uses the browser while the others wait for its pass. A visitor that
+  Akamai refuses is forgotten, and with 10s or more left the browser starts over
+  as a new one.
+  The page's own value for a carried cookie wins.
 - An identity change (rotation, `rotate_every`, retirement) empties the jar:
   re-add cookies that must survive before each request.
 
@@ -303,7 +315,7 @@ made. Use it when `resp.needs_render` is True or script writes the content.
 
 - HTML: `resp.text` is the serialized DOM (`text/html; charset=utf-8`). Other
   types (JSON, XML, text, images) come back as the server's bytes and
-  `Content-Type`, an empty-body HTTP error as its status and no body. Status
+  `Content-Type`, an empty-body HTTP error or a 204 as its status and no body. Status
   and headers describe the final document. Redirects are followed whatever
   `follow_redirects` says: `resp.history` lists them (Chrome's HSTS upgrade
   to https too, as the `307` Chrome reports, which no server sent), and
@@ -316,7 +328,8 @@ made. Use it when `resp.needs_render` is True or script writes the content.
   `.response`; its cookies are dropped unless the browser reached an inline
   site gate: cookie_gate, pow, acw, amazon, radware, searchguard),
   `ConnectionFailed` with no document (unreachable URL, out of time, busy
-  solver, route mismatch), `ResponseTooLarge`, or `WaferTimeout` only for
+  solver, route mismatch, a URL that is a PDF or a file Chrome downloads:
+  use `get()`), `ResponseTooLarge`, or `WaferTimeout` only for
   `timeout <= 0`. With no `timeout=`, a render that lands on a reCAPTCHA or
   eBay's captcha page may run up to 150s (else the session timeout).
 - With no `browser_solver=`, the first render creates one that the session
@@ -464,7 +477,12 @@ Default (`max_rotations > 0`):
   otherwise. Other types rotate first, then (all but `reddit`) get the
   browser. With a `browser_solver`, `imperva` skips the rotations once its
   native-TLS retry has run and failed (else, e.g. with a per-request
-  `proxy=`, it rotates first). API refusals: "solve_origin and API refusals"
+  `proxy=`, it rotates first). A session that comes as the visitor Akamai let a
+  browser through as ("Cookies") sends the browser to Akamai's check page at
+  once. Without one, or if it did not get to the page, the call goes on as a
+  new visitor through the rotations while a fifth of `timeout` is left, and
+  `cache_dir` keeps the known one. API refusals: "solve_origin and API
+  refusals"
 - 403 without a challenge -> returned after rotations
 - Terminal block -> `RequestBlocked` at once, no retry or rotation
 - 429 without challenge -> `RateLimited` after rotations, or at once when its
@@ -506,12 +524,19 @@ whether `session.render(url)` could still help.
   browser read ("Passthrough") returned the URL's page, also when the browser
   ended on a page that is not the URL's answer (a render may end there
   again). More time or another request shape may help
-- `"other_page"` - it ran on another page (`solve_origin`, an embedder)
+- `"other_page"` - it ran only on another page (`solve_origin`, an embedder).
+  A Cloudflare solve whose page shows no challenge goes on to the URL itself
+  and reports what happened there
 - `"failed"` - no verdict: solver busy, no time, crash, or a route mismatch
   ("Browser Solver" Proxies)
 - `None` - no attempt, a custom solver that does not report, or a response
   without `challenge_type`. Older wafer may lack the attribute: use
   `getattr(e, "browser_outcome", None)`
+
+A solve that worked, followed by a retry that was challenged again, also logs
+one WARNING ("Challenged again at ..."), with the age of the browser cookies
+it replaced. "that met no challenge" in it means the browser opened the URL
+and saw none: the site challenges wafer's request but not Chrome.
 
 ### RequestBlocked
 
@@ -587,13 +612,17 @@ one-time tokens or any non-idempotent call, use
   `Set-Cookie`, nor the password or query of a URL. A solve inside `get()` writes them once the retry
   shows they were not rejected; passthroughs, `browser_prime()` and
   `browser_solve_challenge()` write at once. Safe across threads; processes
-  may lose concurrent updates to one domain. Files are `0o600`, a created
+  may lose concurrent updates to one site. Files are `0o600`, a created
   directory `0o700`. The Reddit app install and token live there too
-  (`reddit-app.state`).
+  (`reddit-app.state`). Any session loads what is there, whatever its
+  `emulation=`: give sessions of another browser family a `cache_dir` of their
+  own, or a WAF sees one visitor in two browsers and may refuse it.
 - **Sessions have no `close()`/`aclose()`.** A `BrowserSolver` you pass in is
   yours (safe to share across sessions): Chrome runs until `solver.close()`.
   A solver created by `render()` is closed on the session's `with` exit, so
-  use a context manager if you render without passing one.
+  use a context manager if you render without passing one. A Chrome that dies,
+  or whose tab crashes, is started again by the next call, and in the middle of
+  one that same call goes on in the new Chrome, once, within its `timeout`.
 
 ## What Wafer Handles (do not reimplement)
 
@@ -604,9 +633,9 @@ Header rules: Chrome, Edge, Firefox, `Profile.SAFARI`, `Profile.IOS_SAFARI`.
   (`body=`, `form=`, `json=`, `multipart=`) and body headers; any other hop
   keeps method and body. Credentials (`Authorization`, `Cookie`,
   `Proxy-Authorization` headers, and `auth=`, `bearer_auth=`, `basic_auth=`,
-  `cookies=`, `query=`) are dropped to another host or port or from https to
-  http (an http to https upgrade on default ports keeps them), on every
-  transport. Hops keep the first request's Referer, trimmed
+  `cookies=`) are dropped to another host or port or from https to http (an
+  http to https upgrade on default ports keeps them), on every transport. Hops
+  keep the first request's Referer, trimmed
 - **Referer** - the last HTML page fetched, rendered, primed
   (`browser_prime()`) or solved on (`solve_origin`) on that host (never an
   API or other non-HTML response, an empty-body 4xx/5xx, or a challenge page
@@ -656,7 +685,8 @@ browser; **browser** = needs a `BrowserSolver`.
 "cloudflare_block" terminal WAF block page; see RequestBlocked
 "akamai"           browser  (its bm-verify interstitial is inline)
 "akamai_denied"    browser  403 titled "Access to this page has been denied";
-                            one attempt, no rotation ("Access Denied": akamai)
+                            one browser solve, no rotation
+                            ("Access Denied": akamai)
 "datadome"         browser  non-interactive check only; captchas not solved
 "perimeterx"       browser  also its 200 captcha page after a redirect, the 3xx
                             to /blocked or /are-you-human (follow_redirects=
@@ -814,15 +844,18 @@ solver = BrowserSolver(
     platform=None,        # "chromeos" (Linux hosts only, else ValueError):
                           # the browser and every Chrome identity of the
                           # sessions using it say Chrome OS. Use it on a Linux
-                          # server: some Cloudflare and DataDome sites refuse
-                          # Linux browsers there, e.g. a Cloudflare challenge
-                          # that comes back after every clearance. A session
-                          # without this solver still says Linux
+                          # server: some Cloudflare, DataDome and Akamai sites
+                          # refuse Linux browsers, e.g. with a challenge that
+                          # comes back after every clearance. A session without
+                          # this solver still says Linux. The Chrome version
+                          # named is the newest one Chrome OS has up to the
+                          # installed Chrome's, so it can be older than that
 )
 session = SyncSession(browser_solver=solver)
 resp = session.get("https://protected-site.com")  # solves automatically
 
-solver.preflight() -> None         # launch and validate without navigating
+solver.preflight() -> None         # launch and validate without navigating;
+                                   # TimeoutError if not ready within 2 min
 solver.browser_identity -> tuple[str, str] | None  # (user_agent, full_version)
 solver.runtime_ready -> bool       # Chrome connected; non-blocking
 solver.close(timeout: float | None = None) -> bool
@@ -836,14 +869,20 @@ Solves are serialized on one browser; a caller waiting past its budget gives
 up. Automatic solves keep up to 10% (max 5s) of the remaining timeout for the
 replay. A browser Cloudflare refuses (challenged again right after clearing)
 gets one more try in a fresh context when 25s or more are left (not in
-`render()`), so allow `timeout=60`. A newer installed Chrome than the emulation
-is accepted; solves that earn clearance align the session's UA and hints to the
-browser. A `User-Agent` in session or per-request `headers=` raises
+`render()`), so allow `timeout=60`. One that Akamai keeps on `akamai_denied`
+gets up to four, while 10s or more are left (`render()` too): allow
+`timeout=90`. Akamai judges new visitors, not returning ones: keep the session,
+or give its successors the same `cache_dir`, and later `get()` and `render()`
+calls come back as the visitor it let through, with no check to pass, or about
+once an hour one that the browser clears in seconds. A newer installed Chrome
+than the emulation is accepted; solves that earn clearance align the session's
+UA and hints to the browser. A `User-Agent` in session or per-request `headers=` raises
 `ValueError` unless the solver was preflighted and it equals
 `solver.browser_identity[0]`. On Linux without a GPU WebGL runs on SwiftShader,
-except for DataDome, met without WebGL (switching relaunches the browser). If
-Playwright's driver dies, wafer logs one ERROR, calls return None and
-`preflight()` raises: create a new solver.
+except in solves and renders that meet DataDome, Kasada or `akamai_denied`:
+those, and later ones on that site, run without WebGL (switching relaunches the
+browser). If Playwright's driver dies, wafer logs one ERROR, calls return None
+and `preflight()` raises: create a new solver.
 
 **Proxies.** A solver on a proxy uses it for every host, NO_PROXY ones too;
 SOCKS4 and SOCKS5 with credentials raise `ValueError`. A session sets an
@@ -946,10 +985,11 @@ hardened_launch_config(*, headless,       # required
                       # with proxied=True it raises ValueError
     platform=None,    # sys.platform
     user_agent=None,  # headless, where workers else say HeadlessChrome; or a
-                      # Chrome OS one on Linux, to present that
+                      # Chrome OS one on Linux, to present that (name a
+                      # version Chrome OS has: even ones only after 152)
     viewport=None,    # headless macOS: page (width, height)
     gpu=None,         # Linux: auto-detects a /dev/dri render node
-    webgl=True,       # Linux without a GPU: False for DataDome sites
+    webgl=True,       # Linux without a GPU: False for DataDome and Kasada sites
 ) -> HardenedLaunch   # .args, .ignore_default_args, .init_scripts (harden_page
                       # already registers these)
 harden_page(page, *, headless: bool, user_agent: str | None = None) -> None
@@ -997,12 +1037,23 @@ returned if it is a same-site 2xx HTML GET without redirects, unpinned.
   URL, a preloaded site) included. A same-origin redirect counts only when the
   request would follow it (`follow_redirects=True`, enough `max_redirects`
   left); its hops follow the transport's in `resp.history`.
+- Nor for a GET with a body, a login (`Authorization`, `auth=`,
+  `bearer_auth=`, `basic_auth=`) or, in its `headers=` or the session's, any
+  header a page load does not send (`X-Api-Key`, `X-Requested-With`; fine are
+  `Accept`, `Accept-Language`, `Accept-Encoding`, `Accept-Charset`, `Referer`,
+  `Origin`, `User-Agent`, `Sec-*`, caching and client-hint headers).
+- The page is the one for the browser's cookies: yours from `add_cookie()`,
+  not a request's own (`cookies=`, a `Cookie` header) nor those of earlier
+  responses, so a login held in either is missing from it. A request with
+  cookies of its own does not send the clearance either, and is solved again
+  every time: use `add_cookie()` on a site that challenges.
 - A page not returned keeps its cookies and the request is resent over HTTP
   for the server's own answer (wreq does no HSTS, so an HSTS host's http URL
   typically answers with a redirect).
 - **Browser read**: when the browser cleared a challenge but that HTTP retry
-  is refused, a plain GET is read in the browser once more (not for `reddit`
-  or `brave`, nor after a browser attempt at `ebay_captcha` in that request)
+  is refused, a plain GET is read in the browser once more (not with
+  `solve_origin`, for `reddit` or `brave`, nor after a browser attempt at
+  `ebay_captcha` in that request)
   and returned if it is the URL's answer by these rules and not an empty-body
   HTTP error; else the challenge stays (`"cleared"`). With
   `follow_redirects=False` its address must be the URL itself, query included
@@ -1017,7 +1068,8 @@ returned if it is a same-site 2xx HTML GET without redirects, unpinned.
 A browser cannot run a challenge on a raw JSON URL, so for APIs name the page
 that earns the token; the cookies replay to the API. It applies to all
 challenge types and overrides Imperva's derived origin; without it the
-request URL is navigated.
+request URL is navigated. A Cloudflare challenge the page does not show is
+cleared at the request URL, loaded with a GET.
 
 ```python
 session = SyncSession(browser_solver=solver,

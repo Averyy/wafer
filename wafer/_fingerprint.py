@@ -456,13 +456,34 @@ _HOST_ARCH = _detect_arch()
 _HOST_BITNESS = _detect_bitness()
 _HOST_PLATFORM_VERSION = _detect_platform_version()
 
-_CHROMEOS_BUILDS = {
-    150: "16700.74.0",
-    152: "16765.51.0",
-    154: "16805.36.0",
-    156: "16836.33.0",
-    158: "16868.42.0",
+# Chrome OS's stable releases: the Chrome build and the platform version each
+# reports. After 152 it has only even versions (docs/ref-headless.md).
+_CHROMEOS_BUILDS: dict[int, tuple[str, str]] = {
+    144: ("144.0.7559.264", "16503.97.0"),
+    145: ("145.0.7632.216", "16552.59.0"),
+    146: ("146.0.7680.199", "16581.61.0"),
+    147: ("147.0.7727.147", "16610.57.0"),
+    148: ("148.0.7778.263", "16640.61.0"),
+    149: ("149.0.7827.238", "16667.62.0"),
+    150: ("150.0.7871.323", "16700.74.0"),
+    151: ("151.0.7922.221", "16733.57.0"),
+    152: ("152.0.7977.132", "16765.51.0"),
+    154: ("154.0.8037.154", "16805.36.0"),
+    156: ("156.0.8078.102", "16836.33.0"),
+    158: ("158.0.8127.138", "16868.42.0"),
 }
+
+
+def chromeos_version(major: int) -> int:
+    """The Chrome OS release that presents Chrome *major*: the newest one no
+    newer than it, or *major* itself below the oldest known."""
+    return max((known for known in _CHROMEOS_BUILDS if known <= major), default=major)
+
+
+def chromeos_full_version(major: int) -> str:
+    """Chrome's full version on Chrome OS release *major*."""
+    release = _CHROMEOS_BUILDS.get(major)
+    return release[0] if release else _full_version(major)
 
 
 def _hint_platform(user_agent: str | None, major: int) -> tuple[str, str]:
@@ -471,9 +492,10 @@ def _hint_platform(user_agent: str | None, major: int) -> tuple[str, str]:
     with no Chrome OS build of its own gets the newest one before it."""
     if not is_chromeos_user_agent(user_agent):
         return _HOST_PLATFORM, _HOST_PLATFORM_VERSION
-    known = [version for version in _CHROMEOS_BUILDS if version <= major]
-    build = _CHROMEOS_BUILDS[max(known) if known else min(_CHROMEOS_BUILDS)]
-    return '"Chrome OS"', f'"{build}"'
+    release = _CHROMEOS_BUILDS.get(
+        chromeos_version(major), _CHROMEOS_BUILDS[min(_CHROMEOS_BUILDS)]
+    )
+    return '"Chrome OS"', f'"{release[1]}"'
 
 
 # navigator.platform values per OS (for CDP Emulation.setUserAgentOverride).
@@ -513,7 +535,8 @@ def cdp_ua_metadata(
     string uses the reduced format (``MAJOR.0.0.0``), so the full
     version can't be extracted from it.  When provided, it's used for
     ``fullVersionList`` and ``fullVersion`` so ``getHighEntropyValues()``
-    returns values consistent with the actual browser binary.
+    returns values consistent with the actual browser binary. A Chrome OS
+    user agent takes the build that release has instead.
     """
     major = chrome_version_from_ua(ua)
     if major is None:
@@ -522,7 +545,10 @@ def cdp_ua_metadata(
     # Use real browser version for fullVersionList (high-entropy).
     # Falls back to our build-number table when browser_version
     # isn't available (e.g. TLS-only usage).
-    real_full = browser_version or _full_version(major)
+    if is_chromeos_user_agent(ua) and major in _CHROMEOS_BUILDS:
+        real_full = chromeos_full_version(major)
+    else:
+        real_full = browser_version or _full_version(major)
     full_version_list = generate_sec_ch_ua_full_version_list(
         major, full_version_override=real_full,
     )
@@ -1722,7 +1748,8 @@ class FingerprintManager:
     """Manages Emulation profile selection, rotation on 403, and pinning.
 
     With *chromeos* every Chrome identity says Chrome OS instead of the host,
-    before a solve, after a reset and on every rotated Chrome profile alike.
+    before a solve, after a reset and on every rotated Chrome profile alike,
+    and names a version Chrome OS has (:func:`chromeos_version`).
     """
 
     def __init__(self, initial: Emulation | None = None, *, chromeos: bool = False):
@@ -1768,15 +1795,16 @@ class FingerprintManager:
         the solving browser's exact UA (WAF clearance cookies are UA-bound).
         Without one, a manager for Chrome OS names it for a Chrome profile.
         """
-        version = self.presented_version
-        if (
-            self._ua_override is None
-            and self._chromeos
-            and version is not None
-            and emulation_family(self._current) == "chrome"
-        ):
-            return host_user_agent(version, "ChromeOS")
+        release = self._chromeos_release(self._current)
+        if self._ua_override is None and release is not None:
+            return host_user_agent(release, "ChromeOS")
         return self._ua_override
+
+    def _chromeos_release(self, emulation: Emulation) -> int | None:
+        """The Chrome OS release this manager presents a Chrome profile as, or
+        None when it presents the host's Chrome or another family."""
+        version = presented_chrome_version(emulation) if self._chromeos else None
+        return None if version is None else chromeos_version(version)
 
     @property
     def ch_version_override(self) -> int | None:
@@ -1784,21 +1812,28 @@ class FingerprintManager:
 
         Set by :meth:`pin_to_browser`; lets diagnostics/tooling read the
         version actually on the wire when it differs from the TLS profile.
+        A manager for Chrome OS names one Chrome OS has without it.
         """
+        if self._ch_version_override is None:
+            return self._chromeos_release(self._current)
         return self._ch_version_override
 
     @property
     def ch_full_version_override(self) -> str | None:
         """Client-hint full build to present, or None for the Emulation's."""
+        if self._ch_version_override is None:
+            release = self._chromeos_release(self._current)
+            return None if release is None else chromeos_full_version(release)
         return self._ch_full_version_override
 
     @property
     def presented_version(self) -> int | None:
         """The major version on the wire: a solving browser's after
         :meth:`pin_to_browser`, else the profile's presented one (a Chrome
-        profile presents its newest wire-identical release)."""
-        if self._ch_version_override is not None:
-            return self._ch_version_override
+        profile presents its newest wire-identical release, or the newest of
+        those that Chrome OS has)."""
+        if self.ch_version_override is not None:
+            return self.ch_version_override
         return presented_major_version(self._current)
 
     def pin(self) -> None:
@@ -1894,7 +1929,14 @@ class FingerprintManager:
             self._ch_version_override = None
             self._ch_full_version_override = None
 
-        profiles = [em for _, em in CHROME_PROFILES]
+        # Two profiles can share a Chrome OS release; only the one whose TLS
+        # that release sends is a step.
+        profiles = [
+            em
+            for _, em in CHROME_PROFILES
+            if (release := self._chromeos_release(em)) is None
+            or wire_identical_chrome(release, em)
+        ]
         if not profiles or profiles == [self._current]:
             logger.warning("No alternative Chrome profiles for rotation")
             return self._current
@@ -1944,8 +1986,8 @@ class FingerprintManager:
         # The primary brand's full version is family-specific: Edge ships its
         # own build, so the "Microsoft Edge" brand must NOT carry Chrome's.
         brand_full = (
-            self._ch_full_version_override
-            if self._ch_full_version_override is not None
+            self.ch_full_version_override
+            if self.ch_full_version_override is not None
             else _brand_full_version(family, ver)
         )
         # After a Chrome browser solve the override IS the real browser.version,
@@ -1954,7 +1996,7 @@ class FingerprintManager:
         # the Chromium build to the static table. Only Chrome sets the override
         # (pin_to_browser always pins a Chrome emulation); Edge keeps its
         # distinct-build behaviour.
-        chromium_full = self._ch_full_version_override
+        chromium_full = self.ch_full_version_override
         hint_platform, hint_platform_version = _hint_platform(
             self.ua_override, ver
         )

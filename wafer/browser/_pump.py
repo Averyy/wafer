@@ -28,7 +28,9 @@ def idle(seconds: float) -> None:
     """Sleep *seconds*, delivering Playwright events meanwhile when bound.
 
     Falls back to ``time.sleep(seconds)`` when no open page is bound to this
-    thread, and sleeps out the remainder if the page closes mid-wait.
+    thread, and sleeps out the remainder if the page closes mid-wait. Raises
+    when its tab crashed or its browser went away: a solver that waits for the
+    page to change would do so to its deadline.
     """
     page = getattr(_local, "page", None)
     if page is not None:
@@ -36,10 +38,13 @@ def idle(seconds: float) -> None:
         try:
             if page.is_closed() is False:
                 page.wait_for_timeout(max(0.0, seconds) * 1000)
-                return
+                if getattr(page, "_wafer_crashed", None) is not True:
+                    return
         except Exception:
-            remaining = seconds - (time.monotonic() - start)
-            if remaining > 0:
-                time.sleep(remaining)
-            return
+            seconds = max(0.0, seconds - (time.monotonic() - start))
+        if getattr(page, "_wafer_crashed", None) is True:
+            raise RuntimeError("The tab crashed")
+        browser = page.context.browser
+        if browser is not None and browser.is_connected() is False:
+            raise RuntimeError("The browser went away")
     time.sleep(seconds)

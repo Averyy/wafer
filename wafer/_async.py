@@ -12,6 +12,7 @@ import wreq.exceptions
 from wreq import Method
 
 from wafer._base import (
+    _CLAIM_POLL_SECONDS,
     _REDIRECT_CREDENTIAL_KWARGS,
     _RENDER_CHALLENGE_BUDGET,
     _REPLAYED_KWARGS,
@@ -42,6 +43,7 @@ from wafer._base import (
     _names_a_browser,
     _one_wreq_authorization,
     _redirect_changes_method,
+    _render_takes_report,
     _solver_report_outcome,
     _solver_takes_cookies,
     _store_set_cookies,
@@ -50,6 +52,7 @@ from wafer._base import (
     _tmd_browser_attempt_timeout,
     _tmd_punish_url_from_body,
     _to_method,
+    _turned_down_report,
     _Visitor,
     _watch_streamed_body,
     _with_authorization_slot,
@@ -79,6 +82,7 @@ from wafer._challenge import (
 )
 from wafer._cookies import (
     browser_cookie_matches_host,
+    browser_visitors,
     extract_domain,
     registrable_domain,
 )
@@ -243,13 +247,17 @@ class AsyncSession(BaseSession):
         self._requests_in_flight = 0
 
     def _hydrate_jar_from_cache(self) -> None:
-        """Load cached cookies from disk into the client's jar."""
+        """Load cached cookies from disk into the client's new jar."""
+        self._browser_cookies_at.clear()
         if self._cookie_cache is None:
             return
         safari_hosts = set()
         try:
             for domain in self._cookie_cache.list_domains():
                 cookies = self._cookie_cache.load(domain)
+                if self._has_left(cookies):
+                    continue
+                self._akamai_visitors.update(browser_visitors(cookies))
                 if cookies and all(c.get("identity") == "safari" for c in cookies):
                     safari_hosts.add(domain)
                 for cookie in cookies:
@@ -312,6 +320,8 @@ class AsyncSession(BaseSession):
         signed retry answered ``FAIL_SYS_TOKEN_EMPTY`` (fetchaller,
         2026-10-08). The browser's cookies then replace same-name ones.
         """
+        if self._profile is Profile.OPERA_MINI:
+            return  # It has no wreq client.
         jar = (
             getattr(self._client, "cookie_jar", None) if keep_cookies else None
         )
@@ -1194,12 +1204,13 @@ class AsyncSession(BaseSession):
         max_size: int | None,
         challenge_budget: float | None = None,
         cookies: list[dict] | None = None,
+        report: dict | None = None,
     ):
         """Await the solver's render, preferring its native async entry point.
 
         ``cookies`` (the caller's, to start the browser with) is passed only
         when non-empty; ``_try_browser_solve`` empties it first for a solver
-        whose render cannot take it.
+        whose render cannot take it. ``report`` says what became of them.
         """
 
         render_callable, is_async = self._render_callable()
@@ -1216,9 +1227,20 @@ class AsyncSession(BaseSession):
             kwargs["challenge_budget"] = challenge_budget
         if cookies:
             kwargs["cookies"] = cookies
-        if is_async:
-            return await render_callable(url, **kwargs)
-        return await asyncio.to_thread(render_callable, url, **kwargs)
+            if _render_takes_report(self._browser_solver):
+                kwargs["report"] = report
+
+        async def render():
+            if is_async:
+                return await render_callable(url, **kwargs)
+            return await asyncio.to_thread(render_callable, url, **kwargs)
+
+        try:
+            return await render()
+        except TypeError as exc:
+            if not _turned_down_report(exc, kwargs):
+                raise
+            return await render()
 
     def _render_callable(self):
         """The solver's render entry point, and whether it is ``arender``."""
@@ -1403,6 +1425,8 @@ class AsyncSession(BaseSession):
         sent_at: float | None,
         state: RetryState,
         attempt_log: list,
+        defer_cache: list,
+        pass_taken: bool,
         **solve_kwargs,
     ) -> WaferResponse | bool | None:
         """``_try_browser_solve``, one at a time per challenge type and host.
@@ -1417,11 +1441,19 @@ class AsyncSession(BaseSession):
         caller sends again with them. A request that queued and has no time for
         a solve of its own counts as a failed one and rotates no further: that
         would change the session under whoever is solving.
+
+        Where the solve earns a pass that the sessions on this ``cache_dir``
+        share (``_shares_akamai_pass``), it queues for theirs as well, and None
+        also means that this session can go on with what one of them earned
+        meanwhile. Not where such a pass was no use to this request already
+        (*pass_taken*).
         """
         key = _browser_attempt_key(challenge, url)
         turn = self._solve_turns.setdefault(key, _LoopLock())
         queued = turn.in_use()
         held = None
+        shares = False
+        site = registrable_domain(extract_domain(url) or "")
         try:
             if not queued:
                 # Free: taken at once, however little time is left.
@@ -1436,6 +1468,27 @@ class AsyncSession(BaseSession):
                     pass
             if held and sent_at is not None:
                 if self._solved_at.get(key, 0.0) > sent_at:
+                    return None
+            shares = (
+                held
+                and not pass_taken
+                and self._shares_akamai_pass(challenge, url)
+            )
+            if shares:
+                until = time.monotonic() + _browser_solve_timeout(
+                    deadline - time.monotonic()
+                )
+                while (
+                    not self._cookie_cache.claim(
+                        site, self._browser_solver, self, deadline
+                    )
+                    and time.monotonic() < until
+                ):
+                    await asyncio.sleep(_CLAIM_POLL_SECONDS)
+                saved = await asyncio.to_thread(self._later_pass, challenge, url)
+                if saved:
+                    self._take_over_pass(saved, url)
+                    self._solved_at[key] = time.monotonic()
                     return None
             too_late = (
                 queued
@@ -1456,12 +1509,21 @@ class AsyncSession(BaseSession):
                 return False
             attempt = self._new_browser_attempt(attempt_log)
             result = await self._try_browser_solve(
-                challenge, url, deadline, attempt=attempt, **solve_kwargs
+                challenge,
+                url,
+                deadline,
+                attempt=attempt,
+                defer_cache=defer_cache,
+                **solve_kwargs,
             )
             if attempt.get("reusable"):
                 self._solved_at[key] = time.monotonic()
             return result
         finally:
+            if shares:
+                self._cookie_cache.let_go(
+                    site, self._browser_solver, self, defer_cache
+                )
             if held:
                 turn.release(held)
             if not turn.users and self._solve_turns.get(key) is turn:
@@ -1484,6 +1546,7 @@ class AsyncSession(BaseSession):
         attempt: dict | None = None,
         persist: bool = True,
         request_proxy=None,
+        comes_back: bool = False,
     ) -> WaferResponse | bool:
         """Attempt browser-based challenge solving.
 
@@ -1518,6 +1581,9 @@ class AsyncSession(BaseSession):
             persist: False keeps the cookies out of ``cache_dir`` entirely,
                 passthrough included (``_render_after_cleared``: they are
                 the ones the HTTP retry was just refused with).
+            comes_back: the browser goes as the visitor the site's Akamai let
+                one through as before (``_browser_seed_cookies``): for a render,
+                a prime, and a check page that asks for that visitor's proof.
             defer_cache: a list that receives the ``(cache_domain, entries)``
                 to persist instead of writing them to ``cache_dir``, for a
                 caller that retries and persists only once the retry proves
@@ -1594,8 +1660,10 @@ class AsyncSession(BaseSession):
                     attempt["skipped"] = True
                 return False
 
+        page_load = (replay or {}).get("page_load", True)
         if attempt is not None:
             attempt["on_url"] = embedder is None
+            attempt["page_load"] = page_load
         if challenge is ChallengeType.BRAVE:
             replay = self._brave_browser_replay(replay)
         solve_kwargs = {
@@ -1616,9 +1684,17 @@ class AsyncSession(BaseSession):
         # verdict); a solver that does not name the keyword is not sent it.
         report: dict = {}
         reported = not render and _callable_names_keyword(solve_callable, "report")
+        if comes_back:
+            saved = await asyncio.to_thread(
+                self._later_pass, ChallengeType.AKAMAI, url
+            )
+            if saved:
+                self._take_over_pass(saved, url)
         # The browser starts with the caller's own cookies for the site, as
         # the session's requests carry them (see _browser_seed_cookies).
-        seeded = self._browser_seed_cookies(url, embedder)
+        seeded = self._browser_seed_cookies(
+            url, embedder, challenge=None if comes_back else challenge
+        )
         if seeded and not _solver_takes_cookies(
             self._browser_solver,
             self._render_callable()[0] if render else solve_callable,
@@ -1644,7 +1720,7 @@ class AsyncSession(BaseSession):
         result = None
         if render:
             result = await self._arender_via_solver(
-                url, solve_timeout, max_size, render_challenge_budget, seeded
+                url, solve_timeout, max_size, render_challenge_budget, seeded, report
             )
             browser_attempts = 0
         for browser_attempt in range(browser_attempts):
@@ -1689,7 +1765,14 @@ class AsyncSession(BaseSession):
                     browser_attempt + 2,
                     browser_attempts,
                 )
+        if attempt is not None:
+            # Sent to another page, the browser can go on to *url* itself.
+            attempt["at_url"] = report.get("at_url") is True
         if result is None:
+            # A browser that never asked for the page, or did not finish one the
+            # site had answered with, says nothing against its visitor.
+            if report.get("navigated", True) and not report.get("welcome"):
+                await asyncio.to_thread(self._forget_akamai_visitor, seeded)
             _mark(_solver_report_outcome(report, reported))
             return False
         if challenge is ChallengeType.BRAVE:
@@ -1714,11 +1797,14 @@ class AsyncSession(BaseSession):
         # ``.realtor.ca`` while the request URL is ``api2.realtor.ca``, so a
         # host-exact match would drop ``reese84``.
         reg = registrable_domain(domain)
-        target_cookies = [
-            c
-            for c in self._without_seeded_cookies(result.cookies, seeded)
-            if browser_cookie_matches_host(c.get("domain", ""), domain)
-        ]
+        target_cookies = self._without_seeded_cookies(
+            [
+                c
+                for c in result.cookies or ()
+                if browser_cookie_matches_host(c.get("domain", ""), domain)
+            ],
+            seeded,
+        )
         if challenge == ChallengeType.REDDIT and not reddit_has_cookie_evidence(
             {
                 str(cookie.get("name", ""))
@@ -1745,13 +1831,20 @@ class AsyncSession(BaseSession):
         # TMD normally replays a new x5sec through wreq, but some Alibaba pages
         # mint no transferable token; BrowserSolver marks only a challenge-free,
         # exact-URL GET as a no-clearance passthrough. Never return an
-        # unvalidated TMD shell.
+        # unvalidated TMD shell. The page at the URL is no answer to a request
+        # that a page load does not make (_page_load_sends); Kasada's signed
+        # one, made from another page, was sent with the caller's headers.
         passthrough = (
             result.response is not None
             and challenge is not ChallengeType.REDDIT
             and (
                 challenge is not ChallengeType.TMD
                 or challenge_absent_passthrough
+            )
+            and (
+                page_load
+                or challenge is ChallengeType.BRAVE
+                or (challenge is ChallengeType.KASADA and embedder is not None)
             )
         )
 
@@ -1783,8 +1876,24 @@ class AsyncSession(BaseSession):
                     leftover.value,
                     len(target_cookies),
                 )
+                await asyncio.to_thread(self._forget_akamai_visitor, seeded)
                 _mark("refused")
                 return rendered
+
+        # Whether the next browser may come back as this one's Akamai visitor,
+        # and since when. Not after a refusal, nor after a prime that did not
+        # end on a page of the site's: that succeeds on any page that goes
+        # quiet, Akamai's check page too. A solver that takes no report has not
+        # said, which leaves a visitor that is known already as it was.
+        let_through = (
+            result.response.status not in (403, 429)
+            if passthrough
+            else challenge is not ChallengeType.GENERIC_JS
+            or report.get("welcome") is True
+        )
+        let_through_at = time.time() if let_through else 0.0
+        if not let_through and (passthrough or reported):
+            await asyncio.to_thread(self._forget_akamai_visitor, seeded)
 
         # Persist browser cookies to disk cache
         if persist and self._cookie_cache and domain and target_cookies:
@@ -1808,6 +1917,7 @@ class AsyncSession(BaseSession):
                             time.time() + 86400 if expires <= 0 else float(expires)
                         ),
                         "last_used": time.time(),
+                        "browser": let_through_at,
                     }
                 )
             if defer_cache is not None and not passthrough:
@@ -1878,6 +1988,10 @@ class AsyncSession(BaseSession):
         # Also inject directly into jar (covers cache-disabled case). The jar
         # was kept, so each browser cookie replaces the session's same-name
         # one rather than joining it.
+        self._note_browser_solve(url, attempt, report, target_cookies)
+        self._adopt_akamai_visitor(
+            target_cookies, url, let_through_at=let_through_at
+        )
         for cookie in target_cookies:
             try:
                 raw = format_cookie_str(cookie)
@@ -2030,7 +2144,8 @@ class AsyncSession(BaseSession):
             render=True,
             attempt=attempt,
             # The HTTP retry was refused with these cookies: other sessions
-            # sharing cache_dir must not load them.
+            # sharing cache_dir must not load them, and the browser goes as a
+            # new visitor.
             persist=False,
             request_proxy=request_proxy,
         )
@@ -2106,8 +2221,6 @@ class AsyncSession(BaseSession):
         headers, body = self._native_prepare(
             extra_headers, kwargs, drop_credentials=drop_credentials
         )
-        # wreq's query= replaces the URL's query; this transport never saw it.
-        url = self._url_with_query(url, kwargs.get("query"))
         transport = self._native_transport()
         pace = (
             HopPacer(self._rate_limiter, deadline, first_waited=first_waited)
@@ -2225,6 +2338,7 @@ class AsyncSession(BaseSession):
             time.monotonic() + timeout_secs,
             max_size=effective_max_size,
             state_only=True,
+            comes_back=True,
         )
         # ``browser_prime`` promises browser state was earned, so success means
         # imported target-domain cookies. A page with no challenge (the usual
@@ -2353,6 +2467,7 @@ class AsyncSession(BaseSession):
             max_size=effective_max_size,
             use_solve_origin=False,
             render=True,
+            comes_back=True,
             # A reCAPTCHA that escalates to image grids outruns the session
             # timeout; let it finish unless the caller set a timeout.
             render_challenge_budget=(
@@ -2941,6 +3056,11 @@ class AsyncSession(BaseSession):
                     raise WaferTimeout(url, timeout_secs)
                 raise self._reddit_app_unserved(url)
 
+        # wreq's query= as part of the address, for whatever else goes by it:
+        # the browser, an inline solve, the response's url. (The app route
+        # above steps aside for it.)
+        url = self._url_with_query(url, kwargs.pop("query", None))
+
         # A stream body= can be sent once: sent again after a transport read
         # it, it is what is left of it (nothing), and the server answers as
         # for that. Once read, every path that would send the request again
@@ -2997,6 +3117,10 @@ class AsyncSession(BaseSession):
         # One browser solve per (challenge type, host): a redirect onto
         # another host behind the same WAF needs that host's own clearance.
         browser_attempted: set[tuple[str, str]] = set()
+        # Whether this request goes on with no (other) pass of another session,
+        # and whether it left the visitor it came as (_leave_akamai_visitor).
+        pass_taken = left_visitor = False
+        asked_at = time.time()
         sent_at = 0.0
         # One retry on a clearance another request earned, per request.
         shared_clearance_used = False
@@ -3545,9 +3669,6 @@ class AsyncSession(BaseSession):
                             kwargs.pop(name, None)
                     # Credentials stay with their host and off cleartext;
                     # body headers go on a method change (Fetch spec).
-                    # The Location carries the URL to fetch, query included;
-                    # wreq would otherwise put query= back on every hop.
-                    kwargs.pop("query", None)
                     if drop_credentials:
                         self._drop_redirect_credentials(kwargs)
                         credentials_dropped = True
@@ -3791,8 +3912,9 @@ class AsyncSession(BaseSession):
             )
             if reddit_captcha and not reddit_bootstrap_attempted:
                 challenge = ChallengeType.REDDIT
+            unsettled = list(pending_browser_cookies)
             for cache_domain, cache_entries in self._validated_browser_cookies(
-                pending_browser_cookies, status, challenge, domain
+                unsettled, status, challenge, domain
             ):
                 try:
                     await asyncio.to_thread(
@@ -3802,6 +3924,8 @@ class AsyncSession(BaseSession):
                     )
                 except Exception:
                     logger.debug("Failed to persist browser cookies")
+            # Only now: other sessions look here first (CookieCache.later_pass).
+            pending_browser_cookies[:] = unsettled
             if (
                 max_response_size is not None
                 and len(raw_content) > max_response_size
@@ -4091,8 +4215,6 @@ class AsyncSession(BaseSession):
                     )
                     request_page = current_url = splash_return
                     domain = extract_domain(current_url) or current_url
-                    # The URL carries its own query, as a redirect's does.
-                    kwargs.pop("query", None)
                 elif (
                     str(original_method).upper() in ("GET", "HEAD")
                     and current_url != request_page
@@ -4323,13 +4445,35 @@ class AsyncSession(BaseSession):
                     if self._browser_solver is not None:
                         state.rotation_retries = state.max_rotations
 
+                # Another session's browser has been let through meanwhile. Not
+                # for a request that is to go out once.
+                saved = (
+                    []
+                    if pass_taken
+                    or body_spent()
+                    or (self.max_rotations == 0 and self._browser_solver is None)
+                    or not self._shares_akamai_pass(challenge, current_url)
+                    else await asyncio.to_thread(
+                        self._later_pass, challenge, current_url
+                    )
+                )
+                if saved:
+                    pass_taken = self._pass_is_no_use_twice(saved, asked_at)
+                    self._take_over_pass(saved, current_url)
+                    self._solved_at[
+                        _browser_attempt_key(challenge, current_url)
+                    ] = time.monotonic()
+                    self._record_success(domain)
+                    continue
+
                 # Early browser solve for JS-only challenges (rotation
                 # can't help — these require JS execution). Not for a request
                 # that cannot be sent again (body_spent), which the solve is
                 # for.
+                proof = self._is_asked_for_proof(challenge, body, current_url)
                 if (
                     challenge is not None
-                    and (challenge in JS_ONLY_CHALLENGES or api_refusal)
+                    and (challenge in JS_ONLY_CHALLENGES or api_refusal or proof)
                     and _browser_attempt_key(challenge, current_url)
                     not in browser_attempted
                     and self._browser_solver is not None
@@ -4362,9 +4506,11 @@ class AsyncSession(BaseSession):
                         ),
                         defer_cache=pending_browser_cookies,
                         request_proxy=request_proxy,
+                        comes_back=proof,
+                        pass_taken=pass_taken,
                     )
                     if browser_result is None:
-                        shared_clearance_used = True
+                        shared_clearance_used = pass_taken = True
                         self._record_success(domain)
                         continue
                     browser_attempted.add(
@@ -4394,6 +4540,14 @@ class AsyncSession(BaseSession):
                     in browser_attempted
                 )
 
+                # Still the check page that asks for this visitor's proof, after
+                # its browser's turn if it had one.
+                asked = self._is_asked_for_proof(challenge, body, current_url)
+                proof_owed = asked and self._proof_ends_the_request(
+                    browser_attempt_log, challenge, current_url, method, kwargs,
+                    deadline, start_time,
+                )
+
                 # An API refusal (Akamai's, or Discourse's clearance refusal)
                 # is final after the single browser attempt (or immediately
                 # without a browser). Rotating here discards the clearance
@@ -4409,6 +4563,7 @@ class AsyncSession(BaseSession):
                     (self._browser_solver is None and challenge in JS_ONLY_CHALLENGES)
                     or cloudflare_429_tried
                     or api_refusal
+                    or proof_owed
                     or challenge
                     in (
                         ChallengeType.AKAMAI_DENIED,
@@ -4483,9 +4638,10 @@ class AsyncSession(BaseSession):
                             max_size=max_response_size,
                             defer_cache=pending_browser_cookies,
                             request_proxy=request_proxy,
+                            pass_taken=pass_taken,
                         )
                         if browser_result is None:
-                            shared_clearance_used = True
+                            shared_clearance_used = pass_taken = True
                             self._record_success(domain)
                             continue
                         browser_attempted.add(
@@ -4549,6 +4705,9 @@ class AsyncSession(BaseSession):
                         raw=resp,
                     )
                 state.use_rotation()
+                if asked:
+                    self._leave_akamai_visitor(current_url)
+                    pass_taken = left_visitor = True
                 if should_retire:
                     await self._retire_session(domain)
                 else:
@@ -4683,6 +4842,8 @@ class AsyncSession(BaseSession):
 
             # Success — reset failure counter, pin fingerprint, track URL
             self._record_success(domain)
+            if left_visitor and (status < 400 or status in (404, 410)):
+                await asyncio.to_thread(self._drop_left_visitor, current_url)
             if self._visitor_was_answered(visitor, request_client, current_url, status):
                 await asyncio.to_thread(self._keep_visitor, visitor)
             if method.upper() == "HEAD":

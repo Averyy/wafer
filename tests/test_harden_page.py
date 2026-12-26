@@ -47,7 +47,14 @@ _UA = (
     "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
 )
 _HEADLESS_UA = _UA.replace("Chrome/", "HeadlessChrome/")
+_1080P_MONITOR = solver_mod._MacScreen(1920, 1080, 31, 90, 0, 0, 1, 24)
 _VERSION = {"product": "Chrome/154.0.8037.98", "userAgent": _UA}
+
+
+@pytest.fixture(autouse=True)
+def _one_display(monkeypatch):
+    """The same display on every machine, not the one the suite runs on."""
+    monkeypatch.setattr(solver_mod, "_HOST_SCREEN", [solver_mod._DEFAULT_MAC_SCREEN])
 
 
 def _reply_event(params):
@@ -211,12 +218,18 @@ class TestPageCommands:
         assert metadata["fullVersion"] == "154.0.8037.98"
         assert any(b["brand"] == "Google Chrome" for b in metadata["brands"])
 
-    def test_color_gamut_only_for_headless_macos(self):
-        for headless, platform in ((False, "darwin"), (True, "linux")):
-            commands = _page_hardening_commands(
+    def test_color_gamut_only_for_headless_macos_on_a_p3_display(self, monkeypatch):
+        def commands(headless, platform):
+            sent = _page_hardening_commands(
                 headless=headless, ua_params=None, scripts=[], platform=platform
             )
-            assert "Emulation.setEmulatedMedia" not in [m for m, _ in commands]
+            return [method for method, _ in sent]
+
+        assert "Emulation.setEmulatedMedia" in commands(True, "darwin")
+        for headless, platform in ((False, "darwin"), (True, "linux")):
+            assert "Emulation.setEmulatedMedia" not in commands(headless, platform)
+        monkeypatch.setattr(solver_mod, "_mac_screen", lambda: _1080P_MONITOR)
+        assert "Emulation.setEmulatedMedia" not in commands(True, "darwin")
 
     def test_no_ua_means_no_override(self):
         commands = _page_hardening_commands(
@@ -1056,12 +1069,19 @@ class TestWindowState:
             900,
         )
 
-    def test_warns_about_a_non_retina_mac(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="wafer"):
-            _check_window_state(
-                json.dumps([1440, 900, 1]), headless=True, platform="darwin"
-            )
-        assert "device_scale_factor=2" in caplog.text
+    def test_warns_about_a_ratio_that_is_not_the_displays(self, caplog, monkeypatch):
+        def check(ratio):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="wafer"):
+                _check_window_state(
+                    json.dumps([1440, 900, ratio]), headless=True, platform="darwin"
+                )
+            return caplog.text
+
+        assert "device_scale_factor=2" in check(1)
+        monkeypatch.setattr(solver_mod, "_mac_screen", lambda: _1080P_MONITOR)
+        assert check(1) == ""
+        assert "device_scale_factor=1" in check(2)
 
     def test_other_platforms_accept_any_ratio(self, caplog):
         with caplog.at_level(logging.WARNING, logger="wafer"):

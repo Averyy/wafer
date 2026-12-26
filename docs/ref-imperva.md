@@ -48,6 +48,24 @@ request is replayed. Live: amadeus, hkbea, appdev.pwc.com, realtor.**ca** (the
 www site), support.lutron.com (a non-www content host -verified 2026-08-02:
 `session.get()` returns the real 110KB article after an in-place solve).
 
+A change is measured against the cookies at the first look, and the check can be over by
+then: support.lutron.com's sets its cookie and loads the article 0.5 to 0.9 s after it was
+shown, which on a Mac at full load was before the first mouse movement had ended. The cookie
+had its last value at the first look (seen in the handler, 2026-12-25), so the solve waited
+out its time on the article: 4 of 6 runs, 54 s and `ChallengeDetected`. So the site's own answer
+ends the wait too (`_is_the_sites`): the newest main document has come in and is no challenge
+to `detect_challenge`. It is judged as the server sent it. Hookless check pages are known by
+their size, and their scripts can grow the DOM past that. A file, which Chrome saves and does not
+show, is such an answer as well. Every run since then got the page (7 of 7). Looks come every
+0.5 s (were 2 s).
+
+The page alone is not enough. Imperva can let the browser straight in, and the sensor on that
+page then earns `reese84`, which plain HTTP needs. So the handler goes on until the cookie is
+there (or `___utmvc`), for 5 s at most (`_SENSOR_SECONDS`), counted anew for each document, as
+such a page can still go on to the check. A first version did not wait:
+against a local stand-in whose sensor took 0.9 s, 12 requests took three browser solves instead
+of one, and three POSTs all failed.
+
 **API hosts -> solve on the origin page, not the API URL (`imperva_embedder`).**
 A top-level navigation to an *API* host (e.g. `api2.realtor.ca/Location.svc/...`)
 is something no real browser does, and Imperva answers it with its interactive
@@ -113,7 +131,10 @@ original request is satisfied two ways, strongest first:
    credentials:'include'})` - a real-browser same-site XHR. A 2xx is the exact
    bytes a browser would get, returned to the caller as a passthrough response.
    Verified live: SubAreaSearch GET -> 200, PropertySearch_Post POST -> 200 with
-   the full result set.
+   the full result set. The fetch goes without the caller's headers, so it is not
+   made for a request with a login or a header of its own (`X-Api-Key`), nor for a
+   GET with a body (`page_load` in the descriptor, `docs/ref-passthrough.md`): those
+   go on to step 2.
 2. **Cookie replay (fallback).** If the XHR can't be captured, the earned cookies
    - injected into wreq's jar and seeded into the native jar - carry the request
    on the normal retry. They replay cross-host and cross-TLS (verified live: 200

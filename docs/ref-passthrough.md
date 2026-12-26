@@ -66,6 +66,17 @@ vendor alike: "A 5xx that is a challenge", at the end.
   passed through. A document between them that cannot be parsed is passed over and does not hide
   a redirect behind it. Chrome reporting such a URL was never seen; that it never does is not
   measured. The tests use a port out of range.
+- The watch judges what the server sent before it reads the DOM (`_served_page`): the document at
+  the page's address, if it was answered 2xx, is over 1 KB and passes `detect_challenge` and
+  `_is_passthrough_challenge_html`, is the page, as it would be over HTTP. The DOM is read when
+  that document is a challenge (one can clear in place), smaller, or no longer readable. All
+  recorded challenge pages, and 30 captured ones answered 200, still go to the DOM. A page's
+  scripts can make far more of it: www.shoppersdrugmart.ca sends 125 KB, and its DOM came to
+  13.9 MB. Reading that out of Chrome and searching it took 14 and 15 s on a Mac at full load
+  (2026-12-25), to return the server's 125 KB in the end; a solve that got there before the
+  scripts ran took 0.1 s. Past `max_response_size` the DOM reads as nothing, so the watch ran out
+  its 5 s without a page. On loopback, with 126 KB that grow to 13.9 MB: 11.8 s after the page was
+  sent before, 1.2 s now; with a limit of 5 MB, 6.6 s and no page before, 1.3 s and the page now.
 - The watch does not read the DOM while the page's main-frame navigation is unanswered: a
   document request from the main frame with neither a response nor a `requestfailed` yet
   (`_MainNavigation`). Playwright's DOM read waits for that navigation to commit, past any
@@ -79,6 +90,13 @@ vendor alike: "A 5xx that is a challenge", at the end.
   follows the same rule (unit tests only): it waits for the navigation within its deadline
   before its first read and before keeping a page a solve left in place, and skips reads
   under one in its post-solve wait.
+- A document still coming in is waited for as well (`_MainNavigation.arriving`, until
+  `requestfinished` or `requestfailed`): Playwright's read of its body waits for the end of it,
+  past any deadline, and the caller's timeout then took the browser and the cookies with it
+  (loopback, 3,000 bytes at once and the rest after 14 s, timeout 10 s: nothing after 10 s, also
+  in 0.8.5). The watch goes on for up to half the time that is left, as the replay would ask for
+  the same slow document again. After that the replay gets the cookies.
+- A Chrome that goes away during the watch ends it, and the cookies earned stay.
 - A download of the requested URL ends the watch: the navigation to it became a download (a
   file behind a challenge whose solve ends in a reload), the page keeps showing what was there
   before, and the replay fetches the file. Chrome reports that navigation as a main-frame
@@ -93,8 +111,28 @@ vendor alike: "A 5xx that is a challenge", at the end.
   to. The watch then ends on the redirect: the page stays at the requested URL, the latest
   document recorded there is the 3xx, and a document there that is not 2xx ends the watch
   for the replay, whatever the page on screen. `render()`
-  ends its post-solve wait on the same condition. The loopback runs, with Fastly's
-  interstitial in front of a file and documents, are in `docs/ref-fastly.md`.
+  ends its post-solve wait on the same condition, and on a file the URL redirects to. The
+  loopback runs, with Fastly's interstitial in front of a file and documents, are in
+  `docs/ref-fastly.md`.
+- The document answered last need not be the one on screen. `render()` pairs the DOM with the
+  document it came from (`_ShownDocument`): one counts as shown once `framenavigated` reports
+  it, and an answer that became a download is dropped. Before that, Mouser's denial left on
+  screen went out under the 200 of the file behind it, so the caller took it for the page.
+  What Chrome 159 reports, in order (loopback, 2026-12-25):
+
+  | Answer | Events |
+  |---|---|
+  | A page or a PDF | response, `framenavigated`, `requestfinished` |
+  | A file | response (200), `requestfailed` (`net::ERR_ABORTED`), `download` some 10 ms later. The page stays |
+  | A redirect to a file | the 302's response, then the same as for a file. The download's URL is the file's |
+  | 204 | response, `requestfinished`. The page stays |
+  | An HTTP error with an empty body | response, `requestfailed`, `framenavigated` to `chrome-error://chromewebdata/` |
+  | `history.pushState` | `framenavigated` alone |
+  | A click on `<a download>` for the page's own URL | `download` alone |
+
+- So a URL that is a file leaves a context's first page blank, and a PDF's `body()` is Chrome's
+  viewer page (601 bytes of HTML), never the file. `render()` returned both as a 200 page; it
+  now gives no document for them (`ConnectionFailed`), and a 204 as itself with no body.
 
 ## The page the get() fallback returns
 
@@ -141,6 +179,33 @@ vendor alike: "A 5xx that is a challenge", at the end.
   another origin or an empty HTTP error does the same. Kept, as a solve whose page is declined
   keeps its cookies; they are not written to `cache_dir`. A render that ended on a challenge
   wafer does not answer inline keeps none of its cookies and marks the attempt `"refused"`.
+
+## A request that a page load does not make
+
+The browser opens the URL as a page load: a GET without a body, with the cookies in its context
+and none of the caller's own headers. So its page is not the answer to a GET with a body, nor to
+a request with a login (`Authorization`, `auth=`, `bearer_auth=`, `basic_auth=`) or any other
+caller's header, from the request or the session's `headers=`, that is not in
+`_PAGE_LOAD_HEADERS` (`X-Api-Key`, `X-Requested-With`). `_page_load_sends` decides that when the
+solve starts (`page_load` in the replay descriptor and in the attempt). The solve's page is then
+dropped, its cookies go into the jar and the HTTP retry asks with the caller's headers; if that is
+refused, there is no browser read and the challenge comes back as `"cleared"`. On loopback
+(2026-12-25) a request with an `X-Api-Key` had come back as the API's 401 for a missing key, with
+no `challenge_type`; 0.8.5 did the same.
+
+Exempt are Kasada's signed call, which sends the caller's headers from the page, and Brave's
+search. Imperva's in-page request sends none of them and is not made for such a request. After
+`solve_origin` there is no browser read at all, whatever the headers: it is set for an API, which
+a page load rarely asks for.
+
+Cookies are the gap that is left. The browser starts with those of `add_cookie()` only, so for a
+login held in `cookies=`, a `Cookie` header or the jar its page is the one for a visitor without
+it. Refusing the page to a request with `cookies=` was tried and taken back: such cookies replace
+the jar's on the request, the clearance with them, so the retry is challenged again and the page
+is all it can get. Nor does an `embed=` mode count as a header of the caller's.
+
+`query=` is part of the address before any of this, so the browser opens the URL with it. Up to
+0.8.5 only the HTTP request had it, and the browser's page was the one without the query.
 
 ## A History API change is not a navigation
 

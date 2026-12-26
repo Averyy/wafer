@@ -829,7 +829,9 @@ class TestRedditBootstrapSync:
         assert resp.inline_solves == 0
         assert mock.request_count == 3
 
-    def test_deadline_is_recomputed_before_submission(self):
+    def test_deadline_is_recomputed_before_submission(self, monkeypatch):
+        now = time.monotonic
+
         class SlowVerificationClient:
             cookie_jar = MockJar()
 
@@ -838,7 +840,7 @@ class TestRedditBootstrapSync:
 
             def get(self, url, **kwargs):
                 self.urls.append(url)
-                time.sleep(0.02)
+                monkeypatch.setattr(time, "monotonic", lambda: now() + 60)
                 return MockResponse(200, {}, _verification_html())
 
         session, _ = make_sync_session([_gate_response()])
@@ -846,11 +848,7 @@ class TestRedditBootstrapSync:
         session._client = client
 
         with pytest.raises(WaferTimeout):
-            session._try_reddit_bootstrap(
-                _JSON_URL,
-                time.monotonic() + 0.01,
-                0.01,
-            )
+            session._try_reddit_bootstrap(_JSON_URL, now() + 30, 30)
 
         assert client.urls == [REDDIT_SOLVE_ORIGIN]
 
@@ -1751,7 +1749,9 @@ class TestRedditBootstrapAsync:
             session._reddit_bootstrap_lock.release(held)
 
     @pytest.mark.asyncio
-    async def test_deadline_is_recomputed_before_async_submission(self):
+    async def test_deadline_is_recomputed_before_async_submission(self, monkeypatch):
+        now = time.monotonic
+
         class SlowVerificationClient:
             cookie_jar = MockJar()
 
@@ -1760,7 +1760,7 @@ class TestRedditBootstrapAsync:
 
             async def get(self, url, **kwargs):
                 self.urls.append(url)
-                await asyncio.sleep(0.02)
+                monkeypatch.setattr(time, "monotonic", lambda: now() + 60)
                 return AsyncMockResponse(
                     200, {}, _verification_html()
                 )
@@ -1770,12 +1770,7 @@ class TestRedditBootstrapAsync:
         session._client = client
 
         with pytest.raises(WaferTimeout):
-            await session._try_reddit_bootstrap(
-                _JSON_URL,
-                time.monotonic() + 0.01,
-                0.01,
-                0,
-            )
+            await session._try_reddit_bootstrap(_JSON_URL, now() + 30, 30, 0)
 
         assert client.urls == [REDDIT_SOLVE_ORIGIN]
         assert not session._reddit_bootstrap_lock.locked()

@@ -220,12 +220,13 @@ class TestRefusedAfterClearance:
             ),
         ))
 
-    def _wait(self, second, timeout_ms=60_000, may_restart=True):
+    def _wait(self, second, timeout_ms=60_000, may_restart=True, held=()):
         page = _page(lambda: [
             {"name": "cf_clearance", "value": "x"},
             {"name": "cf_chl_rc_ni", "value": "1"},
         ])
         page._wafer_may_restart = may_restart
+        page._wafer_held_clearances = held
         page._wafer_restart = False
         documents = [self._challenge("GET"), second]
         result = _run(page, documents, timeout_ms=timeout_ms, on_tick=lambda now: (
@@ -250,6 +251,9 @@ class TestRefusedAfterClearance:
             ),
             pytest.param(
                 ("GET", 403, REFUSED), {"may_restart": False}, id="last attempt"
+            ),
+            pytest.param(
+                ("GET", 403, REFUSED), {"held": ("x",)}, id="had it before"
             ),
         ],
     )
@@ -308,6 +312,121 @@ class TestRefusedAfterClearance:
 
     def test_a_caller_that_left_gets_no_second_context(self):
         assert len(self._solve(cancelled=True)[2]) == 1
+
+
+class TestSolvedOnAPageThatIsNotChallenged:
+    """A solve sent to ``solve_origin`` while only the request's URL is
+    challenged. The page's cf_clearance is then no sign of a pass: Cloudflare's
+    JS detections set one on ordinary pages (www.canadacomputers.com,
+    2026-12-25)."""
+
+    API = "https://www.example.com/api/1"
+    HOME = "https://www.example.com/"
+
+    @staticmethod
+    def _load(page, url, mitigated):
+        """Have *page* answer a navigation with *url*'s document, a challenge
+        when *mitigated*."""
+        heard = []
+        page.on.side_effect = lambda event, handler: heard.append((event, handler))
+        document = SimpleNamespace(
+            url=url,
+            status=403 if mitigated else 200,
+            headers={"cf-mitigated": "challenge"} if mitigated else {},
+            request=SimpleNamespace(
+                resource_type="document", frame=page.main_frame, method="GET"
+            ),
+        )
+
+        def goto(*_args, **_kwargs):
+            for event, handler in heard:
+                if event == "response":
+                    handler(document)
+            return document
+
+        page.goto.side_effect = goto
+
+    def _solve(
+        self, mitigated, api_verdict=True, api_mitigated=True, verdict=True
+    ):
+        solver, context, page, _ = (
+            test_browser.TestBrowserSolverFailClosed._cloudflare_navigation(
+                response_url=self.HOME,
+                page_url=self.HOME,
+                cookies=[{"name": "cf_clearance", "value": "x"}],
+            )
+        )
+        tab = MagicMock()
+        page.context = context
+        context.new_page.side_effect = [page, tab]
+        self._load(page, self.HOME, mitigated)
+        if api_mitigated is None:
+            tab.goto.side_effect = TimeoutError
+        else:
+            self._load(tab, self.API, api_mitigated)
+        report = {}
+        try:
+            with (
+                patch.object(solver, "_create_context", return_value=context),
+                patch.object(solver, "_setup_headless_patches"),
+                patch.object(
+                    _cloudflare,
+                    "wait_for_cloudflare",
+                    side_effect=lambda _solver, shown, *_args, **_kwargs: (
+                        api_verdict if shown is tab else verdict
+                    ),
+                ),
+                patch("wafer.browser._solver._quiet_read", return_value="Home"),
+            ):
+                result = solver._solve_on_worker(
+                    self.API,
+                    "cloudflare",
+                    timeout=30,
+                    embedder=self.HOME,
+                    report=report,
+                )
+        finally:
+            solver.close()
+        return result, report, [call.args[0] for call in tab.goto.call_args_list]
+
+    @pytest.mark.parametrize(
+        ("api_mitigated", "at_url", "unchallenged"),
+        [(True, True, False), (False, True, True), (None, False, False)],
+        ids=["challenged", "open", "no-answer"],
+    )
+    def test_the_browser_clears_the_requests_own_url(
+        self, api_mitigated, at_url, unchallenged
+    ):
+        result, report, opened = self._solve(
+            mitigated=False, api_mitigated=api_mitigated
+        )
+        assert opened == [self.API]
+        assert result.cookies[0]["name"] == "cf_clearance"
+        assert report["at_url"] is at_url
+        assert report["unchallenged"] is unchallenged
+
+    @pytest.mark.parametrize(
+        ("api_verdict", "api_mitigated", "outcome"),
+        # None: let through, there as on the page, and no clearance to show.
+        [(False, True, "refused"), (None, False, "cleared")],
+    )
+    def test_a_url_it_cannot_clear_is_no_solve(
+        self, api_verdict, api_mitigated, outcome
+    ):
+        result, report, _ = self._solve(
+            mitigated=False,
+            verdict=None,
+            api_verdict=api_verdict,
+            api_mitigated=api_mitigated,
+        )
+        assert result is None
+        assert report["outcome"] == outcome
+
+    def test_a_challenge_passed_on_the_page_is_enough(self):
+        result, report, opened = self._solve(mitigated=True)
+        assert opened == []
+        assert result is not None
+        assert report["at_url"] is False
 
 
 class TestClearedInPassing:

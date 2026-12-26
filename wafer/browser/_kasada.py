@@ -21,6 +21,7 @@ import random
 import time
 
 from wafer._urls import url_for_log
+from wafer.browser._pump import idle
 
 logger = logging.getLogger("wafer")
 
@@ -250,7 +251,7 @@ def wait_for_kasada_sdk(page, deadline: float) -> bool:
             logger.debug("Kasada readiness read failed", exc_info=True)
         if time.monotonic() + 0.25 >= deadline:
             return False
-        page.wait_for_timeout(250)
+        idle(0.25)
 
 
 def is_kasada_refusal(status: int, headers: dict) -> bool:

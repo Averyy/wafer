@@ -9,6 +9,7 @@ differently gets recorded as a fact about the site.
 import json
 import os
 import subprocess
+import sys
 import time
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +30,14 @@ from wafer.browser._solver import (
 )
 
 _WEBRTC_ARG = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+
+
+@pytest.fixture(autouse=True)
+def _one_display(monkeypatch):
+    """The same display on every machine, not the one the suite runs on."""
+    from wafer.browser import _solver
+
+    monkeypatch.setattr(_solver, "_HOST_SCREEN", [_solver._DEFAULT_MAC_SCREEN])
 
 
 class TestHeadlessMode:
@@ -119,6 +128,9 @@ class TestGpuBackend:
         assert "--use-gl=angle" in config.args
         assert "--use-angle=swiftshader" in config.args
         assert "--enable-unsafe-swiftshader" in config.args
+        # For WebGL only: painting whole pages with it, mouser.com's product
+        # page took render() past its 85 s (2026-12-25).
+        assert "--disable-gpu-compositing" in config.args
         assert "--use-angle=gl" not in config.args
         assert "--ignore-gpu-blocklist" not in config.args
 
@@ -259,13 +271,6 @@ class TestHeadlessUserAgentSwitch:
 
 
 class TestDeviceScaleFactor:
-    def test_macos_headless_forces_retina(self):
-        # Playwright's device_scale_factor reaches only the top frame: without
-        # this a cross-site iframe reports devicePixelRatio 1 under a top
-        # document reporting 2, measured on Chrome 154.
-        config = hardened_launch_config(headless=True, platform="darwin")
-        assert "--force-device-scale-factor=2" in config.args
-
     def test_headed_keeps_the_display_ratio(self):
         config = hardened_launch_config(headless=False, platform="darwin")
         assert not any(a.startswith("--force-device-scale-factor") for a in config.args)
@@ -456,7 +461,7 @@ class TestSolverUsesTheSharedConfig:
             patch("wafer.browser._solver._linux_gpu_available", return_value=False),
             patch(
                 "wafer.browser._solver._browser_executable_version",
-                return_value="158.0.8127.138",
+                return_value="159.0.8154.112",
             ),
         ):
             solver = BrowserSolver(headless=headless, platform="chromeos")
@@ -478,7 +483,9 @@ class TestSolverUsesTheSharedConfig:
                     solver._ensure_browser()
                 (launch,) = playwright.chromium.launch.call_args_list
                 assert f"--user-agent={claimed}" in launch.kwargs["args"]
-                assert solver.browser_identity[0] == claimed
+                # Chrome OS has no 159: a Chrome of an odd version is
+                # presented as the release before it, build number included.
+                assert solver.browser_identity == (claimed, "158.0.8127.138")
                 assert solver._overrides_user_agent()
             finally:
                 solver.close()
@@ -929,12 +936,33 @@ class TestHardenedDriverEnv:
         [("darwin", "A,B,MacAppCodeSignClone"), ("linux", "A,B")],
     )
     def test_chrome_makes_no_code_sign_clone_on_macos(self, platform, expected):
+        assert self._started_with(
+            platform, "--first", "--disable-features=A,B", "--last"
+        ) == ["--first", f"--disable-features={expected}", "--last"]
+
+    @pytest.mark.parametrize(
+        ("platform", "opens", "added"),
+        [
+            ("darwin", "--no-startup-window", ["-ApplePersistence", "about:blank"]),
+            # A persistent context, whose Chrome would open a page more.
+            ("darwin", "about:blank", []),
+            ("linux", "--no-startup-window", []),
+        ],
+    )
+    def test_macos_saves_no_windows_of_chromes(self, platform, opens, added):
+        """It asked Chrome for its Dock menu to do so, which crashed in it."""
+        assert self._started_with(platform, "--first", opens) == [
+            "--first", opens, *added
+        ]
+
+    def _started_with(self, platform, *arguments):
+        """The arguments the driver starts a browser with, given *arguments*."""
         node, _ = self._driver()
         script = (
             f"Object.defineProperty(process, 'platform', {{value: '{platform}'}});"
             "require('child_process').spawn(process.execPath,"
             " ['-e', 'console.log(process.argv.slice(1).join(\" \"))', '--',"
-            " '--first', '--disable-features=A,B', '--last'], {stdio: 'inherit'});"
+            f" ...{json.dumps(arguments)}], {{stdio: 'inherit'}});"
         )
         result = subprocess.run(
             [node, "--require", _DRIVER_PRELOAD, "-e", script],
@@ -943,11 +971,124 @@ class TestHardenedDriverEnv:
             timeout=60,
         )
         assert result.returncode == 0, result.stderr
-        assert result.stdout.split() == [
-            "--first",
-            f"--disable-features={expected}",
-            "--last",
-        ]
+        return result.stdout.split()
+
+    def test_a_chrome_that_does_not_end_when_asked_is_ended(self):
+        """The next solve waited for it, up to 30 s. One that has a profile to
+        save gets the time it needs."""
+        node, _ = self._driver()
+        script = (
+            "const start = (...args) => require('child_process').spawn("
+            " process.execPath, ['-e', 'setTimeout(() => {}, 20000)', '--', ...args],"
+            " {detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe']});"
+            "const [saves, throwaway] = [start(), start('--no-startup-window')];"
+            "for (const chrome of [saves, throwaway]) {"
+            " for (const pipe of chrome.stdio.slice(3)) pipe.on('error', () => {});"
+            " chrome.stdio[3].write("
+            " JSON.stringify({method: 'Browser.close', id: 1, params: {}})); }"
+            "throwaway.once('close', (code, signal) => {"
+            " process.stdout.write(`${signal} ${saves.signalCode}`);"
+            " saves.kill(); });"
+        )
+        result = subprocess.run(
+            [node, "--require", _DRIVER_PRELOAD, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.stdout == "SIGKILL null", result.stderr
+
+    @pytest.mark.parametrize("call,end", [
+        ("browser.new_context().new_page()", "process.exit(0)"),
+        (
+            "browser.new_browser_cdp_session().send('Browser.getVersion')",
+            "process.exit(0)",
+        ),
+        # The answer comes after all, which ended older drivers.
+        (
+            "browser.new_browser_cdp_session().send('Browser.getVersion')",
+            "crash(sessionId); return send({id, result: {}, sessionId});",
+        ),
+        # A tab that dies at once, whose window Chrome still tells.
+        (
+            "browser.new_context().new_page()",
+            "if (method === 'Page.enable') crash(sessionId);"
+            " if (!method.startsWith('Browser.')) continue;",
+        ),
+        # One that is set up, with its first document still to come.
+        (
+            "browser.new_context().new_page()",
+            "if (method === 'Runtime.runIfWaitingForDebugger')"
+            " setTimeout(crash, 50, sessionId);",
+        ),
+    ])
+    def test_a_call_that_is_never_answered_fails(self, tmp_path, call, end):
+        """Chrome, or the tab, did not live to answer. These waited for good, and
+        the solve that made them with them, to its own timeout. wafer reads pages
+        through CDP sessions."""
+        node, _ = self._driver()
+        stand_in = tmp_path / "chrome.js"
+        stand_in.write_text(
+            """
+            const fs = require('fs');
+            const send = (m) => fs.writeSync(4, JSON.stringify(m) + '\\0');
+            const crash = (sessionId) =>
+              send({method: 'Inspector.targetCrashed', params: {}, sessionId});
+            const answers = {
+              'Browser.getVersion': {product: 'Chrome/158.0.0.0', userAgent: 'x'},
+              'Target.attachToBrowserTarget': {sessionId: 'B'},
+              'Target.createBrowserContext': {browserContextId: 'C'},
+              'Target.createTarget': {targetId: 'T'},
+              'Page.getFrameTree': {frameTree: {frame: {
+                id: 'T', loaderId: 'L', url: ':', mimeType: 'text/html'}}},
+              'DOM.getDocument': {root: {nodeId: 1, backendNodeId: 1}},
+              'DOM.querySelectorAll': {nodeIds: []},
+              'Page.createIsolatedWorld': {executionContextId: 2},
+              'DOM.resolveNode': {object: {type: 'object', objectId: '1.1.1'}},
+            };
+            let read = '';
+            fs.createReadStream(null, {fd: 3}).on('data', (chunk) => {
+              read += chunk;
+              const messages = read.split('\\0');
+              read = messages.pop();
+              for (const {id, method, sessionId} of messages.map(JSON.parse)) {
+                if (sessionId) { END }  // the page's or the session's first
+                if (method === 'Target.createTarget') {
+                  send({method: 'Target.attachedToTarget', params: {
+                    sessionId: 'S', waitingForDebugger: true, targetInfo: {
+                      targetId: 'T', type: 'page', title: '', url: 'about:blank',
+                      attached: true, browserContextId: 'C'}}});
+                }
+                if (method === 'Target.closeTarget') {
+                  send({method: 'Target.detachedFromTarget', params: {
+                    sessionId: 'S', targetId: 'T'}});
+                }
+                send({id, result: answers[method] || {}, sessionId});
+              }
+            });
+            """.replace("END", end)
+        )
+        chrome = tmp_path / "chrome"
+        chrome.write_text(f'#!/bin/sh\nexec "{node}" "{stand_in}"\n')
+        chrome.chmod(0o755)
+        script = f"""if True:
+            from patchright.sync_api import sync_playwright
+            from wafer.browser import hardened_driver_env
+
+            with hardened_driver_env():
+                playwright = sync_playwright().start()
+            browser = playwright.chromium.launch(executable_path={str(chrome)!r})
+            try:
+                {call}
+            except Exception:
+                print("failed")
+            playwright.stop()
+        """
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+        )
+        assert result.stdout == "failed\n", result.stderr
+        assert "Node.js v" not in result.stderr  # as the driver's last words
 
     def test_an_orphaned_protocol_error_does_not_end_the_driver(self):
         # Patchright never awaits an element adoption it starts; when the page
@@ -1143,19 +1284,27 @@ class TestRealDisplay:
         assert all(h + 87 <= 1018 and w <= 1710 for w, h in fitting)
         assert _default_viewport(screen) == (1536, 864)
 
-    def test_launch_flags_on_a_mac(self, monkeypatch):
+    @pytest.mark.parametrize("display,scale,screen_info,wide_color", [
+        ((1710, 1107, 34, 55, 0, 0, 2, 30), 2, "0,0 3420x2214 colorDepth=30", True),
+        # A Mac mini on a 1080p monitor, where headed Chrome reports 8-bit sRGB.
+        ((1920, 1080, 31, 90, 0, 0, 1, 24), 1, "0,0 1920x1080 colorDepth=24", False),
+    ])
+    def test_launch_flags_on_a_mac(
+        self, display, scale, screen_info, wide_color, monkeypatch
+    ):
         from wafer.browser import _solver
         from wafer.browser._solver import _MacScreen
 
         monkeypatch.setattr(_solver.sys, "platform", "darwin")
-        monkeypatch.setattr(
-            _solver, "_host_screen", lambda: _MacScreen(1710, 1107, 34, 55, 0, 0, 2, 30)
-        )
-        args = hardened_launch_config(headless=True, viewport=(1440, 900)).args
-        assert "--force-device-scale-factor=2" in args
+        monkeypatch.setattr(_solver, "_host_screen", lambda: _MacScreen(*display))
+        config = hardened_launch_config(headless=True, viewport=(1440, 900))
+        args = config.args
+        assert f"--force-device-scale-factor={scale}" in args
         assert "--window-size=1440,987" in args
-        screen_info = "--screen-info={0,0 3420x2214 colorDepth=30"
-        assert any(a.startswith(screen_info) for a in args)
+        assert any(a.startswith("--screen-info={" + screen_info) for a in args)
+        assert ("--force-color-profile=scrgb-linear" in args) is wide_color
+        for script in (*config.init_scripts, *_solver._page_scripts(True, (1440, 900))):
+            assert f"'colorDepth', {display[-1]});" in script
 
     def test_headed_and_other_platforms_get_none_of_it(self):
         for config in (
@@ -1331,6 +1480,28 @@ class TestDriverLoss:
             solver._playwright = None
             solver.close()
 
+    def test_a_browser_whose_tab_crashed_is_relaunched(self):
+        """Chrome runs on then, and after an update that took its files away every
+        new tab of it crashes."""
+        solver, _process = self._solver_with_driver(None)
+        browser, page = MagicMock(), MagicMock()
+        browser.is_connected.return_value = True
+        solver._browser = browser
+        solver._last_used = time.monotonic()
+        context = solver._create_context()
+        dict(call.args for call in context.on.call_args_list)["page"](page)
+        dict(call.args for call in page.on.call_args_list)["crash"](page)
+        try:
+            _start, launch = self._relaunch(solver)
+            launch.assert_called_once()
+            assert solver._browser is launch.return_value
+            launch.return_value.is_connected.return_value = True
+            assert solver._lost_browser() is False
+        finally:
+            solver._browser = None
+            solver._playwright = None
+            solver.close()
+
     def test_a_failed_interrupt_does_not_condemn_the_browser(self):
         solver, _process = self._solver_with_driver(None)
         busy = MagicMock()
@@ -1422,7 +1593,10 @@ class TestDriverLoss:
             solver.close()
 
 
-_GL_ARGS = {"--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"}
+_GL_ARGS = {
+    "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+    "--disable-gpu-compositing",
+}
 
 
 class TestNoWebGLForDataDome:
@@ -1491,9 +1665,12 @@ class TestNoWebGLForDataDome:
 
     @pytest.mark.parametrize(
         "challenge_type,webgl",
-        [("datadome", False), ("akamai", True), ("cloudflare", True), (None, True)],
+        [
+            ("datadome", False), ("kasada", False),
+            ("akamai", True), ("cloudflare", True), (None, True),
+        ],
     )
-    def test_solve_asks_for_webgl_unless_the_challenge_is_datadome(
+    def test_solve_asks_for_webgl_unless_the_challenge_refuses_swiftshader(
         self, challenge_type, webgl
     ):
         solver = BrowserSolver()

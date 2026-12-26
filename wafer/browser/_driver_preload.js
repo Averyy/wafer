@@ -20,16 +20,58 @@ const Module = require('module');
 const childProcess = require('child_process');
 
 const MAC_DISABLED_FEATURE = 'MacAppCodeSignClone';
+// macOS saves no windows of this Chrome, which crashed it. The value has to be
+// a word of its own, and Chrome takes that for a page to open: it does not
+// under --no-startup-window (docs/ref-headless.md).
+const MAC_SAVE_NO_WINDOWS = ['-ApplePersistence', 'about:blank'];
+
+// How long Chrome has to end itself once it is asked to, before it is killed
+// with its children. Playwright gives it 30 s, or no limit when the driver
+// itself is told to end, and the solver's next work waits for it: 10 to 30 s
+// on a Mac under heavy load (docs/ref-headless.md).
+const CHROME_EXIT_MS = 3000;
+
+function endInTime(chrome) {
+  const commands = chrome.stdio && chrome.stdio[3];
+  if (!commands || typeof commands.write !== 'function') {
+    return;
+  }
+  const write = commands.write;
+  commands.write = function (data, ...rest) {
+    if (typeof data === 'string' && data.length < 200 && data.includes('"Browser.close"')) {
+      const timer = setTimeout(() => {
+        try {
+          // Not chrome.kill(): Playwright then takes it for ended.
+          process.kill(process.platform === 'win32' ? chrome.pid : -chrome.pid, 'SIGKILL');
+        } catch (e) {
+          // It has gone meanwhile.
+        }
+      }, CHROME_EXIT_MS);
+      chrome.once('close', () => clearTimeout(timer));
+    }
+    return write.call(this, data, ...rest);
+  };
+}
+
 const spawn = childProcess.spawn;
 childProcess.spawn = function (command, args, ...rest) {
+  // Playwright's sign of a browser whose profile is thrown away.
+  const throwaway = Array.isArray(args) && args.includes('--no-startup-window');
   if (process.platform === 'darwin' && Array.isArray(args)) {
     args = args.map((arg) =>
       typeof arg === 'string' && arg.startsWith('--disable-features=')
         ? `${arg},${MAC_DISABLED_FEATURE}`
         : arg,
     );
+    if (throwaway) {
+      args.push(...MAC_SAVE_NO_WINDOWS);
+    }
   }
-  return spawn.call(this, command, args, ...rest);
+  const child = spawn.call(this, command, args, ...rest);
+  if (throwaway) {
+    endInTime(child);
+  }
+  return child;
 };
 
 const SHARED_WORKER_FILTER = [
@@ -184,10 +226,71 @@ process.on('unhandledRejection', (reason) => {
   throw reason;
 });
 
+// A call that Chrome did not live to answer. When its connection closes,
+// Playwright fails the calls in flight on its root session and on its pages'
+// own (crConnection.js, _onClose), but not those on a session a client opened,
+// such as the ones wafer reads pages through. Such a call never returned. They
+// are failed here, once Playwright has told its own parts.
+function patchConnectionEnd(exports) {
+  const connection = exports && exports.CRConnection;
+  const proto = connection && connection.prototype;
+  if (!proto || typeof proto._onClose !== 'function' || proto.__waferEnd) {
+    return;
+  }
+  const onClose = proto._onClose;
+  proto._onClose = function (...args) {
+    onClose.apply(this, args);
+    Promise.resolve().then(() => {
+      for (const session of [...this._sessions.values()]) {
+        session.dispose();
+      }
+    });
+  };
+  proto.__waferEnd = true;
+}
+
+// A call to a tab whose process has died. Chrome tells every session of the tab
+// and answers nothing on them any more, the calls in flight included. Playwright
+// marks its own session as crashed then (crPage.js, _onTargetCrashed), but again
+// not those a client opened, the only kind made with a listener. The mark fails
+// later calls, and before Patchright 1.64 not the ones in flight.
+function patchTabCrash(exports) {
+  const session = exports && exports.CRSession;
+  const proto = session && session.prototype;
+  if (
+    !proto || typeof proto._onMessage !== 'function' ||
+    typeof proto._markAsCrashed !== 'function' || proto.__waferCrash
+  ) {
+    return;
+  }
+  const markAsCrashed = proto._markAsCrashed;
+  proto._markAsCrashed = function (...args) {
+    markAsCrashed.apply(this, args);
+    for (const { error, reject } of this._callbacks.values()) {
+      error.setMessage('Page crashed.');
+      error.type = 'crashed';
+      reject(error);
+    }
+    this._callbacks.clear();
+  };
+  const onMessage = proto._onMessage;
+  proto._onMessage = function (message, ...rest) {
+    if (message.method === 'Inspector.targetCrashed' && this._eventListener) {
+      this._markAsCrashed();
+    } else if (message.id && this._crashed && !this._callbacks.has(message.id)) {
+      return undefined;
+    }
+    return onMessage.call(this, message, ...rest);
+  };
+  proto.__waferCrash = true;
+}
+
 function patchAll(exports) {
   try {
     patch(exports);
     patchSession(exports);
+    patchConnectionEnd(exports);
+    patchTabCrash(exports);
   } catch (e) {
     // Never break the driver over this.
   }
@@ -213,8 +316,37 @@ globalThis.__waferBundle = (classes) => {
   patchAll(classes);
 };
 
+// Chrome gone while a page is being set up. BrowserContext.newPage waits, with
+// no deadline, for the page to call itself initialized, and a page whose
+// context has closed returns without doing so (page.js, _markInitialized). So
+// new_page() hung when Chrome crashed in it, and the solve with it, to its own
+// timeout. Given the error, it fails like any other call on a lost browser.
+const PAGE_MODULE = /[\\/]lib[\\/](coreBundle|server[\\/]page)\.js$/;
+const LEFT_WAITING =
+  /(if \(this\.browserContext\.isClosingOrClosed\(\)\)\s*)return;/;
+
+// Nor did it when only the tab crashed. Playwright listens for that once Chrome
+// has told it the tab's window, too late for a tab that dies at once, and a
+// crash does not end its wait for the tab's first document (crPage.js).
+const CR_PAGE_MODULE = /[\\/]lib[\\/](coreBundle|server[\\/]chromium[\\/]crPage)\.js$/;
+const TAB_SETUP = /async _initialize\(hasUIWindow\) \{/;
+const FAIL_WHEN_IT_CRASHES = `
+    this._client.once('Inspector.targetCrashed', () => {
+      this._client._markAsCrashed();
+      this._firstNonInitialNavigationCommittedReject(new Error('Page crashed'));
+    });`;
+
 const compile = Module.prototype._compile;
 Module.prototype._compile = function (content, filename, ...rest) {
+  if (PAGE_MODULE.test(filename)) {
+    content = content.replace(
+      LEFT_WAITING,
+      '$1return this._initializedPromise.resolve(error);',
+    );
+  }
+  if (CR_PAGE_MODULE.test(filename)) {
+    content = content.replace(TAB_SETUP, (start) => start + FAIL_WHEN_IT_CRASHES);
+  }
   if (BUNDLE.test(filename)) {
     content = content.replace(
       AFTER_CR_SESSION,

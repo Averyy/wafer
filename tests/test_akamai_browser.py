@@ -1,11 +1,14 @@
 """The Akamai browser handler's success conditions."""
 
+import contextlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from wafer.browser import _akamai
+import pytest
+
+from wafer.browser import BrowserSolver, _akamai
 from wafer.browser._akamai import _challenge_then_document, wait_for_akamai
 
 _STUB = '<html><body><div id="sec-if-cpt"></div>behavioral-content</body></html>'
@@ -423,10 +426,22 @@ class TestBehavioralPageThenRefusal:
         assert site.page.reload.call_count == 1
         assert site.clock.now < _akamai._DENY_SENSOR_WAIT
 
-    def test_a_small_answer_to_the_retry_is_clearance(self):
-        # An API URL opened in the browser answers with its JSON.
+    @pytest.mark.parametrize("status", [200, 404])
+    @pytest.mark.parametrize("before", [[(403, _ACCESS_DENIED)], []])
+    def test_a_small_answer_is_clearance(self, before, status):
+        # An API URL opened in the browser answers with its JSON, to the retry
+        # or straight behind the behavioral page, where it was waited on to the
+        # end and lost (loopback, 2026-12-25).
         answer = '<html><body><pre>{"price": 4.99}</pre></body></html>'
-        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (200, answer)])
+        site = _Site([(200, _STUB), *before, (status, answer)])
+        assert site.solve() is True
+
+    @pytest.mark.parametrize("stub", [429, 200])
+    def test_a_small_answer_there_at_the_first_look_is_clearance(self, stub):
+        # The behavioral page had reloaded itself by then, as chewy.com's does.
+        site = _Site([(200, '<html><body><pre>{"price": 4.99}</pre></body></html>')])
+        site.documents.insert(0, ("u", stub))
+        site.refused_at = 0.0
         assert site.solve() is True
 
     def test_a_behavioral_page_drawn_by_the_retry_is_not_polled_forever(self):
@@ -450,3 +465,332 @@ class TestBehavioralPageThenRefusal:
         )
         assert site.solve() is True
         assert site.page.reload.call_count == 1
+
+
+class TestAVisitorThatCameBack:
+    """Akamai asks it for its proof again: homedepot.com's and
+    shoppersdrugmart.ca's 90 minutes old, which gave it in 1.3 s each
+    (2026-12-25). Working longer than that takes a new visitor's time."""
+
+    def _solve(self, site):
+        site.page._wafer_comes_back = True
+        clock = SimpleNamespace(monotonic=lambda: site.clock.now)
+        with patch("wafer.browser._solver.time", clock):
+            return site.solve(timeout_ms=30_000)
+
+    def test_the_check_page_that_stays_leaves_time_for_a_new_one(self):
+        check = (
+            '<html><body><div id="sec-if-cpt-container"></div>'
+            '<div class="behavioral-content"></div></body></html>'
+        )
+        site = _Site([(200, check), (200, check)])
+        assert self._solve(site) is False
+        assert site.clock.now < 30 - _akamai._FRESH_CONTEXT_SECONDS
+
+    def test_a_refusal_behind_it_is_final(self):
+        site = _Site([(200, _STUB), (403, _ACCESS_DENIED), (200, _REAL)])
+        assert self._solve(site) is False
+        assert site.page.reload.call_count == 0
+
+
+_DENIAL = (
+    Path(__file__).parent / "fixtures" / "mouser_akamai_denial_2026-11-20.html"
+).read_text()
+
+
+class TestKasadaBehindTheBehavioralPage:
+    """www.chewy.com. In a native Linux container without a GPU, 2026-12-25,
+    its Kasada kept a browser drawing WebGL with SwiftShader on this page,
+    ordinary Chrome included, and loaded the site for one without WebGL."""
+
+    _URL = "https://www.chewy.com/toy/dp/37466"
+    _KASADA = (
+        "<html><head></head><body><script>window.KPSDK={};</script>"
+        "<script src='/149e/2d20/ips.js?KP_UIDz=redacted'></script></body></html>"
+    )
+
+    @pytest.mark.parametrize("swiftshader,timeout,starts_over", [
+        (True, 30_000, True), (True, 9_000, False), (False, 30_000, False),
+    ])
+    def test_it_gets_a_browser_without_swiftshader(
+        self, swiftshader, timeout, starts_over
+    ):
+        response = MagicMock()
+        response.all_headers.return_value = {
+            "content-type": "text/html", "x-kpsdk-ct": "redacted",
+        }
+        response.headers_array.return_value = []
+        site = _Site(
+            [(200, _STUB), (429, self._KASADA), (200, _REAL)], posts_after=0
+        )
+        site.page.url = self._URL
+
+        def show(answer):
+            status, site.html = answer
+            site.documents.append((self._URL, status, response))
+
+        site.documents.clear()
+        site._show = show
+        show((200, _STUB))
+        solver = _solver()
+        solver._on_swiftshader.return_value = swiftshader
+        with patch.object(_akamai, "time", SimpleNamespace(monotonic=site.monotonic)):
+            solved = wait_for_akamai(
+                solver, site.page, timeout, documents=site.documents
+            )
+        assert solved is not starts_over
+        assert (site.page._wafer_restart_without_webgl is True) is starts_over
+        solver._note_no_swiftshader.assert_called_with(self._URL)
+
+
+class TestMouserDenial:
+    """Mouser's edge refused a browser that asked again before Akamai's sensor
+    had reported mouse movement, and let the same browser through to DataDome's
+    interstitial once it had (2026-12-24)."""
+
+    _URL = "https://www.mouser.com/en/ProductDetail/595-LM358P"
+    _DATADOME = (
+        "<html><head><title>mouser.com</title></head><body>"
+        "<script src='https://ct.captcha-delivery.com/i.js'></script></body></html>"
+    )
+
+    def _dispatch(
+        self, *, clears=True, swiftshader=False, denied_after_datadome=0,
+        silent=False, may_restart=False, challenge="akamai_denied",
+        timeout=30_000, late=None,
+    ):
+        """Run the handler on a page whose sensor posts its opener on the first
+        stretch of mouse movement and its report on the third, or nothing.
+        *clears*: whether asking again gets past Akamai, or "product" when it
+        gets straight to the page. The browser was sent on to mouser.ca.
+        *late*: a clock to run on, the page coming only after the time asking
+        again had."""
+        solver = self.solver = BrowserSolver(solve_timeout=30)
+        solver._linux_gpu = False if swiftshader else None
+        documents, handlers = [], {}
+        seen = {"moves": 0, "reported": False, "datadome": 0, "asked_reported": []}
+        unanswered = []
+        page = self.page = MagicMock(url=self._URL.replace(".com", ".ca") + "#specs")
+        page._wafer_may_restart = may_restart
+        page.on.side_effect = lambda event, handler: handlers.update({event: handler})
+
+        def show(headers, html):
+            response = MagicMock(status=403, url=self._URL)
+            response.all_headers.return_value = headers
+            response.headers_array.return_value = [
+                {"name": name, "value": value} for name, value in headers.items()
+            ]
+            seen["html"] = html
+            documents.append((self._URL, 403, response))
+
+        def deny():
+            seen.update(moves=0, reported=False)
+            show({
+                "content-type": "text/html", "server": "AkamaiGHost",
+                "x-reference-error": "redacted",
+            }, _DENIAL)
+
+        def move(*_):
+            if late:
+                late[0] += 0.5
+            if unanswered:
+                unanswered.clear()
+                product()
+            seen["moves"] += 1
+            size = {1: 383, 3: 5131}.get(seen["moves"])
+            if size and not silent:
+                seen["reported"] |= size > 1000
+                post = MagicMock(url="https://www.mouser.ca/sensor")
+                post.request.method = "POST"
+                post.request.post_data_buffer = b"x" * size
+                handlers["response"](post)
+
+        def interstitial():
+            show({
+                "content-type": "text/html;charset=utf-8",
+                "x-datadome": "protected",
+                "set-cookie": "datadome=redacted; Path=/",
+            }, self._DATADOME)
+
+        def goto(url, timeout, **_):
+            if "#" in url:
+                return  # Chrome only scrolls: nothing is asked for.
+            seen["asked_reported"].append(seen["reported"])
+            if late:
+                late[0] += timeout / 1000
+                unanswered.append(url)
+                raise TimeoutError
+            if clears == "product" and seen["reported"]:
+                product()
+            elif clears and seen["reported"]:
+                interstitial()
+            else:
+                deny()
+
+        def product():
+            seen["html"] = "<title>LM358P</title>"
+            documents.append((self._URL, 200, None))
+
+        def datadome(*_):
+            seen["datadome"] += 1
+            if seen["datadome"] <= denied_after_datadome:
+                deny()
+            else:
+                product()
+            return True
+
+        page.goto.side_effect = goto
+        page.evaluate.side_effect = lambda *_: json.dumps(
+            [len(seen["html"]), seen["html"][:10000]]
+        )
+        interstitial() if challenge == "datadome" else deny()
+        try:
+            with (
+                patch.object(
+                    solver, "_start_browse",
+                    return_value=SimpleNamespace(index=0, rows=[{}]),
+                ),
+                patch.object(solver, "_replay_browse_chunk", side_effect=move),
+                # Out of time, or on a page that never goes quiet.
+                patch.object(solver, "_wait_for_generic", return_value=False),
+                patch(
+                    "wafer.browser._solver._navigation_pending",
+                    side_effect=lambda _page: bool(unanswered),
+                ),
+                patch("time.monotonic", side_effect=lambda: late[0])
+                if late else contextlib.nullcontext(),
+                patch.object(_akamai, "_DENIAL_MOUSE_SECONDS", 0.0),
+                patch.object(_akamai, "_DENIAL_QUIET", 0.0),
+                patch.object(_akamai, "_DENIAL_MOUSE_MAX", 0.05 if silent else 5.0),
+                patch(
+                    "wafer.browser._solver.sys.platform",
+                    "linux" if swiftshader else "darwin",
+                ),
+                patch(
+                    "wafer.browser._datadome.wait_for_datadome", side_effect=datadome
+                ),
+            ):
+                result = solver._dispatch_challenge(
+                    page, challenge, timeout, documents=documents
+                )
+        finally:
+            solver.close()
+        return result, seen
+
+    @pytest.mark.parametrize("clears,datadomes", [(True, 1), ("product", 0)])
+    def test_the_page_is_asked_for_again_once_the_sensor_has_reported(
+        self, clears, datadomes
+    ):
+        result, seen = self._dispatch(clears=clears)
+        assert seen["asked_reported"] == [True]
+        assert seen["datadome"] == datadomes
+        assert result is True
+        # DataDome stands behind it, seen or not: no SwiftShader from now on.
+        assert self.solver._refuses_swiftshader(self._URL)
+
+    @pytest.mark.parametrize("closed,interrupted", [(True, False), (False, True)])
+    def test_a_page_that_is_gone_ends_the_wait(self, closed, interrupted):
+        # A cancelled call kept the solver's one worker on its dead page to
+        # the end of the budget.
+        solver = BrowserSolver(solve_timeout=30)
+        solver._browser_interrupted = interrupted
+        page = MagicMock(url=self._URL)
+        page.is_closed.return_value = closed
+        page.evaluate.side_effect = RuntimeError("Target closed")
+        try:
+            with (
+                patch.object(solver, "_start_browse", return_value=None),
+                patch.object(solver, "_replay_browse_chunk") as waited,
+            ):
+                assert not solver._dispatch_challenge(
+                    page, "akamai_denied", 500,
+                    documents=[(self._URL, 403, MagicMock())],
+                )
+        finally:
+            solver.close()
+        waited.assert_not_called()
+
+    @pytest.mark.parametrize("challenge,asked", [
+        ("akamai_denied", [True, True]), ("datadome", [True]),
+    ])
+    def test_a_denial_after_datadome_is_worked_on_too(self, challenge, asked):
+        result, seen = self._dispatch(
+            challenge=challenge, denied_after_datadome=1, may_restart=True
+        )
+        assert seen["asked_reported"] == asked
+        assert result is True
+
+    @pytest.mark.parametrize("timeout,starts_over", [(30_000, True), (9_000, False)])
+    def test_datadome_behind_it_is_left_to_a_browser_without_swiftshader(
+        self, timeout, starts_over
+    ):
+        result, seen = self._dispatch(swiftshader=True, timeout=timeout)
+        assert result is False
+        assert seen["datadome"] == 0
+        assert (self.page._wafer_restart is True) is starts_over
+        assert (self.page._wafer_restart_without_webgl is True) is starts_over
+        # By the address asked for as well: the next solve only knows that one.
+        assert self.solver._refuses_swiftshader(self._URL)
+
+    @pytest.mark.parametrize("silent", [False, True])
+    @pytest.mark.parametrize("may_restart", [False, True])
+    def test_a_refused_session_is_not_asked_with_again(self, may_restart, silent):
+        # On 2026-12-24 a session still denied after its sensor's report, or
+        # whose sensor posted nothing, got no further in 12 more tries; fresh
+        # ones did.
+        result, seen = self._dispatch(
+            clears=False, silent=silent, may_restart=may_restart
+        )
+        assert result is False
+        assert seen["asked_reported"] == ([] if silent else [True])
+        assert (self.page._wafer_restart is True) is may_restart
+
+    @pytest.mark.parametrize("may_restart", [False, True])
+    def test_a_second_request_left_unanswered_is_not_the_end(self, may_restart):
+        # It had all the time that was left, which a fresh context needed, and
+        # an answer after that was not looked at (loopback, 2026-12-25).
+        result, seen = self._dispatch(may_restart=may_restart, late=[1000.0])
+        assert seen["asked_reported"] == [True]
+        assert (self.page._wafer_restart is True) is may_restart
+        assert result is not may_restart
+
+    def test_a_denial_behind_the_behavioral_page_is_final_for_the_session(self):
+        # That page's one report was the session's: wait_for_akamai() polled
+        # the denial for 63 s, and moving the mouse on it changed nothing.
+        page = _page([_STUB, _DENIAL])
+        page.url = self._URL
+        page._wafer_may_restart = True
+        response = MagicMock()
+        response.all_headers.return_value = {
+            "content-type": "text/html", "server": "AkamaiGHost",
+            "x-reference-error": "redacted",
+        }
+        response.headers_array.return_value = []
+        assert not wait_for_akamai(
+            _solver(), page, 30_000, documents=[(self._URL, 403, response)]
+        )
+        assert page._wafer_restart is True
+        page.goto.assert_not_called()
+
+    def test_datadome_behind_the_behavioral_page_is_solved(self):
+        page = _page([_STUB, self._DATADOME])
+        page.url = self._URL
+        response = MagicMock()
+        response.all_headers.return_value = {"content-type": "text/html"}
+        response.headers_array.return_value = [
+            {"name": "set-cookie", "value": "datadome=redacted; Path=/"}
+        ]
+        documents = [(self._URL, 403, response)]
+
+        def datadome(*_):
+            documents.append((self._URL, 200, MagicMock()))
+            page.evaluate.side_effect = lambda *_: json.dumps([9, "<p>part</p>"])
+            return True
+
+        solver = _solver()
+        solver._on_swiftshader.return_value = False
+        with patch(
+            "wafer.browser._datadome.wait_for_datadome", side_effect=datadome
+        ) as solve:
+            assert wait_for_akamai(solver, page, 5_000, documents=documents)
+        solve.assert_called_once()

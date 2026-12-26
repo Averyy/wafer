@@ -80,7 +80,7 @@ Kasada's ips.js detects headless Chrome via two independent mechanisms:
 
 ips.js creates DOM elements with `@media (color: 10)` CSS rules and reads `getComputedStyle()`. On headed macOS Chrome, the Display P3 pipeline reports 10-bit color. Headless Chrome defaults to 8-bit sRGB. This cannot be faked via JS or CDP `Emulation.setEmulatedMedia` - the CSS query result comes from the actual rendering pipeline.
 
-**Fix:** `--force-color-profile=scrgb-linear` launch flag makes the rendering pipeline report 10-bit color, matching headed Chrome. All three CSS signals now match:
+**Fix:** `--force-color-profile=scrgb-linear` launch flag makes the rendering pipeline report 10-bit color, matching headed Chrome. On a Mac whose display has no P3, headed Chrome itself reports 8-bit sRGB, and headless goes without the flag (`ref-headless.md`, "The display's colours"). All three CSS signals now match:
 
 | Signal | Headed | Headless (default) | Headless (scrgb-linear) |
 |---|---|---|---|
@@ -93,6 +93,32 @@ ips.js creates DOM elements with `@media (color: 10)` CSS rules and reads `getCo
 ips.js detects the `Function.prototype.toString` override used by `_HEADLESS_FIX_SCRIPT` to make patched getters appear native. The exact detection mechanism is unknown (possibly checks for closure references, Map backing, or toString identity).
 
 **Fix:** Skip `_HEADLESS_FIX_SCRIPT` entirely for Kasada challenges. The scrgb-linear flag handles the CSS signals, and Kasada accepts `colorDepth=24` when the rendering pipeline reports 10-bit color. The getter patches for `outerWidth`/`outerHeight`/`screenY` are only needed for DataDome, not Kasada.
+
+## Linux Without a GPU: No SwiftShader
+
+www.chewy.com keeps a browser whose WebGL is SwiftShader on Kasada's check page, and loads the site for one with no WebGL, which is what ordinary Chrome has on a Linux host without a GPU. Measured 2026-12-25 in a native linux/arm64 container on the Mac (Chrome 159, Xvfb, `TZ=America/Toronto`, home connection), one load at a time. The Mac was served in the same minutes.
+
+| Browser | WebGL | `www.chewy.com/blue-buffalo-life-protection-formula/dp/37466` |
+|---|---|---|
+| wafer | SwiftShader | refused, 5 of 5 |
+| Google Chrome, no automation, `--enable-unsafe-swiftshader` | SwiftShader | refused, 3 of 3 |
+| Google Chrome, no automation, no flags | none | the site, 3 of 3 (6 to 9 s) |
+| wafer | none | the site, 3 of 3 |
+
+Nothing in the exchange says so: the check page (429, 850 bytes) comes up behind Akamai's behavioral page, its script posts 20 KB to `/tl`, the answer is a 200 with a fresh `x-kpsdk-ct` and `x-kpsdk-cr: true`, and the page never asks for the site again. A reload gets the same page. Let through, the page asks again within a second of that answer.
+
+So `kasada` is in `_NO_SWIFTSHADER_CHALLENGES` with DataDome (`ref-datadome.md`): a solve for it, signed API calls included, launches with `webgl=False`. A solve or render that finds Kasada's page in a browser on SwiftShader starts over in a relaunched one while 10 s are left, and the solver remembers the site. With less time it works on the page where it is, because not every site refuses SwiftShader.
+
+Other Kasada sites from the same container that day:
+
+| Site | SwiftShader | No WebGL |
+|---|---|---|
+| www.hyatt.com | the page, 1 of 1 | the page, 3 of 3 |
+| www.realtor.com search | not tried | the page, 1 of 1 |
+| `gdx-api.costco.com` (signed search) | not tried | signed and passed to the API, 1 of 1 |
+| www.realestate.com.au/buy | refused | refused. Ordinary Chrome with no flags was refused too, 2 of 2; the Mac got the page (200, 884 KB) |
+
+Before calling a refusal from Linux wafer's, open the page there in ordinary Chrome with no flags.
 
 ## How Kasada Works
 
@@ -214,7 +240,7 @@ Does NOT need:
 | Site | Status | Notes |
 |------|--------|-------|
 | `chewy.com` | **Validated** | 2026-03-03: dual-WAF (Akamai+Kasada), browser-solve PASS headless, passthrough 2.0MB, 36 cookies. Requires scrgb-linear color profile + no getter patches (ips.js detects Function.prototype.toString wrapper). Cookie replay fails (_abck TLS-bound). |
-| `realestate.com.au` | **Validated** | 2026-02-21: server-side 429, browser-solve PASS, cookie auth 5/5, no ST |
+| `realestate.com.au` | **Validated** | 2026-02-21: server-side 429, browser-solve PASS, cookie auth 5/5, no ST. 2026-12-25: 200 884 KB on macOS; from a Linux container refused, as is ordinary Chrome there |
 | `hyatt.com` | **Validated** | 2026-02-21: server-side 429, browser-solve PASS, cookie auth 5/5, 43 cookies, no ST |
 | `scheels.com` | tls-pass | 2026-02-21: Chrome145 TLS passes. Cloudflare CDN blocks naked. Kasada client-side only. |
 | `vividseats.com` | tls-pass | 2026-02-21: 200 even with naked client. No server-side enforcement. |
