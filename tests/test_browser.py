@@ -16050,7 +16050,7 @@ class TestRenderMeetsDataDomeOnSwiftShader:
             solver._browser_interrupted = cancelled
             if late_answer is not None:
                 answer = _fake_document_response(page.url, late_answer)
-                for event, listener in [call.args for call in page.on.call_args_list]:
+                for event, listener in [on.args for on in page.on.call_args_list]:
                     if event == "response":
                         listener(answer)
             return False
